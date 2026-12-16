@@ -1,0 +1,33 @@
+{
+  "name": "testlab-device",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "dependencies": {
+        "agent-device": "0.22.4"
+      },
+      "name": "testlab-device"
+    },
+    "node_modules/agent-device": {
+      "version": "0.22.4",
+      "resolved": "https://registry.npmjs.org/agent-device/-/agent-device-0.22.4.tgz",
+      "integrity": "sha512-TL5XZPUqoVAQRAcOoMXaGPFPrImNVVlPtx69BaOBUs/YU5lCDCqDkCA48apMUYRK4671E7ylA7JVQqzg3U3b/w==",
+      "license": "MIT",
+      "bin": {
+        "agent-device": "bin/agent-device.mjs"
+      },
+      "engines": {
+        "node": ">=22.12"
+      },
+      "peerDependencies": {
+        "ai": "^6.0.0 || ^7.0.0"
+      },
+      "peerDependenciesMeta": {
+        "ai": {
+          "optional": true
+        }
+      }
+    }
+  }
+}

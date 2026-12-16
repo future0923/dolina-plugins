@@ -1,7 +1,7 @@
 target/
-host/
+/host/
 module-cache/
-dist/
+/dist/
 host.jsonl
 build/client/Cargo.lock
 __pycache__/
