@@ -1,11 +1,11 @@
 [
   {
-    "runner": "macos-15-intel",
-    "artifact": 16953334067,
-    "digest": "d0daa0a6b4bd6d9d5aa0a53658db9118727057ef1b9e0932816288fee0f64e91",
+    "runner": "windows-2025",
+    "artifact": 16954433055,
+    "digest": "3051b5febb940bdce377a15bb99708c9b6214288cd65f0f1b0a49d0a19c4a86f",
     "packages": [
-      "39d75abed4648c6f8fccf31573aee00b76942c982cef53b4ccaa5352ada2eec4",
-      "87437c7e795a95f34ed3125fc429583765ad3d0b315891ea9207021f7884ef8c"
+      "4758832bb904983bde0ad3bb17013ace48eef7ea8e6ee49bdb606530bae831c8",
+      "9b42e6426c83b310817ac6787bcd932efd4d6517c14a73c866b4813194b1ff4d"
     ]
   }
 ]
