@@ -46,6 +46,10 @@ if sha(release/sdk) != abi:
 stdlib = Path(subprocess.check_output(['rustc','--print','target-libdir'],text=True).strip())
 for lib in stdlib.glob('std-*.dll' if win else 'libstd-*.dylib' if mac else 'libstd-*.so'):
     shutil.copy2(lib,out)
+if win and not list(out.glob('std-*.dll')):
+    sysroot = Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip())
+    for lib in (sysroot/'bin').glob('std-*.dll'):
+        shutil.copy2(lib,out)
 shutil.copy2(release/sdk,out)
 shutil.copy2(release/('dolina-desktop'+exe),out/('dolina'+exe))
 if win:
