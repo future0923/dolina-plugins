@@ -22,16 +22,16 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_NET_RETRY: '4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: future0923/Dolina
-          ref: 540dfe978885f87f4fffc46ccc81898bd597f338
+          ref: a92844b86b1447bb7ab5ea18d2fe189e07bd2399
           path: host
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - if: runner.os == 'Linux'
@@ -47,7 +47,7 @@ jobs:
           cache-on-failure: true
       - name: Build matching SDK, client and both plugins and test dynamic loading
         run: python3 scripts/build.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: native-${{ matrix.runner }}
           path: dist
