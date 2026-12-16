@@ -1,6 +1,6 @@
 """Build client, ABI-bound native plugins and writer. No signing key in CI."""
 from pathlib import Path
-import os, sys, json, subprocess, shutil, hashlib
+import platform, os, sys, json, subprocess, shutil, hashlib
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -30,6 +30,10 @@ def compile_host(bin_name, locked):
 def sha(f):
     return hashlib.sha256(f.read_bytes()).hexdigest()
 
+if mac and platform.machine() == 'x86_64':
+    import intel_mac
+    client = intel_mac.prepare(client, target, out)
+    intel_mac.verify(out)
 shutil.copyfile('host/Cargo.lock',client/'Cargo.lock')
 os.environ.pop('DOLINA_DESKTOP_ABI', None)
 os.environ['DOLINA_DESKTOP_PUBLISHER'] = '4616761ed7958bacae30d1a350b85d368b5395cac487043fd6e79c519bb20fbc'
