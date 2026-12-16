@@ -2,7 +2,7 @@ name: Check signed packages against matching clients
 on:
   push:
     branches: [main]
-    paths: ['.github/native-checks.json']
+    paths: ['.github/native-checks.json', '.github/workflows/verify-native.yml', 'scripts/verify_native.py']
 permissions:
   actions: read
   contents: read
@@ -37,6 +37,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libfreetype6 libxcb1
       - run: python scripts/verify_native.py "${{ matrix.runner }}"
         env:
           GH_TOKEN: ${{ github.token }}
