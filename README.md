@@ -7,7 +7,7 @@
 | 禅道 | 连接自己的禅道服务，查询待办、Bug、任务与研发需求 |
 | Test Lab | 编写并运行移动端、接口和流程用例，查看测试报告 |
 
-当前提供 Apple 芯片 Mac 的原生插件，需要与插件 SDK 匹配的 Dolina 客户端。插件使用本机权限，请先核对权限说明。禅道需要配置服务和账号，运行移动测试需要相应的设备环境。
+当前提供 Apple 芯片 Mac 和 Linux x86_64 的原生插件，需要与插件 SDK 匹配的 Dolina 客户端。插件使用本机权限，请先核对权限说明。禅道需要配置服务和账号，运行移动测试需要相应的设备环境。
 
 ## 发行方式
 
@@ -17,9 +17,9 @@
 
 ## 维护者发布
 
-1. 在本机用匹配的 Dolina SDK 构建、签名并测试发行包。内容有变化时提升插件版本号。
+1. 用与客户端匹配的 Dolina SDK 构建两个插件，在本机审核、签名并测试发行包。发布已有平台和 SDK 的新内容时提升插件版本号。
 2. 在仓库根目录运行 `python3 scripts/catalog.py /path/to/plugin.dolina`。可一次提供多个包。脚本需要 Python 3 和 Node.js，保留其他条目并拒绝覆盖同版本。
-3. 运行 `python3 scripts/catalog.py` 校验整个目录。检查新包内容和目录变更，只提交目录及对应的 packages 文件，推送至 main。
+3. 运行 `python3 scripts/catalog.py` 校验整个目录。按下方流程先验收候选包，再推送目录至 main。
 4. GitHub Actions 会重新验证清单与 Ed25519 签名，创建缺少的 Release，并下载核对。发布任务无需签名私钥。若发布中断，可重新运行工作流。
 
 ## 构建与签名
@@ -33,6 +33,8 @@ python3 scripts/sign.py "$ARCHIVE" --sha256 "$DIGEST" --key "$KEY" --out "$OUTPU
 python3 scripts/catalog.py "$OUTPUT"/*.dolina
 python3 scripts/catalog.py
 ```
+
+先在本地生成目录并校验。将候选包和本次的 [验收清单](./.github/native-checks.json) 一起提交，暂时保留本地的 registry.json 改动。清单中每个平台填写 GitHub Actions 构建产物的编号、SHA-256、对应系统的 runner 名称和两个已签名包的 SHA-256。验收任务用同一套客户端加载模块，确认权限检查与篡改拦截有效。构建产物保留 3 天，请在有效期内验收。通过后再提交 registry.json 以更新商店并发布 Release。
 
 目录按插件 ID、系统架构和 SDK 摘要分别记录版本。客户端根据运行平台和已加载的 SDK 选择包。相同插件的多个平台不会产生重复卡片。旧版客户端仍可获得对应的插件。签名流程不运行下载的程序。
 

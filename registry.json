@@ -6,11 +6,44 @@
       "name": "禅道",
       "version": "0.9.3",
       "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
+      "platform": "linux-x86_64",
+      "sdk": "8e59243a487ce60a155c154c7971bce1582b3d594efd7edc7040307d5b1133ad",
+      "desktop": "30776753ac90d07e03ac786af8a96ed6d607f2fd74dda062567310a8fe631d23",
+      "size": 798720,
+      "sha256": "2d31f09e10fbce60723258a3a14d80dff1bcde852506261ec3c7d87a7940781f"
+    },
+    {
+      "id": "example.zentao",
+      "name": "禅道",
+      "version": "0.9.3",
+      "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
       "platform": "macos-aarch64",
       "sdk": "1400cc0fee4a331976b1d472a2da6eebf90dc22752460d98776bf78ea43d5eac",
       "desktop": "8d18ce3eafad976a95d6a72b7c0904917ff4c6587b6af45e720145431353d1cf",
       "size": 631808,
       "sha256": "7347a2e6f70e6cf8f5810f9dd099d2200fd73dc87d47945dcb74fad4917b49c7"
+    },
+    {
+      "id": "example.zentao",
+      "name": "禅道",
+      "version": "0.9.3",
+      "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
+      "platform": "macos-aarch64",
+      "sdk": "9544e5161d6e9181f15ed4629588692dc633335b37dd8b92adaea979956c953b",
+      "desktop": "a4fcfc8dc2ef003654a107ce18d0f1d514fe7c9edbabb3284de5048f785c79d1",
+      "size": 655360,
+      "sha256": "1252006b5bc1166d4c0aaa52f7d084b10652be6a30da444e5ac9c800c967f9f6"
+    },
+    {
+      "id": "testlab.mobile",
+      "name": "Test Lab",
+      "version": "0.2.6",
+      "description": "让 Agent 探索 App、写 UI、接口和流程用例，在 iOS、Android 上运行并出报告。回归运行不调用模型。",
+      "platform": "linux-x86_64",
+      "sdk": "8e59243a487ce60a155c154c7971bce1582b3d594efd7edc7040307d5b1133ad",
+      "desktop": "0842edd00ba3dd35715a70de10564416cd9ab3af91a3091c22e53ab366409b36",
+      "size": 8888320,
+      "sha256": "e5c00d41688045d6bf4264876fa0ae73e5e206f9a46bf699705da1a7d8023d61"
     },
     {
       "id": "testlab.mobile",
@@ -22,6 +55,17 @@
       "desktop": "0a43976c45433cffa039c8f1e0352c5d29ef8450c8c42d0b78a1eff44cb017e5",
       "size": 7583744,
       "sha256": "3d609fe9a48e73838163d28af6a939ac09861b3ae72b3c12b63d1ff4ee3c2fd4"
+    },
+    {
+      "id": "testlab.mobile",
+      "name": "Test Lab",
+      "version": "0.2.6",
+      "description": "让 Agent 探索 App、写 UI、接口和流程用例，在 iOS、Android 上运行并出报告。回归运行不调用模型。",
+      "platform": "macos-aarch64",
+      "sdk": "9544e5161d6e9181f15ed4629588692dc633335b37dd8b92adaea979956c953b",
+      "desktop": "e6ad4f008eb87d61ec1999d1d45c5d79388fc0e675f91348aa9f53a78ed975c7",
+      "size": 7649280,
+      "sha256": "39387e535a8a35a9837d6e0d182f1911911a846e882960efb5eeb56989368282"
     }
   ]
 }
