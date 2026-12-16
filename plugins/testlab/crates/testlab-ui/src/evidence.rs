@@ -1,0 +1,1545 @@
+use super::*;
+use dashboard::{button, elapsed, platform_label};
+use std::collections::BTreeMap;
+
+pub(super) fn selection(page: &Page) -> Option<(&Report, &Case, &Attempt, &Step)> {
+    let r = page.report.as_ref()?;
+    let c = r.cases.get(page.case)?;
+    let a = c.attempts.get(page.attempt)?;
+    Some((r, c, a, a.steps.get(page.step?)?))
+}
+pub(super) fn initial_tab(page: &Page) -> usize {
+    selection(page).map_or(0, |(_, _, _, step)| step.initial_tab())
+}
+pub(super) fn reference(page: &Page, target: &Target) -> Option<File> {
+    let (report, case, attempt, step) = selection(page)?;
+    Some(
+        ChatStep::capture(report, case, page.attempt, attempt, step, target, None).attachment(None),
+    )
+}
+
+pub(super) fn image_reference(
+    page: &Page,
+    target: &Target,
+    step: &Step,
+    id: &str,
+    name: &str,
+) -> Option<File> {
+    let (report, case, attempt, _) = selection(page)?;
+    let reference = ChatStep::capture(report, case, page.attempt, attempt, step, target, None);
+    Some(reference.attachment(Some(vec![json!({"id":id,"name":name,"purged":false})])))
+}
+
+pub(super) struct ChatStep {
+    pub(super) link: ReportLink,
+    pub(super) source: Option<uuid::Uuid>,
+    data: Value,
+    images: Vec<(String, String, bool)>,
+}
+
+impl ChatStep {
+    fn capture(
+        report: &Report,
+        case: &Case,
+        index: usize,
+        attempt: &Attempt,
+        step: &Step,
+        target: &Target,
+        baseline: Option<bool>,
+    ) -> Self {
+        let checks = step_checks(attempt, step);
+        let summary = checks
+            .first()
+            .map(|e| {
+                format!(
+                    "期望 {} · 实际 {}",
+                    value(&e["expected"]),
+                    value(&e["actual"])
+                )
+            })
+            .unwrap_or_else(|| status(step_state(step)).0.into());
+        let link = ReportLink {
+            plugin: target.plugin.clone(),
+            project: target.project.clone(),
+            run: report.run.run_id.clone(),
+            case: case.id.clone(),
+            attempt: index,
+            step: step.step_id.clone(),
+            title: format!(
+                "{} · {} · {}",
+                platform_label(&report.platforms, &case.project),
+                case.title,
+                step.label()
+            ),
+            summary,
+        };
+        let mut data = json!({"ref":format!("{}://{}/case/{}/step/{}",target.scheme(),link.run,link.case,link.step),
+            "attempt":index,"file":case.file,"line":case.line,"title":link.title,"summary":link.summary,
+            "project":case.project,"result":step_state(step),"checks":checks,"error":step.error.as_deref().map(plain_error)});
+        if let Some(baseline) = baseline {
+            data["comparisonRole"] = json!(if baseline { "baseline" } else { "current" });
+        }
+        let images = artifacts::step_images(attempt, step)
+            .into_iter()
+            .map(|image| (image.id.clone(), image.name.clone(), image.purged))
+            .collect();
+        Self {
+            link,
+            data,
+            images,
+            source: report.source_conversation,
+        }
+    }
+
+    pub(super) fn from_comparison(
+        report: &Report,
+        case_id: &str,
+        step_id: &str,
+        baseline: bool,
+        target: &Target,
+    ) -> Option<Self> {
+        let case = report.cases.iter().find(|c| c.id == case_id)?;
+        let (index, attempt) = case.attempts.iter().enumerate().next_back()?;
+        let step = attempt.steps.iter().find(|s| s.step_id == step_id)?;
+        Some(Self::capture(
+            report,
+            case,
+            index,
+            attempt,
+            step,
+            target,
+            Some(baseline),
+        ))
+    }
+
+    fn attachment(&self, screenshots: Option<Vec<Value>>) -> File {
+        let mut data = self.data.clone();
+        if let Some(images) = screenshots {
+            data["screenshots"] = json!(images);
+        }
+        File::Reference {
+            resource: serde_json::to_value(&self.link).unwrap(),
+            text: data.to_string(),
+        }
+    }
+}
+
+pub(super) fn comparison_files(
+    target: &Target,
+    steps: &[ChatStep; 2],
+) -> Result<Vec<File>, String> {
+    let mut files = Vec::new();
+    for step in steps {
+        let mut screenshots = Vec::new();
+        for (id, name, purged) in &step.images {
+            let name = format!(
+                "{} · {} · {}",
+                step.data["project"].as_str().unwrap_or(""),
+                step.link.run.chars().take(8).collect::<String>(),
+                name
+            );
+            let image = if *purged {
+                None
+            } else {
+                let method = target
+                    .source
+                    .artifact
+                    .as_ref()
+                    .ok_or("插件未提供附件读取工具")?;
+                let data = target.read_tool(method, &json!({"runId":step.link.run,"id":id}))?;
+                artifacts::image_attachment(data, name.clone())?
+            };
+            screenshots.push(json!({"id": id, "name": name, "purged": image.is_none()}));
+            if let Some(image) = image {
+                files.push(image);
+            }
+        }
+        files.push(step.attachment(Some(screenshots)));
+    }
+    Ok(files)
+}
+fn step_state(step: &Step) -> &'static str {
+    if step.skipped {
+        "skipped"
+    } else if step.error.is_some() {
+        "failed"
+    } else if step.duration_ms.is_some() {
+        "passed"
+    } else {
+        "running"
+    }
+}
+fn dot(state: &str) -> gpui_kit::Div {
+    let dot = div().size(px(8.)).flex_none().rounded_full();
+    match state {
+        "skipped" => dot.border_1().border_color(color(theme::FAINT)),
+        "failed" => dot.bg(color(theme::RED)).shadow(vec![BoxShadow {
+            inset: false,
+            color: alpha(theme::RED, 0.16),
+            offset: gpui_kit::point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(3.),
+        }]),
+        _ => dot.bg(color(status(state).1)),
+    }
+}
+fn chevron(progress: f32) -> Icon {
+    Icon::new(Lucide::ChevronRight)
+        .size(px(12.))
+        .text_color(color(theme::FAINT))
+        .rotate(gpui_kit::radians(progress * std::f32::consts::FRAC_PI_2))
+}
+pub(super) struct TreeFold {
+    from: f32,
+    to: f32,
+    changed: Instant,
+}
+impl TreeFold {
+    fn fraction(&self) -> f32 {
+        let t = (self.changed.elapsed().as_secs_f32() / 0.24).min(1.);
+        self.from + (self.to - self.from) * theme::ease(t, [0.2, 0.8, 0.2, 1.])
+    }
+}
+pub(super) fn toggle_fold(folds: &mut HashMap<String, TreeFold>, key: String, open: bool) {
+    let to = if open { 1. } else { 0. };
+    let from = folds.get(&key).map_or(1. - to, TreeFold::fraction);
+    folds.insert(
+        key,
+        TreeFold {
+            from,
+            to,
+            changed: Instant::now(),
+        },
+    );
+}
+fn fold_fraction(page: &Page, key: &str, open: bool, window: &mut Window, cx: &App) -> f32 {
+    if !cx.reduce_motion()
+        && let Some(fold) = page.tree_folds.get(key)
+        && fold.changed.elapsed() < Duration::from_millis(240)
+    {
+        window.request_animation_frame();
+        return fold.fraction();
+    }
+    if open { 1. } else { 0. }
+}
+fn clipped(body: gpui_kit::Div, height: f32, fraction: f32) -> AnyElement {
+    if fraction >= 1. {
+        return body.into_any_element();
+    }
+    div()
+        .h(px(height * fraction))
+        .overflow_hidden()
+        .child(body.flex_none())
+        .into_any_element()
+}
+fn tree_row(
+    el: gpui_kit::Stateful<gpui_kit::Div>,
+    choice: Select,
+    expanded: Option<bool>,
+    focus: &FocusHandle,
+    parent: Option<FocusHandle>,
+    order: Option<&Rc<std::cell::RefCell<Vec<FocusHandle>>>>,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let Some(order) = order else {
+        return el.into_any_element();
+    };
+    let index = order.borrow().len();
+    order.borrow_mut().push(focus.clone());
+    let order = order.clone();
+    let el = el.track_focus(focus);
+    let toggle = choice.clone();
+    trigger(
+        el.on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
+            match e.keystroke.key.as_str() {
+                "up" | "down" => {
+                    let offset = if e.keystroke.key == "up" { -1 } else { 1 };
+                    if let Some(next) = index
+                        .checked_add_signed(offset)
+                        .and_then(|i| order.borrow().get(i).cloned())
+                    {
+                        w.focus(&next, cx);
+                    }
+                }
+                "left" if expanded == Some(true) => ws.test_report_select(toggle.clone(), w, cx),
+                "left" if parent.is_some() => w.focus(parent.as_ref().unwrap(), cx),
+                "right" if expanded == Some(false) => ws.test_report_select(toggle.clone(), w, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+        })),
+        choice,
+        cx,
+    )
+}
+fn tree(
+    page: &Page,
+    report: &Report,
+    compact: bool,
+    window: &mut Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let frame = frame().bg(color(theme::LANE)).child(
+        h_flex()
+            .flex_wrap()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(3.))
+            .border_b_1()
+            .border_color(color(theme::LINE_SOFT))
+            .child(
+                h_flex()
+                    .gap(px(2.))
+                    .p(px(3.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(color(theme::LINE_SOFT))
+                    .bg(color(theme::FIELD))
+                    .children([(false, "全部"), (true, "只看失败")].into_iter().map(
+                        |(failed, label)| {
+                            let active = failed == page.failed_only;
+                            trigger(
+                                h_flex()
+                                    .id(format!("tl-filter-{failed}"))
+                                    .aria_selected(active)
+                                    .h(px(24.))
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(color(if active {
+                                        theme::TEXT
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .when(active, |el| el.bg(color(theme::RAISED)).shadow_sm())
+                                    .child(label),
+                                Select::FailedOnly(failed),
+                                cx,
+                            )
+                        },
+                    )),
+            )
+            .child(div().flex_1())
+            .child(detail("↑↓ 移动 · ←→ 收起展开").text_size(px(11.))),
+    );
+    let mut el = v_flex()
+        .id("tl-tree-body")
+        .pt(px(4.))
+        .pb(px(8.))
+        .when(!compact, |body| {
+            body.max_h((window.viewport_size().height - px(220.)).max(px(90.)))
+                .overflow_y_scroll()
+        });
+    let mut groups = BTreeMap::<&str, Vec<(usize, &Case)>>::new();
+    for (i, c) in report.cases.iter().enumerate() {
+        groups.entry(&c.project).or_default().push((i, c));
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(name, _)| dashboard::platform_rank(&report.platforms, name));
+    for (platform, cases) in groups {
+        let open = page.groups.contains(platform);
+        let group_key = format!("group-{platform}");
+        let group_amount = fold_fraction(page, &group_key, open, window, cx);
+        let group_focus = window
+            .use_keyed_state(
+                format!("tl-{}-{group_key}", report.run.run_id),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone();
+        let bad = cases
+            .iter()
+            .filter(|(_, c)| c.result.as_deref() == Some("failed"))
+            .count();
+        let count = if bad > 0 {
+            format!("{} 失败 · {} 项", bad, cases.len())
+        } else {
+            format!("{} 项", cases.len())
+        };
+        el = el.child(tree_row(
+            h_flex()
+                .id(format!("tl-grp-{platform}"))
+                .flex_none()
+                .aria_expanded(open)
+                .px(px(12.))
+                .pt(px(9.))
+                .pb(px(6.))
+                .gap(px(8.))
+                .child(chevron(group_amount))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(platform_label(&report.platforms, platform).to_owned()),
+                )
+                .child(
+                    detail(
+                        cases
+                            .iter()
+                            .find_map(|(_, c)| c.device_label.clone())
+                            .unwrap_or_else(|| {
+                                if dashboard::platform_uses_device(&report.platforms, platform) {
+                                    String::new()
+                                } else {
+                                    report.run.environment.clone()
+                                }
+                            }),
+                    )
+                    .text_color(color(theme::FAINT))
+                    .text_size(px(11.5))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(
+                    detail(count)
+                        .font_family(theme::mono(cx))
+                        .text_size(px(11.5))
+                        .text_color(color(if bad > 0 { theme::RED } else { theme::FAINT })),
+                ),
+            Select::Group(platform.into()),
+            Some(open),
+            &group_focus,
+            None,
+            Some(&order),
+            cx,
+        ));
+        if group_amount == 0. {
+            continue;
+        }
+        let mut group_rows = v_flex();
+        let mut group_height = 0.;
+        if page.failed_only && bad == 0 {
+            group_rows = group_rows.child(detail("这个平台没有失败").px(px(16.)).h(px(22.)));
+            group_height += 22.;
+        }
+        for (i, c) in cases {
+            let state = c.result.as_deref().unwrap_or("running");
+            if page.failed_only && state != "failed" {
+                continue;
+            }
+            let expanded = page.expanded_cases.contains(&i);
+            let case_key = format!("case-{i}");
+            let case_amount = fold_fraction(page, &case_key, expanded, window, cx);
+            let case_focus = window
+                .use_keyed_state(
+                    format!("tl-{}-{case_key}", report.run.run_id),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone();
+            let attempt = if i == page.case {
+                c.attempts.get(page.attempt)
+            } else {
+                c.attempts.last()
+            };
+            group_rows = group_rows.child(tree_row(
+                h_flex()
+                    .id(format!("tl-case-{i}"))
+                    .h(px(34.))
+                    .flex_none()
+                    .aria_expanded(expanded)
+                    .px(px(14.))
+                    .py(px(7.))
+                    .gap(px(8.))
+                    .child(chevron(case_amount))
+                    .child(dot(state))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(c.title.clone()),
+                    )
+                    .when_some(attempt.and_then(|a| a.duration_ms), |r, ms| {
+                        r.child(
+                            detail(format!("{:.1}s", ms as f64 / 1000.))
+                                .text_size(px(11.))
+                                .font_family(theme::mono(cx))
+                                .text_color(color(theme::FAINT)),
+                        )
+                    }),
+                Select::Case(i),
+                Some(expanded),
+                &case_focus,
+                Some(group_focus.clone()),
+                open.then_some(&order),
+                cx,
+            ));
+            group_height += 34.;
+            let mut steps = v_flex();
+            let mut steps_height = 0.;
+            let Some(a) = attempt.filter(|_| case_amount > 0.) else {
+                continue;
+            };
+            let mut visible = a
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(j, step)| (page.case == i && page.step == Some(*j)) || step.in_tree())
+                .peekable();
+            while let Some((j, s)) = visible.next() {
+                let selected = page.case == i && page.step == Some(j);
+                let last = visible.peek().is_none();
+                let step_focus = page
+                    .step_focus
+                    .as_ref()
+                    .filter(|_| selected)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        window
+                            .use_keyed_state(
+                                format!("tl-{}-s-{i}-{j}", report.run.run_id),
+                                cx,
+                                |_, cx| cx.focus_handle(),
+                            )
+                            .read(cx)
+                            .clone()
+                    });
+                steps_height += 30.;
+                steps = steps.child(tree_row(
+                    h_flex()
+                        .id(format!("tl-step-{i}-{j}"))
+                        .h(px(30.))
+                        .flex_none()
+                        .aria_selected(selected)
+                        .relative()
+                        .pl(px(38.))
+                        .pr(px(12.))
+                        .py(px(6.))
+                        .gap(px(9.))
+                        .when(selected, |el| {
+                            el.bg(alpha(theme::ACCENT, 0.09)).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(color(theme::ACCENT)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom(if last { relative(0.5) } else { relative(0.) })
+                                .left(px(17.))
+                                .w(px(1.))
+                                .bg(color(theme::LINE)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(relative(0.5))
+                                .left(px(17.))
+                                .w(px(13.))
+                                .h(px(1.))
+                                .bg(color(theme::LINE)),
+                        )
+                        .child(dot(step_state(s)))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(color(if selected {
+                                            theme::TEXT
+                                        } else if s.skipped {
+                                            theme::FAINT
+                                        } else {
+                                            theme::MUTED
+                                        }))
+                                        .child(s.label().to_owned()),
+                                )
+                                .when_some(
+                                    s.evidence.iter().find_map(|record| {
+                                        record.data["rule"]
+                                            .as_str()
+                                            .or(record.data["summary"].as_str())
+                                    }),
+                                    |el, hint| {
+                                        el.child(
+                                            detail(hint.to_owned())
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(color(theme::FAINT)),
+                                        )
+                                    },
+                                ),
+                        )
+                        .child(
+                            detail(if s.skipped {
+                                "跳过".to_owned()
+                            } else {
+                                s.duration_ms
+                                    .map(|ms| format!("{:.1}s", ms as f64 / 1000.))
+                                    .unwrap_or_default()
+                            })
+                            .font_family(theme::mono(cx))
+                            .text_size(px(11.))
+                            .text_color(color(theme::FAINT)),
+                        ),
+                    Select::Step(i, j, step_focus.clone(), compact),
+                    None,
+                    &step_focus,
+                    Some(case_focus.clone()),
+                    (open && expanded).then_some(&order),
+                    cx,
+                ));
+            }
+            group_height += steps_height * case_amount;
+            group_rows = group_rows.child(clipped(steps, steps_height, case_amount));
+        }
+        el = el.child(clipped(group_rows, group_height, group_amount));
+    }
+    frame.child(el).into_any_element()
+}
+pub(super) fn notice(icon: Lucide, text: &str) -> AnyElement {
+    h_flex()
+        .p(px(14.))
+        .gap(px(8.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(color(theme::LINE_SOFT))
+        .child(
+            Icon::new(icon)
+                .size(px(15.))
+                .text_color(color(theme::MUTED)),
+        )
+        .child(detail(text.to_owned()))
+        .into_any_element()
+}
+pub(super) fn step_checks<'a>(a: &'a Attempt, s: &'a Step) -> Vec<&'a Value> {
+    let mut records: Vec<_> = s
+        .evidence
+        .iter()
+        .filter(|r| r.kind == "check")
+        .map(|r| &r.data)
+        .collect();
+    if records.is_empty() && !s.step_id.is_empty() {
+        records.extend(
+            a.steps
+                .iter()
+                .filter(|child| child.parent_id.as_deref() == Some(&s.step_id))
+                .flat_map(|child| &child.evidence)
+                .filter(|r| r.kind == "check")
+                .map(|r| &r.data),
+        );
+    }
+    records
+}
+// StyledText uses UTF-8 byte offsets. Compare characters so the highlighted
+// span never splits a currency symbol or non-ASCII label.
+fn changed_part(text: &str, peer: &str) -> Option<std::ops::Range<usize>> {
+    let prefix: usize = text
+        .chars()
+        .zip(peer.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let suffix: usize = text[prefix..]
+        .chars()
+        .rev()
+        .zip(peer[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    (prefix + suffix < text.len()).then_some(prefix..text.len() - suffix)
+}
+
+#[test]
+fn highlights_only_differing_text_at_character_boundaries() {
+    for (text, other, expected) in [
+        ("-¥10.00", "-¥9.00", Some("10")),
+        ("-¥9.00", "-¥10.00", Some("9")),
+        ("已付款", "已退款", Some("付")),
+        ("已付款", "已付款", None),
+        ("a", "ab", None),
+        ("", "0", None),
+    ] {
+        assert_eq!(changed_part(text, other).map(|r| &text[r]), expected);
+    }
+}
+
+// The large value panels are for individual results. Structured records
+// use the report's check table, including their original field names.
+fn scalar_check(record: &Value) -> bool {
+    ["expected", "actual"]
+        .iter()
+        .all(|&key| !matches!(record[key], Value::Array(_) | Value::Object(_)))
+}
+
+#[test]
+fn structured_values_are_not_rendered_as_headline_numbers() {
+    assert!(scalar_check(&json!({"expected":10, "actual":9})));
+    assert!(!scalar_check(&json!({"expected":[1,2], "actual":[1,2]})));
+    assert!(!scalar_check(&json!({"expected":1, "actual":{"amount":1}})));
+}
+
+// Keep field boundaries in the narrow monospaced cells, including commas
+// inside quoted values. Do not change the underlying data used by references.
+fn table_value(v: &Value) -> String {
+    match v {
+        Value::Array(_) | Value::Object(_) => {
+            serde_json::to_string_pretty(v).unwrap_or_else(|_| value(v))
+        }
+        _ => value(v),
+    }
+}
+
+#[test]
+fn table_values_preserve_types_and_keep_amounts_on_separate_lines() {
+    let amounts = json!(["¥50.00", "¥10.00", "¥40.00"]);
+    let text = table_value(&amounts);
+    assert_eq!(text.lines().count(), 5);
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), amounts);
+    let fields = json!({"items":"a,b","amount":10,"paid":true});
+    assert_eq!(
+        serde_json::from_str::<Value>(&table_value(&fields)).unwrap(),
+        fields
+    );
+    assert_eq!(table_value(&json!("¥10.00")), "¥10.00");
+}
+
+fn checks(
+    a: &Attempt,
+    s: &Step,
+    comparison: bool,
+    narrow: bool,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let mut body = v_flex().gap(px(12.));
+    let mut records = step_checks(a, s);
+    // The enclosing business step shows its children's checks in the same table from every entry point.
+    let table_only =
+        comparison || (!records.is_empty() && !s.evidence.iter().any(|r| r.kind == "check"));
+    if a.steps.iter().all(|s| s.evidence.is_empty()) {
+        records.extend(a.checks.iter());
+    }
+    if let Some(v) = records
+        .iter()
+        .find(|v| v["expected"] != v["actual"])
+        .or(records.first())
+    {
+        let panels_visible = !table_only && scalar_check(v);
+        if panels_visible {
+            if let Some(rule) = v["rule"].as_str() {
+                body = body.child(detail(format!(
+                    "{rule}   {}",
+                    v["label"].as_str().unwrap_or("")
+                )));
+            }
+            if let Ok(change) =
+                serde_json::from_value::<dashboard::RuleChange>(v["ruleChange"].clone())
+            {
+                body = body.child(h_flex().child(dashboard::change_badge(&change)));
+            }
+            let mut panels = h_flex().items_stretch().gap(px(10.));
+            let mismatch = v["expected"] != v["actual"];
+            for (key, other, label) in [
+                ("expected", "actual", "期望 · 来自规则"),
+                ("actual", "expected", "实际 · 测试结果"),
+            ] {
+                let bad = key == "actual" && mismatch;
+                let tone = if bad { theme::RED } else { theme::GREEN };
+                let mut text = value(&v[key]);
+                let range = changed_part(&text, &value(&v[other]));
+                if let Some(unit) = v["unit"].as_str().filter(|u| !u.is_empty()) {
+                    text.push(' ');
+                    text.push_str(unit);
+                }
+                let ink = gpui_kit::HighlightStyle {
+                    color: Some(color(tone)),
+                    background_color: Some(alpha(tone, if bad { 0.20 } else { 0.16 })),
+                    ..Default::default()
+                };
+                let panel = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(14.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(color(theme::LINE_SOFT))
+                    .bg(color(theme::FIELD))
+                    .when(bad, |p| {
+                        p.border_color(alpha(theme::RED, 0.35))
+                            .bg(gpui_kit::linear_gradient(
+                                180.,
+                                gpui_kit::linear_color_stop(
+                                    color(theme::FIELD).blend(alpha(theme::RED, 0.08)),
+                                    0.,
+                                ),
+                                gpui_kit::linear_color_stop(color(theme::FIELD), 0.8),
+                            ))
+                    })
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(color(if bad { theme::RED } else { theme::FAINT }))
+                            .child(
+                                Icon::new(if bad { Lucide::X } else { Lucide::Check })
+                                    .size(px(12.)),
+                            )
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_family(theme::mono(cx))
+                            .text_size(px(if narrow { 22. } else { 28. }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                gpui_kit::StyledText::new(text)
+                                    .with_highlights(range.map(|span| (span, ink))),
+                            ),
+                    );
+                panels = panels.child(panel);
+            }
+            body = body.child(panels);
+        }
+        let value_cell = |v: &Value| {
+            detail(table_value(v))
+                .font_family(theme::mono(cx))
+                .min_w_0()
+                .flex_1()
+        };
+        let show_expected = !table_only || !narrow;
+        let mut table = frame()
+            .rounded(px(10.))
+            .border_color(color(theme::LINE_SOFT))
+            .child(
+                h_flex()
+                    .bg(color(theme::FIELD))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(10.))
+                    .child(div().w(px(16.)))
+                    .child(detail("核对项").flex_1().text_color(color(theme::FAINT)))
+                    .when(show_expected, |row| row.child(detail("期望").flex_1()))
+                    .child(detail("实际").flex_1()),
+            );
+        for v in records {
+            let ok = v["expected"] == v["actual"];
+            table = table.child(
+                h_flex()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(color(theme::LINE_SOFT))
+                    .child(
+                        Icon::new(if ok { Lucide::Check } else { Lucide::X })
+                            .size(px(14.))
+                            .text_color(color(if ok { theme::GREEN } else { theme::RED })),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(detail(v["label"].as_str().unwrap_or("核对项").to_owned()))
+                            .when(!panels_visible, |col| {
+                                col.when_some(v["rule"].as_str(), |col, rule| {
+                                    col.child(
+                                        detail(rule.to_owned())
+                                            .text_size(px(11.))
+                                            .text_color(color(theme::FAINT)),
+                                    )
+                                })
+                            }),
+                    )
+                    .when(show_expected, |row| row.child(value_cell(&v["expected"])))
+                    .child(
+                        value_cell(&v["actual"]).when(!ok, |el| el.text_color(color(theme::RED))),
+                    ),
+            );
+        }
+        body = body.child(table);
+    } else if !s.evidence.iter().any(|r| r.kind == "observe") {
+        body = body.child(notice(Lucide::CircleCheck, "这一步没有核对项"));
+    }
+    for r in s.evidence.iter().filter(|r| r.kind == "observe") {
+        body = body.child(evidence_item(&r.kind, &r.data));
+    }
+    if a.steps.iter().all(|s| s.evidence.is_empty()) {
+        for v in &a.observations {
+            body = body.child(evidence_item("observe", v));
+        }
+    }
+    body.into_any_element()
+}
+fn http_records(
+    step: &Step,
+    page: &Page,
+    narrow: bool,
+    w: &mut Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let mut rows = frame()
+        .rounded(px(10.))
+        .border_color(color(theme::LINE_SOFT));
+    let mono = theme::mono(cx);
+    for (i, record) in step
+        .evidence
+        .iter()
+        .filter(|r| r.kind == "http")
+        .enumerate()
+    {
+        let data = &record.data;
+        let open = page.http_open == Some(i);
+        let id = format!("tl-http-{}-{i}", step.step_id);
+        let trace = data["traceId"].as_str().unwrap_or("");
+        let method = data["method"].as_str().unwrap_or("");
+        let method_color = match method {
+            "POST" => theme::GREEN,
+            "PUT" => theme::ACCENT_TEXT,
+            "DELETE" => theme::RED,
+            _ => theme::BLUE,
+        };
+        let duration = data["durationMs"]
+            .as_u64()
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_default();
+        let status = data["status"].as_u64().unwrap_or_default();
+        let code = if status == 0 {
+            "—".to_string()
+        } else {
+            status.to_string()
+        };
+        let turn = w.use_keyed_state(format!("{id}-turn"), cx, |_, _| {
+            Cell::new((open, None::<Instant>))
+        });
+        let (previous, since) = turn.read(cx).get();
+        let since = if open != previous {
+            let now = Instant::now();
+            turn.read(cx).set((open, Some(now)));
+            Some(now)
+        } else {
+            since
+        };
+        let angle = if !cx.reduce_motion()
+            && let Some(at) = since
+            && at.elapsed() < Duration::from_millis(200)
+        {
+            w.request_animation_frame();
+            let t = theme::ease(
+                (at.elapsed().as_secs_f32() / 0.2).min(1.),
+                [0.2, 0.8, 0.2, 1.],
+            );
+            if open { t } else { 1. - t }
+        } else if open {
+            1.
+        } else {
+            0.
+        };
+        let row = h_flex()
+            .id(id.clone())
+            .aria_expanded(open)
+            .when(i > 0, |row| {
+                row.border_t_1().border_color(color(theme::LINE_SOFT))
+            })
+            .when(open, |row| row.bg(color(theme::HOVER)))
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(10.))
+            .font_family(mono.clone())
+            .child(
+                detail(method.to_owned())
+                    .text_color(color(method_color))
+                    .font_weight(FontWeight::MEDIUM)
+                    .w(px(if narrow { 40. } else { 44. }))
+                    .flex_none(),
+            )
+            .child(
+                detail(data["path"].as_str().unwrap_or("").to_owned())
+                    .text_color(color(theme::TEXT_2))
+                    .flex_1()
+                    .truncate(),
+            )
+            .child(
+                detail(code.clone())
+                    .w(px(if narrow { 36. } else { 40. }))
+                    .flex_none()
+                    .text_color(color(if status >= 400 {
+                        theme::RED
+                    } else if status == 0 {
+                        theme::FAINT
+                    } else {
+                        theme::GREEN
+                    })),
+            )
+            .when(!narrow, |row| {
+                row.child(
+                    detail(duration.clone())
+                        .text_color(color(theme::FAINT))
+                        .text_right()
+                        .w(px(56.))
+                        .flex_none()
+                        .truncate(),
+                )
+                .child(
+                    detail(trace.to_owned())
+                        .text_color(color(theme::FAINT))
+                        .text_right()
+                        .w(px(84.))
+                        .flex_none()
+                        .truncate(),
+                )
+            })
+            .child(chevron(angle));
+        rows = rows.child(trigger(row, Select::Http(i), cx));
+        if !open {
+            continue;
+        }
+        let mut bodies = div()
+            .flex()
+            .w_full()
+            .gap(px(1.))
+            .bg(color(theme::LINE_SOFT))
+            .border_t_1()
+            .border_color(color(theme::LINE_SOFT))
+            .when(narrow, |el| el.flex_col());
+        for (title, key, meta) in [
+            (
+                "请求".into(),
+                "request",
+                if trace.is_empty() {
+                    String::new()
+                } else {
+                    format!("x-trace-id {trace}")
+                },
+            ),
+            (format!("响应 · {code}"), "response", duration),
+        ] {
+            let json = serde_json::to_string_pretty(&data[key]).unwrap_or_default();
+            let heading = h_flex()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    detail(title)
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(color(theme::FAINT)),
+                )
+                .child(
+                    detail(meta)
+                        .flex_1()
+                        .text_right()
+                        .text_size(px(11.))
+                        .text_color(color(theme::FAINT))
+                        .truncate(),
+                );
+            bodies = bodies.child(
+                v_flex()
+                    .min_w_0()
+                    .when(!narrow, |col| col.flex_1())
+                    .bg(color(theme::FIELD))
+                    .px(px(12.))
+                    .pt(px(9.))
+                    .pb(px(10.))
+                    .gap(px(5.))
+                    .child(heading)
+                    .child(
+                        div()
+                            .id(format!("{id}-{key}"))
+                            .test_support()
+                            .overflow_x_scroll()
+                            .child(
+                                detail(json)
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .line_height(px(19.))
+                                    .font_family(mono.clone())
+                                    .text_color(color(theme::TEXT_2)),
+                            ),
+                    ),
+            );
+        }
+        rows = if cx.reduce_motion() {
+            rows.child(bodies)
+        } else {
+            rows.child(
+                bodies.with_animation(
+                    format!("{id}-body"),
+                    Animation::new(Duration::from_millis(180))
+                        .with_easing(|t| theme::ease(t, [0., 0., 0.58, 1.])),
+                    |el, t| el.opacity(t),
+                ),
+            )
+        };
+    }
+    rows.into_any_element()
+}
+
+const TREE_WIDTH: f32 = 350.;
+const SPLIT_GAP: f32 = 16.;
+const PANEL_PADDING: f32 = 18.;
+pub(super) const SINGLE_COLUMN: f32 = 760.;
+
+fn stack_screenshot(width: f32) -> bool {
+    // The wide layout still has to fit the preview, its gap, and a readable
+    // value next to the fixed 72 px metadata label in the evidence column.
+    let available = width - TREE_WIDTH - SPLIT_GAP - 2. * (PANEL_PADDING + 1.);
+    let preview = 220. + 2. * (22. + 1.);
+    let metadata = 72. + 10. + 150.;
+    available < preview + 20. + metadata
+}
+
+#[test]
+fn screenshot_metadata_fits_the_evidence_column() {
+    assert!(stack_screenshot(754.));
+    assert!(stack_screenshot(SINGLE_COLUMN + 1.));
+    assert!(stack_screenshot(921.));
+    assert!(!stack_screenshot(922.));
+    assert!(!stack_screenshot(1100.));
+}
+
+fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboard>) -> AnyElement {
+    let narrow = width <= SINGLE_COLUMN;
+    let Some((report, c, a, s)) = selection(page) else {
+        return notice(Lucide::List, "尚无步骤记录");
+    };
+    let mut head = v_flex()
+        .id("tl-evidence-start")
+        .anchor_scroll(page.evidence_anchor.clone())
+        .px(px(18.))
+        .pt(px(16.))
+        .gap(px(7.));
+    if narrow {
+        head = head.child(h_flex().child(button(
+            "tl-steps-back",
+            "全部步骤",
+            Lucide::ChevronLeft,
+            false,
+            true,
+            Select::Steps,
+            cx,
+        )));
+    }
+    head = head
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(dot(step_state(s)))
+                .child(detail(format!(
+                    "{} · {}",
+                    platform_label(&report.platforms, &c.project),
+                    c.title
+                )))
+                .when_some(s.duration_ms, |e, ms| {
+                    e.child(detail(format!("· {:.1}s", ms as f64 / 1000.)))
+                })
+                .child(div().flex_1())
+                .child(trigger(
+                    h_flex()
+                        .id("tl-source")
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .child(Icon::new(Lucide::Braces).size(px(13.)))
+                        .child(
+                            detail(format!(
+                                "{}:{}",
+                                Path::new(&c.file)
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy(),
+                                c.line
+                            ))
+                            .font_family(theme::mono(cx))
+                            .text_size(px(11.5)),
+                        ),
+                    Select::OpenSource,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .id("tl-step-heading")
+                .when_some(page.evidence_heading.as_ref(), |h, focus| {
+                    h.track_focus(focus)
+                })
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(s.label().to_owned()),
+        );
+    let mismatch = s
+        .evidence
+        .iter()
+        .filter(|record| record.kind == "check" && record.data["actual"] != record.data["expected"])
+        .count();
+    let requests = s
+        .evidence
+        .iter()
+        .filter(|record| record.kind == "http")
+        .count();
+    if step_state(s) == "failed" {
+        let reason = if mismatch > 0 {
+            let label = s
+                .evidence
+                .iter()
+                .find(|r| r.kind == "check" && r.data["actual"] != r.data["expected"])
+                .and_then(|r| r.data["label"].as_str())
+                .unwrap_or("核对项");
+            let skipped = a
+                .steps
+                .iter()
+                .skip_while(|candidate| candidate.step_id != s.step_id)
+                .filter(|step| step.skipped)
+                .count();
+            let mut why = format!("{label}和规则不一致");
+            if skipped > 0 {
+                why.push_str(&format!("，后面 {skipped} 步没有执行"));
+            }
+            if a.steps
+                .iter()
+                .skip_while(|candidate| candidate.step_id != s.step_id)
+                .any(|step| {
+                    matches!(step.title.as_str(), "清理数据" | "清理测试数据")
+                        && step_state(step) == "passed"
+                })
+            {
+                why.push_str("，清理照常完成");
+            }
+            why.push('。');
+            why
+        } else {
+            s.error
+                .as_deref()
+                .map(plain_error)
+                .unwrap_or_default()
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(240)
+                .collect()
+        };
+        if !reason.is_empty() {
+            head = head.child(detail(reason).text_size(px(12.5)));
+        }
+    }
+    if c.attempts.len() > 1 {
+        head = head.child(
+            h_flex()
+                .flex_wrap()
+                .children((0..c.attempts.len()).map(|i| {
+                    pill(
+                        format!("tl-attempt-{i}"),
+                        format!("第 {} 次", i + 1),
+                        page.attempt == i,
+                        Select::Attempt(i),
+                        cx,
+                    )
+                })),
+        );
+    }
+    let mut tabs = h_flex()
+        .px(px(18.))
+        .mt(px(12.))
+        .gap(px(4.))
+        .border_b_1()
+        .border_color(color(theme::LINE_SOFT));
+    for (i, label) in ["对比", "截图", "接口", "日志"].into_iter().enumerate() {
+        let selected = i == page.evidence_tab;
+        tabs = tabs.child(
+            h_flex()
+                .id(format!("tl-ev-{i}"))
+                .test_support()
+                .role(Role::Tab)
+                .track_focus(&page.evidence_focus[i])
+                .tab_index(if selected { 0 } else { -1 })
+                .aria_selected(selected)
+                .h(px(34.))
+                .px(px(8.))
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .hover(|el| el.bg(color(theme::HOVER)))
+                .focus_visible(|el| el.border_1().border_color(color(theme::ACCENT_TEXT)))
+                .when(selected, |el| {
+                    el.border_b_2().border_color(color(theme::ACCENT))
+                })
+                .child(label)
+                .when(i == 0 && mismatch > 0, |el| {
+                    el.child(
+                        detail(format!("{mismatch} 项不符"))
+                            .ml(px(5.))
+                            .text_color(color(theme::FAINT))
+                            .text_size(px(11.5)),
+                    )
+                })
+                .when(i == 2 && requests > 0, |el| {
+                    el.child(
+                        detail(requests.to_string())
+                            .ml(px(5.))
+                            .text_color(color(theme::FAINT))
+                            .text_size(px(11.5)),
+                    )
+                })
+                .on_click(cx.listener(move |ws, _, w, cx| {
+                    ws.test_report_select(Select::Evidence(i), w, cx)
+                }))
+                .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
+                    let next = match e.keystroke.key.as_str() {
+                        "left" => (i + 3) % 4,
+                        "right" => (i + 1) % 4,
+                        "home" => 0,
+                        "end" => 3,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    ws.test_report_select(Select::Evidence(next), w, cx)
+                })),
+        );
+    }
+    let content = match page.evidence_tab {
+        0 => checks(a, s, page.comparison_parent.is_some(), narrow, cx),
+        1 => artifacts::view(page, stack_screenshot(width), window, cx),
+        2 if s.evidence.iter().any(|record| record.kind == "http") => {
+            http_records(s, page, narrow, window, cx)
+        }
+        2 => {
+            let calls = a
+                .steps
+                .iter()
+                .filter(|call| {
+                    call.parent_id.as_deref() == Some(s.step_id.as_str())
+                        && call.semantic.as_deref().map_or_else(
+                            || {
+                                call.category.as_deref() == Some("pw:api")
+                                    && matches!(
+                                        call.title.as_str(),
+                                        "GET"
+                                            | "POST"
+                                            | "PUT"
+                                            | "PATCH"
+                                            | "DELETE"
+                                            | "HEAD"
+                                            | "OPTIONS"
+                                    )
+                            },
+                            |kind| kind == "http",
+                        )
+                })
+                .collect::<Vec<_>>();
+            if calls.is_empty() {
+                notice(Lucide::Server, "这一步没有接口请求")
+            } else {
+                frame()
+                    .children(calls.into_iter().map(|call| {
+                        h_flex()
+                            .justify_between()
+                            .p(px(10.))
+                            .child(detail(call.title.clone()))
+                            .child(detail(
+                                call.duration_ms
+                                    .map(|ms| elapsed(ms as i64))
+                                    .unwrap_or_default(),
+                            ))
+                    }))
+                    .into_any_element()
+            }
+        }
+        _ if !artifacts::visible(page).is_empty() => {
+            artifacts::view(page, stack_screenshot(width), window, cx)
+        }
+        _ => match s.error.as_deref().or(a.error.as_deref()) {
+            Some(error) => detail(plain_error(error)).into_any_element(),
+            None => notice(Lucide::ScrollText, "这一步没有记录日志"),
+        },
+    };
+    let content = v_flex().px(px(PANEL_PADDING)).py(px(16.)).child(content);
+    let content = if cx.reduce_motion() {
+        content.into_any_element()
+    } else {
+        content
+            .with_animation(
+                format!("tl-panel-{}-{}-{}", c.id, s.step_id, page.evidence_tab),
+                Animation::new(Duration::from_millis(200))
+                    .with_easing(|t| theme::ease(t, [0.2, 0.8, 0.2, 1.])),
+                |el, t| el.relative().top(px(4. * (1. - t))).opacity(t),
+            )
+            .into_any_element()
+    };
+    frame()
+        .bg(color(theme::LANE))
+        .child(head)
+        .child(tabs)
+        .child(content)
+        .child(
+            h_flex()
+                .flex_wrap()
+                .px(px(18.))
+                .py(px(12.))
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(color(theme::LINE_SOFT))
+                .child(button(
+                    "tl-ask",
+                    "问 Agent 这一步",
+                    Lucide::MessageSquare,
+                    true,
+                    true,
+                    Select::Ask,
+                    cx,
+                ))
+                .child(
+                    detail(format!(
+                        "附上这一步的引用，放进{}的输入框，你确认后再发送",
+                        report
+                            .source_title
+                            .as_ref()
+                            .map_or_else(|| "新对话".into(), |title| format!("对话「{title}」"))
+                    ))
+                    .text_color(color(theme::FAINT))
+                    .text_size(px(11.5)),
+                ),
+        )
+        .into_any_element()
+}
+pub(super) fn diagnosis(d: &Diagnosis, window: &Window, cx: &mut Context<Dashboard>) -> AnyElement {
+    let mut header = h_flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Agent 诊断"),
+        )
+        .child(detail(format!(
+            "{}{} 保存",
+            d.agent
+                .as_ref()
+                .map(|a| format!("{a} · "))
+                .unwrap_or_default(),
+            d.at.with_timezone(&chrono::Local).format("%H:%M")
+        )));
+    if let (Some(id), Some(title)) = (d.source_conversation, &d.source_title) {
+        header = header.child(trigger(
+            h_flex()
+                .id(format!("tl-diagnosis-{}", d.id))
+                .child(detail(format!("在对话「{title}」里看")).underline()),
+            Select::Source(id),
+            cx,
+        ));
+    }
+    let mut lines = d.verified.clone();
+    lines.extend(d.inferred.iter().map(|line| format!("推测：{line}")));
+    lines.extend(d.missing.iter().map(|line| format!("缺少证据：{line}")));
+    let content = lines.join(" ");
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    let mut rest = content.as_str();
+    let style = window.text_style();
+    let mut add = |s: &str, code: bool| {
+        if s.is_empty() {
+            return;
+        }
+        let mut font = style.font();
+        if code {
+            font.family = theme::mono(cx);
+        }
+        text.push_str(s);
+        runs.push(gpui_kit::TextRun {
+            len: s.len(),
+            font,
+            color: color(theme::TEXT_2),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    };
+    while let Some((before, after)) = rest.split_once('`') {
+        let Some((code, tail)) = after.split_once('`') else {
+            break;
+        };
+        add(before, false);
+        add(code, true);
+        rest = tail;
+    }
+    add(rest, false);
+    let card = h_flex()
+        .items_start()
+        .gap(px(12.))
+        .px(px(16.))
+        .py(px(12.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(gpui_kit::rgba(0x8fa3bf40))
+        .bg(gpui_kit::rgba(0x8fa3bf0f))
+        .child(
+            Icon::new(Lucide::Bot)
+                .mt(px(3.))
+                .size(px(14.))
+                .text_color(color(theme::SLATE)),
+        )
+        .child(
+            v_flex().flex_1().min_w_0().gap(px(3.)).child(header).child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.8))
+                    .child(gpui_kit::StyledText::new(text).with_runs(runs)),
+            ),
+        );
+    if cx.reduce_motion() {
+        card.into_any_element()
+    } else {
+        card.with_animation(
+            format!("tl-diagnosis-fade-{}", d.id),
+            Animation::new(Duration::from_millis(250)),
+            |card, t| card.opacity(theme::ease(t, [0., 0., 0.58, 1.])),
+        )
+        .into_any_element()
+    }
+}
+
+pub(super) fn split(
+    page: &Page,
+    report: &Report,
+    width: f32,
+    window: &mut Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    if report.cases.is_empty() {
+        return notice(Lucide::List, "这次运行尚无用例结果");
+    }
+    if width <= SINGLE_COLUMN {
+        return if page.picked {
+            panel(page, width, window, cx)
+        } else {
+            tree(page, report, true, window, cx)
+        };
+    }
+    h_flex()
+        .items_start()
+        .gap(px(SPLIT_GAP))
+        .child(
+            div()
+                .w(px(TREE_WIDTH))
+                .flex_none()
+                .child(tree(page, report, false, window, cx)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(panel(page, width, window, cx)),
+        )
+        .into_any_element()
+}

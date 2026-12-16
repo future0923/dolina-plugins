@@ -1,0 +1,20 @@
+{
+  "name": "zentao_desktop",
+  "cargo": {
+    "base64": "=0.22.1",
+    "cookie": "=0.18.3",
+    "md-5": "=0.10.6",
+    "zeroize": "=1.9.2"
+  },
+  "crates": {
+    "dolina_zentao": {
+      "path": "src/lib.rs",
+      "deps": ["dolina_plugin_sdk", "base64@0.22", "cookie", "md5@0.10", "regex", "serde", "serde_json", "zeroize"]
+    },
+    "dolina_zentao_ui": {
+      "path": "ui/src/lib.rs",
+      "deps": ["dolina_zentao", "dolina_gpui", "gpui_kit"]
+    }
+  },
+  "tasks": ["dolina_zentao_ui::LAYOUT"]
+}

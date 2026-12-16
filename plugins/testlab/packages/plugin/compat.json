@@ -1,0 +1,40 @@
+{
+  "verifiedOn": "2026-12-15",
+  "scope": "Native Settings navigation on local simulators; no model inference",
+  "host": {
+    "macOS": "27.2.1",
+    "build": "26B131",
+    "cpu": "Apple M6",
+    "arch": "arm64"
+  },
+  "runtime": {
+    "node": "26.14.0",
+    "npm": "11.21.3",
+    "@playwright/test": "1.65.2",
+    "agent-device": "0.22.4"
+  },
+  "ios": {
+    "xcode": "27.2",
+    "xcodeBuild": "27B52",
+    "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+    "runtimeBuild": "24B8117",
+    "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+    "settingsBundleId": "com.apple.Preferences"
+  },
+  "android": {
+    "android": "17",
+    "api": 37,
+    "avdProfile": "pixel_7",
+    "abi": "arm64-v8a",
+    "headless": true,
+    "java": "21.0.9",
+    "commandLineTools": "12.0",
+    "platform-tools": "37.0.3",
+    "emulator": "37.3.10",
+    "platforms;android-37.0": "2",
+    "system-images;android-37.0;google_apis;arm64-v8a": "8",
+    "targetIni": "android-37",
+    "settingsPackage": "com.android.settings",
+    "settingsActivity": ".Settings"
+  }
+}

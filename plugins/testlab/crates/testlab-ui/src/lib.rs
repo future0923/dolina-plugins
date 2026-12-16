@@ -1,0 +1,2145 @@
+//! Native Test Lab workspace. Compiled as a desktop extension, independent
+//! of the shell's storage, session manager, tool broker and private GPUI views.
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName as Lucide;
+
+use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClipboardItem,
+    Context, ElementId, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, point, px, relative,
+};
+
+use gpui_kit::{AnyView, TestSupportExt as _, assets::IconName};
+use std::sync::Arc;
+
+use dolina_gpui::{
+    Host,
+    menu::MenuPlace,
+    surface::{Contribution, File, Mount, Navigation, Provider, Service},
+    theme::{self, alpha, color},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+mod artifacts;
+mod comparison;
+mod dashboard;
+mod evidence;
+mod report_menu;
+
+#[cfg(test)]
+mod contract_tests;
+mod declaration;
+mod explore_card;
+mod project_card;
+mod projects;
+mod run_card;
+mod status;
+use declaration::TestReports;
+type Line = dolina_gpui::menu::Line<Dashboard>;
+type MenuItem = dolina_gpui::menu::Entry<Dashboard>;
+type Item = MenuItem;
+
+pub const SURFACE: Contribution = Contribution {
+    plugin: "testlab.mobile",
+    server: "testlab",
+    page: "reports",
+    title: "测试",
+    user_actions: &[
+        "run_start",
+        "device_manage",
+        "run_cancel",
+        "run_retry",
+        "explore_control",
+        "artifact_purge",
+        "source_bind",
+        "project_forget",
+    ],
+    progress: Some(("run_start", "run_status")),
+    accepts: declaration::accepts,
+    mount,
+    settings: Some(projects::panel),
+    review: Some(declaration::review),
+    card_policy: Some(run_card::card_policy),
+    card: Some(|service, key, method, output, w, cx| {
+        run_card::conversation_card(Target::new(service), key, method, output, w, cx)
+    }),
+    indicator: Some(|service, compact, w, cx| {
+        status::status_indicator(Target::new(service), compact, w, cx)
+    }),
+};
+
+#[derive(Clone)]
+struct Target {
+    service: Service,
+    source: TestReports,
+}
+impl std::ops::Deref for Target {
+    type Target = Provider;
+    fn deref(&self) -> &Provider {
+        &self.service.provider
+    }
+}
+impl PartialEq for Target {
+    fn eq(&self, b: &Self) -> bool {
+        self.plugin == b.plugin
+            && self.project == b.project
+            && self.snapshot == b.snapshot
+            && self.source == b.source
+    }
+}
+impl Target {
+    fn new(service: Service) -> Self {
+        let source = declaration::resolve(&service.provider.declaration)
+            .expect("validated service declaration");
+        Self { service, source }
+    }
+    fn navigate(&self, nav: Navigation, w: &mut Window, cx: &mut App) {
+        (self.service.navigate)(self, nav, w, cx)
+    }
+    fn settings(&self, w: &mut Window, cx: &mut App) {
+        self.navigate(Navigation::Settings, w, cx)
+    }
+    fn open(&self, id: Option<String>, w: &mut Window, cx: &mut App) {
+        self.navigate(
+            Navigation::Page {
+                project: self.project.clone(),
+                route: json!({"run":id}),
+            },
+            w,
+            cx,
+        )
+    }
+    fn active(&self) -> bool {
+        self.backend.active()
+    }
+    fn state_revision(&self, notify: bool) -> u64 {
+        self.backend.revision(notify)
+    }
+    fn read_tool(&self, tool: &str, args: &Value) -> Result<Value, String> {
+        self.backend.read(tool, args)
+    }
+    fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        self.backend.call(tool, args)
+    }
+    fn lists_runs(&self) -> bool {
+        self.source.runs.is_some()
+    }
+    fn run_states(&self) -> Result<Vec<Run>, String> {
+        let tool = self.source.runs.as_deref().ok_or("插件没有声明运行列表")?;
+        serde_json::from_value(self.read_tool(tool, &json!({}))?).map_err(|e| e.to_string())
+    }
+    /// URI scheme of references to this plugin's runs.
+    pub(crate) fn scheme(&self) -> &str {
+        self.source
+            .reference_scheme
+            .as_deref()
+            .unwrap_or(&self.source.server)
+    }
+    fn live(&self, id: &str) -> Result<Loaded, String> {
+        if let (Some(method), Some(start)) = (&self.source.status, &self.source.start) {
+            let result = self.backend.progress(start, method, id);
+            if let Ok(Some(data)) = result
+                && let Ok(mut report) = serde_json::from_value::<Report>(data)
+                && report.run.run_id == id
+                && report.run.ended_at.is_none()
+                && matches!(
+                    report.run.state.as_str(),
+                    "queued" | "building" | "running" | "cancelling"
+                )
+            {
+                report.platforms.clone_from(&self.source.platforms);
+                return Ok(Loaded::Report(Box::new(report)));
+            }
+        }
+        self.read(Some(id))
+    }
+    fn read(&self, run: Option<&str>) -> Result<Loaded, String> {
+        self.fetch(run, false)
+    }
+    fn fetch(&self, run: Option<&str>, refresh: bool) -> Result<Loaded, String> {
+        match run {
+            None => {
+                let args = if refresh && self.source.devices.is_some() {
+                    json!({"refresh":true})
+                } else {
+                    json!({})
+                };
+                let data = self.read_tool(&self.source.list, &args)?;
+                let data = if data.is_array() {
+                    json!({"runs":data})
+                } else {
+                    data
+                };
+                let mut overview: dashboard::Overview =
+                    serde_json::from_value(data).map_err(|e| e.to_string())?;
+                for device in &mut overview.devices {
+                    if device.os.is_none() {
+                        device.os = Some(dashboard::platform_label(
+                            &self.source.platforms,
+                            &device.platform,
+                        ));
+                    }
+                    if device.state == "busy"
+                        && let Some(id) = device.source_conversation
+                    {
+                        device.source_title = self.backend.conversation(id).map(|s| s.title);
+                    }
+                }
+                self.state_revision(true);
+                Ok(Loaded::Runs(Arc::new(overview)))
+            }
+            Some(id) => {
+                let data = self.read_tool(&self.source.report, &json!({"runId":id}))?;
+                let mut report: Report = serde_json::from_value(data).map_err(|e| e.to_string())?;
+                report.platforms.clone_from(&self.source.platforms);
+                report.fill_platforms();
+                report.source_title = report
+                    .source_conversation
+                    .and_then(|id| self.backend.conversation(id))
+                    .map(|s| s.title);
+                for diagnosis in &mut report.diagnoses {
+                    if let Some(summary) = diagnosis
+                        .source_conversation
+                        .and_then(|id| self.backend.conversation(id))
+                    {
+                        diagnosis.agent = summary.agent;
+                        diagnosis.source_title = Some(summary.title);
+                    }
+                }
+                if report.run.run_id != id {
+                    return Err("服务返回了其他运行的报告".into());
+                }
+                Ok(Loaded::Report(Box::new(report)))
+            }
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ReportLink {
+    pub plugin: String,
+    pub project: PathBuf,
+    pub run: String,
+    pub case: String,
+    pub attempt: usize,
+    pub step: String,
+    pub title: String,
+    pub summary: String,
+}
+fn detail(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div()
+        .min_w_0()
+        .text_size(px(12.))
+        .text_color(color(theme::MUTED))
+        .child(text.into())
+}
+
+fn panel_message(
+    icon: IconName,
+    title: &str,
+    message: &str,
+    end: Option<AnyElement>,
+) -> AnyElement {
+    h_flex()
+        .p(px(14.))
+        .gap(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(color(theme::LINE))
+        .child(
+            Icon::new(icon)
+                .size(px(16.))
+                .text_color(color(theme::MUTED)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(div().text_size(px(14.)).child(title.to_owned()))
+                .child(detail(message.to_owned())),
+        )
+        .children(end)
+        .into_any_element()
+}
+pub(crate) fn action(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> impl IntoElement + StatefulInteractiveElement + Styled + gpui_kit::ParentElement {
+    let label = label.into();
+    h_flex()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .h(px(28.))
+        .flex_none()
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if primary {
+            color(theme::ACCENT)
+        } else {
+            color(theme::LINE)
+        })
+        .bg(if primary {
+            color(theme::ACCENT)
+        } else {
+            color(theme::MAIN)
+        })
+        .text_color(if primary {
+            color(theme::ACCENT_INK)
+        } else {
+            color(theme::TEXT_2)
+        })
+        .text_size(px(12.5))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|item| item.opacity(0.84))
+        .focus_visible(|item| item.border_color(color(theme::ACCENT_TEXT)))
+        .when_some(icon, |item, icon| item.child(Icon::new(icon).size(px(14.))))
+        .child(label)
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis() as u64
+}
+struct Dashboard {
+    host: Host,
+    plugin_surface: SurfaceState,
+    projects: Vec<(PathBuf, String)>,
+    width: Rc<Cell<f32>>,
+}
+struct SurfaceState {
+    open: Option<OpenPage>,
+    generation: u64,
+    focus: FocusHandle,
+}
+struct OpenPage {
+    target: Target,
+    project: Option<PathBuf>,
+    reports: Option<Page>,
+    generation: u64,
+    slot: Arc<()>,
+}
+
+impl Dashboard {
+    fn recheck_plugin_page(&mut self, _cx: &mut Context<Self>) {
+        if !self.host.lifetime.is_current() {
+            self.plugin_surface.open.take();
+        }
+    }
+    fn project_dirs(&self) -> Vec<PathBuf> {
+        self.projects.iter().map(|p| p.0.clone()).collect()
+    }
+    fn project_title(&self, root: &Path) -> String {
+        self.projects
+            .iter()
+            .find(|p| p.0 == root)
+            .map(|p| p.1.clone())
+            .unwrap_or_else(|| {
+                root.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+    }
+}
+impl Render for Dashboard {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(page) = &self.plugin_surface.open else {
+            return div().into_any_element();
+        };
+        let Some(state) = &page.reports else {
+            return div().into_any_element();
+        };
+        self.render_test_reports(page, state, self.width.get(), w, cx)
+    }
+}
+fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
+    let target = Target::new(m.service);
+    cx.new(|cx| {
+        let mut page = Page::new(cx);
+        page.reference = serde_json::from_value(m.route.clone()).ok();
+        let run = m
+            .route
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if m.route.get("focusProject") == Some(&Value::Bool(true))
+            && let Some(focus) = page.project_focus.clone()
+        {
+            w.on_next_frame(move |w, cx| w.focus(&focus, cx));
+        }
+        let open = OpenPage {
+            project: Some(target.project.clone()),
+            target,
+            reports: Some(page),
+            generation: 0,
+            slot: Arc::new(()),
+        };
+        let mut view = Dashboard {
+            host: m.host,
+            plugin_surface: SurfaceState {
+                open: Some(open),
+                generation: 0,
+                focus: m.focus,
+            },
+            projects: m.projects,
+            width: m.width,
+        };
+        view.load_test_reports(None, w, cx);
+        view.load_report_projects(w, cx);
+        if run.is_some() {
+            view.load_test_reports(run, w, cx);
+        }
+        view
+    })
+    .into()
+}
+#[derive(Clone, Debug, Deserialize)]
+struct AppSource {
+    app: String,
+    revision: String,
+    commit: String,
+    #[serde(default)]
+    builds: Vec<InstalledBuild>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct InstalledBuild {
+    platform: String,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    commit: String,
+    #[serde(default)]
+    repository: String,
+}
+
+impl AppSource {
+    fn summary(&self, platforms: &dashboard::Platforms) -> String {
+        if self.builds.iter().any(|b| {
+            !b.commit.is_empty() && (b.commit != self.commit || b.revision != self.revision)
+        }) {
+            return self
+                .builds
+                .iter()
+                .map(|b| {
+                    let commit = if b.commit.is_empty() {
+                        &self.commit
+                    } else {
+                        &b.commit
+                    };
+                    let revision = if b.revision.is_empty() {
+                        &self.revision
+                    } else {
+                        &b.revision
+                    };
+                    format!(
+                        "{} {} · {}",
+                        dashboard::platform_label(platforms, &b.platform),
+                        revision,
+                        commit.chars().take(8).collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        format!(
+            "{} {} · {}",
+            self.app,
+            self.revision,
+            self.commit.chars().take(8).collect::<String>()
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Run {
+    source: Option<AppSource>,
+    source_plan: Option<String>,
+    plan_title: Option<String>,
+    run_id: String,
+    state: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+    ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    failed_cases: Option<usize>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    environment: String,
+    #[serde(default)]
+    platforms: Vec<dashboard::Platform>,
+    #[serde(default)]
+    projects: Vec<String>,
+    #[serde(default)]
+    flaky: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Report {
+    #[serde(skip)]
+    platforms: Vec<crate::declaration::Platform>,
+    #[serde(default)]
+    diagnoses: Vec<Diagnosis>,
+    #[serde(rename = "sourceConversation")]
+    source_conversation: Option<uuid::Uuid>,
+    #[serde(skip)]
+    source_title: Option<String>,
+    #[serde(default)]
+    planned: usize,
+    #[serde(default, rename = "buildLog")]
+    build_log: String,
+    #[serde(default, rename = "plannedByProject")]
+    planned_by_project: std::collections::BTreeMap<String, usize>,
+    #[serde(rename = "queuePosition")]
+    queue_position: Option<usize>,
+    #[serde(rename = "phaseTitle")]
+    phase_title: Option<String>,
+    run: Run,
+    summary: Summary,
+    cases: Vec<Case>,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnosis {
+    id: String,
+    at: chrono::DateTime<chrono::Utc>,
+    verified: Vec<String>,
+    inferred: Vec<String>,
+    missing: Vec<String>,
+    source_conversation: Option<uuid::Uuid>,
+    #[serde(skip)]
+    source_title: Option<String>,
+    #[serde(skip)]
+    agent: Option<String>,
+}
+#[derive(Deserialize)]
+struct Summary {
+    passed: usize,
+    failed: usize,
+    total: usize,
+}
+#[derive(Deserialize)]
+struct Case {
+    #[serde(rename = "logicalCaseId")]
+    logical_id: Option<String>,
+    #[serde(rename = "deviceLabel")]
+    device_label: Option<String>,
+    #[serde(rename = "caseId", default)]
+    id: String,
+    title: String,
+    project: String,
+    file: String,
+    line: usize,
+    result: Option<String>,
+    attempts: Vec<Attempt>,
+}
+#[derive(Deserialize)]
+struct Attempt {
+    #[serde(default)]
+    artifacts: Vec<artifacts::Artifact>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<u64>,
+    steps: Vec<Step>,
+    checks: Vec<Value>,
+    observations: Vec<Value>,
+    error: Option<String>,
+}
+impl Attempt {
+    // The card numbers rows as shown in the report, excluding internal runner hooks.
+    fn displayed_step_number(&self, index: usize) -> usize {
+        1 + self
+            .steps
+            .iter()
+            .take(index)
+            .filter(|step| step.in_tree())
+            .count()
+    }
+
+    fn initial_step(&self) -> Option<usize> {
+        let steps = &self.steps;
+        // A failed Playwright assertion also marks its enclosing business step as failed.
+        steps
+            .iter()
+            .position(|step| {
+                step.error.is_some()
+                    && step.evidence.iter().any(|record| {
+                        record.kind == "check" && record.data["expected"] != record.data["actual"]
+                    })
+            })
+            .or_else(|| {
+                steps
+                    .iter()
+                    .position(|s| s.error.is_some() && !s.evidence.is_empty())
+            })
+            .or_else(|| steps.iter().position(|s| s.error.is_some()))
+            .or_else(|| steps.iter().position(|s| s.business()))
+            .or_else(|| steps.iter().position(Step::in_tree))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Step {
+    #[serde(default)]
+    skipped: bool,
+    #[serde(default)]
+    artifacts: Vec<artifacts::Artifact>,
+    #[serde(default)]
+    step_id: String,
+    parent_id: Option<String>,
+    title: String,
+    semantic: Option<String>,
+    category: Option<String>,
+    duration_ms: Option<u64>,
+    error: Option<String>,
+    #[serde(default)]
+    evidence: Vec<Record>,
+}
+impl Step {
+    // Standalone Playwright attachments have a transport-generated title.
+    // Keep the recorded title and step ID intact for matching and replay.
+    fn label(&self) -> &str {
+        if self.category.as_deref() == Some("test.attach") {
+            for record in &self.evidence {
+                if let Some(label) = record.data["label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return label;
+                }
+            }
+        }
+        &self.title
+    }
+
+    fn initial_tab(&self) -> usize {
+        if self.error.is_none()
+            && !self.evidence.is_empty()
+            && self.evidence.iter().all(|r| r.kind == "http")
+        {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn business(&self) -> bool {
+        self.semantic.as_deref().map_or_else(
+            || self.category.as_deref().is_none_or(|k| k == "test.step"),
+            |kind| matches!(kind, "business" | "assertion"),
+        )
+    }
+    fn in_tree(&self) -> bool {
+        self.business() || !self.evidence.is_empty()
+    }
+}
+#[derive(Deserialize)]
+struct Record {
+    kind: String,
+    data: Value,
+}
+
+enum Loaded {
+    Runs(Arc<dashboard::Overview>),
+    Report(Box<Report>),
+}
+
+// The report tree disappears in the compact detail view. Its disappearance
+// can remove overflow and otherwise flip the next frame back to two columns.
+// Keep the same 10 px scrollbar lane for the tree, detail and comparison.
+fn page_gutter(report_open: bool, overflows: bool) -> f32 {
+    if report_open || overflows { 10. } else { 0. }
+}
+
+fn page_inner_width(width: f32, gutter: f32, padding: f32) -> f32 {
+    ((width - gutter).min(1180.) - 2. * padding).max(1.)
+}
+
+#[derive(Default)]
+pub(crate) struct Page {
+    pub(crate) projects: Vec<dashboard::ProjectRow>,
+    pub(crate) project_focus: Option<FocusHandle>,
+    overview: Arc<dashboard::Overview>,
+    tab: usize,
+    loaded: bool,
+    tab_focus: Vec<FocusHandle>,
+    project_anchor: ScrollHandle,
+    run_anchor: ScrollHandle,
+    baseline_anchor: ScrollHandle,
+    device_anchor: ScrollHandle,
+    more_anchor: ScrollHandle,
+    device_busy: bool,
+    resetting_device: Option<(String, String)>,
+    device_message: Option<String>,
+    starting: bool,
+    report: Option<Arc<Report>>,
+    loading: bool,
+    error: Option<String>,
+    requested: Option<String>,
+    after_overview: Option<String>,
+    filter: usize,
+    reference: Option<ReportLink>,
+    failed_only: bool,
+    groups: HashSet<String>,
+    expanded_cases: HashSet<usize>,
+    tree_folds: HashMap<String, evidence::TreeFold>,
+    step_focus: Option<FocusHandle>,
+    report_scroll: ScrollHandle,
+    evidence_anchor: Option<gpui_kit::ScrollAnchor>,
+    evidence_heading: Option<FocusHandle>,
+    compare_focus: Option<FocusHandle>,
+    picked: bool,
+    evidence_tab: usize,
+    http_open: Option<usize>,
+    artifact: artifacts::Selection,
+    evidence_focus: Vec<FocusHandle>,
+    comparison_steps: Option<Arc<[evidence::ChatStep; 2]>>,
+    baseline: Option<Arc<Report>>,
+    comparison_parent: Option<Box<Page>>,
+    time_link_focus: Option<(String, FocusHandle)>,
+    comparing: Option<String>,
+    comparison_error: Option<String>,
+    unchanged_expanded: bool,
+    unchanged_focus: Option<[FocusHandle; 2]>,
+    case: usize,
+    step: Option<usize>,
+    attempt: usize,
+}
+impl Page {
+    pub(crate) fn new(cx: &mut Context<Dashboard>) -> Self {
+        let report_scroll = ScrollHandle::new();
+        Self {
+            project_focus: Some(cx.focus_handle()),
+            evidence_anchor: Some(gpui_kit::ScrollAnchor::for_handle(report_scroll.clone())),
+            report_scroll,
+            evidence_heading: Some(cx.focus_handle()),
+            compare_focus: Some(cx.focus_handle()),
+            unchanged_focus: Some([cx.focus_handle(), cx.focus_handle()]),
+            evidence_focus: (0..4).map(|_| cx.focus_handle()).collect(),
+            tab_focus: (0..3).map(|_| cx.focus_handle()).collect(),
+            ..Default::default()
+        }
+    }
+    // An in-flight attempt can contain just runner hooks when first shown.
+    // Re-evaluate the automatic selection as evidence arrives, but keep any
+    // step explicitly picked in the tree, via a reference or in comparison.
+    fn follow_attempt(&mut self, report: &Report) {
+        if self.picked || self.step_focus.is_some() || self.comparison_steps.is_some() {
+            return;
+        }
+        let Some(case) = report.cases.get(self.case) else {
+            return;
+        };
+        self.attempt = case.attempts.len().saturating_sub(1);
+        self.step = case.attempts.last().and_then(Attempt::initial_step);
+    }
+    fn select_case(&mut self, index: usize) {
+        self.case = index;
+        self.http_open = None;
+        self.attempt = self
+            .report
+            .as_ref()
+            .and_then(|r| r.cases.get(index))
+            .map_or(0, |c| c.attempts.len().saturating_sub(1));
+        self.select_attempt(self.attempt);
+    }
+    fn select_attempt(&mut self, index: usize) {
+        self.comparison_steps = None;
+        self.http_open = None;
+        self.attempt = index;
+        self.step = self
+            .report
+            .as_ref()
+            .and_then(|r| r.cases.get(self.case))
+            .and_then(|c| c.attempts.get(index))
+            .and_then(Attempt::initial_step);
+    }
+}
+
+#[derive(Clone)]
+enum Select {
+    Source(uuid::Uuid),
+    Agent,
+    RunMenu,
+    Devices,
+    DeviceAction(String, String, String),
+    Tab(usize),
+    Reload,
+    Run(String),
+    Back,
+    Filter(usize),
+    Case(usize),
+    Step(usize, usize, FocusHandle, bool),
+    Group(String),
+    FailedOnly(bool),
+    Evidence(usize),
+    Http(usize),
+    OpenSource,
+    RetryFailed,
+    More,
+    Artifact(String),
+    Zoom,
+    Steps,
+    Ask,
+    Compare,
+    BaselineMenu,
+    ToggleUnchanged(FocusHandle),
+    ComparisonTime {
+        run: String,
+        case: String,
+        step: String,
+        peer_case: String,
+    },
+    ComparisonCase(String, bool, Option<String>, Option<(String, String)>),
+    BackToReport,
+    Attempt(usize),
+}
+fn trigger(
+    element: gpui_kit::Stateful<gpui_kit::Div>,
+    choice: Select,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let key = choice.clone();
+    element
+        .test_support()
+        .role(Role::Button)
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|el| el.bg(color(theme::HOVER)))
+        .focus_visible(|el| el.border_1().border_color(color(theme::ACCENT_TEXT)))
+        .on_click(
+            cx.listener(move |ws, _, window, cx| ws.test_report_select(choice.clone(), window, cx)),
+        )
+        .on_key_down(
+            cx.listener(move |ws, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    ws.test_report_select(key.clone(), window, cx);
+                }
+            }),
+        )
+        .into_any_element()
+}
+fn pill(
+    id: String,
+    label: String,
+    selected: bool,
+    choice: Select,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    trigger(
+        h_flex()
+            .id(id)
+            .aria_label(label.clone())
+            .aria_selected(selected)
+            .px(px(10.))
+            .h(px(28.))
+            .rounded(px(7.))
+            .when(selected, |el| el.bg(color(theme::RAISED_2)))
+            .text_size(px(12.5))
+            .child(label),
+        choice,
+        cx,
+    )
+}
+fn dismiss_panel(event: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.key == "escape" {
+        cx.stop_propagation();
+        window.close_dialog(cx);
+    }
+}
+
+fn frame() -> gpui_kit::Div {
+    v_flex()
+        .bg(color(theme::LANE))
+        .w_full()
+        .min_w_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color(theme::LINE))
+        .overflow_hidden()
+}
+fn status(state: &str) -> (&'static str, theme::Tone, IconName) {
+    match state {
+        "passed" => ("通过", theme::GREEN, Lucide::Check),
+        "failed" => ("失败", theme::RED, Lucide::X),
+        "queued" => ("排队中", theme::MUTED, Lucide::Clock),
+        "building" => ("构建中", theme::ACCENT_TEXT, Lucide::Wrench),
+        "error" => ("出错", theme::RED, Lucide::TriangleAlert),
+        "running" => ("运行中", theme::ACCENT_TEXT, Lucide::Clock),
+        "flaky" => ("不稳定", theme::ORANGE, Lucide::TriangleAlert),
+        "cancelled" => ("已取消", theme::MUTED, Lucide::Minus),
+        "interrupted" => ("已中断", theme::MUTED, Lucide::Minus),
+        "skipped" => ("已跳过", theme::MUTED, Lucide::Minus),
+        "cancelling" => ("正在取消", theme::MUTED, Lucide::Clock),
+        _ => ("待完成", theme::MUTED, Lucide::Clock),
+    }
+}
+fn glyph(state: &str) -> gpui_kit::Div {
+    let (_, tone, icon) = status(state);
+    h_flex()
+        .flex_none()
+        .size(px(22.))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(theme::alpha(tone, 0.14))
+        .child(Icon::new(icon).size(px(12.)).text_color(color(tone)))
+}
+fn value(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+fn plain_error(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut output = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else if !ch.is_control() || ch == '\n' {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+impl Dashboard {
+    pub(crate) fn load_test_reports(
+        &mut self,
+        run: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetch_reports(run, false, window, cx);
+    }
+    fn refresh_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_reports(None, true, window, cx);
+    }
+    fn fetch_reports(
+        &mut self,
+        run: Option<String>,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recheck_plugin_page(cx);
+        let Some(page) = self.plugin_surface.open.as_mut() else {
+            return;
+        };
+        let target = &page.target;
+        let Some(state) = &mut page.reports else {
+            return;
+        };
+        // A chat link can arrive while opening the workspace's first overview.
+        // Let that read populate the run list used by platform lanes and comparison.
+        if !state.loaded && state.loading && state.requested.is_none() && run.is_some() {
+            state.after_overview = run;
+            return;
+        }
+        state.comparison_steps = None;
+        if state.requested != run {
+            state.comparison_parent = None;
+        }
+        state.after_overview = None;
+        self.plugin_surface.generation += 1;
+        page.generation = self.plugin_surface.generation;
+        state.loading = true;
+        state.error = None;
+        state.requested = run.clone();
+        let (generation, target) = (page.generation, target.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |ws, cx| {
+            let result = cx
+                .background_spawn(async move { target.fetch(run.as_deref(), refresh) })
+                .await;
+            let _ = ws.update_in(cx, |ws, window, cx| {
+                ws.recheck_plugin_page(cx);
+                let Some(state) = ws
+                    .plugin_surface
+                    .open
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                    .and_then(|p| p.reports.as_mut())
+                else {
+                    return;
+                };
+                state.loading = false;
+                let follow = state.after_overview.take();
+                match result {
+                    Ok(Loaded::Runs(runs)) => {
+                        state.loaded = true;
+                        state.overview = runs;
+                        state.report = None;
+                        if let Some(id) =
+                            follow.or_else(|| state.reference.as_ref().map(|link| link.run.clone()))
+                        {
+                            ws.load_test_reports(Some(id), window, cx);
+                            return;
+                        }
+                    }
+                    Ok(Loaded::Report(report)) => {
+                        let case = report
+                            .cases
+                            .iter()
+                            .position(|c| c.result.as_deref() == Some("failed"))
+                            .unwrap_or(0);
+                        let same = state.report.as_ref().is_some_and(|old| {
+                            old.run.run_id == report.run.run_id
+                                && old.cases.get(state.case).is_some_and(|c| {
+                                    report
+                                        .cases
+                                        .get(state.case)
+                                        .is_some_and(|new| new.id == c.id)
+                                })
+                        });
+                        if same
+                            && state
+                                .report
+                                .as_ref()
+                                .is_some_and(|old| old.run.ended_at.is_none())
+                        {
+                            state.follow_attempt(&report);
+                        }
+                        state.report = Some(Arc::from(report));
+                        if !same {
+                            state.select_case(case);
+                            state.groups.clear();
+                            state.expanded_cases.clear();
+                            state.tree_folds.clear();
+                            state.step_focus = None;
+                            if let Some(selected) =
+                                state.report.as_ref().and_then(|r| r.cases.get(case))
+                            {
+                                state.groups.insert(selected.project.clone());
+                                state.expanded_cases.insert(case);
+                            }
+                            state.artifact = Default::default();
+                            state.failed_only = false;
+                            state.picked = false;
+                            state.evidence_tab = 0;
+                        }
+                        if let Some(link) = state.reference.take() {
+                            let located = state.report.as_ref().and_then(|r| r.locate_step(&link));
+                            if let Some((group, index, step)) = located {
+                                state.case = index;
+                                state.attempt = link.attempt;
+                                state.step = Some(step);
+                                state.picked = true;
+                                state.groups.clear();
+                                state.expanded_cases.clear();
+                                state.groups.insert(group);
+                                state.expanded_cases.insert(index);
+                            } else {
+                                window.push_notification("这次运行中找不到引用的步骤", cx);
+                            }
+                        }
+                    }
+                    Err(_) if follow.is_some() => {
+                        ws.load_test_reports(follow, window, cx);
+                        return;
+                    }
+                    Err(error) => state.error = Some(error),
+                }
+                let active = state.error.is_none()
+                    && if let Some(r) = &state.report {
+                        matches!(
+                            r.run.state.as_str(),
+                            "queued" | "building" | "running" | "cancelling"
+                        )
+                    } else {
+                        state.overview.runs.iter().any(|r| {
+                            matches!(
+                                r.state.as_str(),
+                                "queued" | "building" | "running" | "cancelling"
+                            )
+                        }) || state
+                            .overview
+                            .devices
+                            .iter()
+                            .any(|d| matches!(d.state.as_str(), "booting" | "busy"))
+                    };
+                let idle =
+                    (!active && state.report.is_none() && state.error.is_none()).then(|| {
+                        state
+                            .overview
+                            .runs
+                            .iter()
+                            .map(|r| (r.run_id.clone(), r.state.clone()))
+                            .collect()
+                    });
+                if active {
+                    let requested = state.requested.clone();
+                    cx.spawn_in(window, async move |ws, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = ws.update_in(cx, |ws, w, cx| {
+                            if ws
+                                .plugin_surface
+                                .open
+                                .as_ref()
+                                .is_some_and(|o| o.generation == generation)
+                            {
+                                ws.load_test_reports(requested, w, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                if let Some(known) = idle
+                    && let Some(target) = ws.plugin_surface.open.as_ref().map(|o| &o.target)
+                {
+                    ws.watch_idle_runs(target.clone(), generation, known, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn ask_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.plugin_surface.open.as_ref() else {
+            return;
+        };
+        let target = &page.target;
+        let Some(steps) = page
+            .reports
+            .as_ref()
+            .and_then(|p| p.comparison_steps.clone())
+        else {
+            return;
+        };
+        let target = target.clone();
+
+        let origin = target.clone();
+        let requested = steps.clone();
+        cx.spawn_in(window, async move |ws, cx| {
+            let result = cx
+                .background_spawn(async move { evidence::comparison_files(&target, &requested) })
+                .await;
+            let _ = ws.update_in(cx, |ws, w, cx| {
+                let active = ws
+                    .plugin_surface
+                    .open
+                    .as_ref()
+                    .and_then(|o| o.reports.as_ref())
+                    .filter(|p| p.comparing.is_none() && p.picked)
+                    .and_then(|p| p.comparison_steps.as_ref());
+                if !active.is_some_and(|s| Arc::ptr_eq(s, &steps)) {
+                    return;
+                }
+                let files = match result {
+                    Ok(files) => files,
+                    Err(err) => {
+                        w.push_notification(format!("无法读取对比证据：{err}"), cx);
+                        return;
+                    }
+                };
+
+                origin.navigate(
+                    Navigation::Draft {
+                        source: steps[0].source,
+                        files,
+                        text: "请对照这两次运行的断言和截图，解释这一步的差异。".into(),
+                    },
+                    w,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn test_report_select(&mut self, select: Select, window: &mut Window, cx: &mut Context<Self>) {
+        self.recheck_plugin_page(cx);
+        let Some(page) = self.plugin_surface.open.as_mut() else {
+            return;
+        };
+        let Some(state) = page.reports.as_mut() else {
+            return;
+        };
+        match select {
+            Select::Agent => {
+                let draft = page.target.source.write_prompt.clone().unwrap_or_else(|| "为当前项目补一条自动化用例。先确认业务规则和已有覆盖，再生成代码并运行验证。".into());
+
+                let target = &page.target;
+                target.navigate(
+                    Navigation::Draft {
+                        source: None,
+                        text: draft,
+                        files: vec![],
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Select::Source(id) => {
+                let target = &page.target;
+                target.navigate(Navigation::Conversation(id), window, cx);
+            }
+            Select::Devices => self.fleet_menu(window, cx),
+            Select::DeviceAction(action, platform, id) => {
+                self.fleet_select(action, platform, id, window, cx)
+            }
+            Select::RunMenu => self.test_run_menu(window, cx),
+            Select::Tab(tab) => {
+                state.tab = tab;
+                state.tab_focus[tab].focus(window, cx);
+            }
+            Select::Run(id) if state.overview.runs.iter().any(|r| r.run_id == id) => {
+                self.load_test_reports(Some(id), window, cx)
+            }
+            Select::Reload => {
+                let run = state.requested.clone();
+                self.load_test_reports(run, window, cx);
+            }
+            Select::Back => {
+                state.comparing = None;
+                state.baseline = None;
+                self.load_test_reports(None, window, cx);
+                window.focus(&self.plugin_surface.focus, cx);
+            }
+            Select::Filter(i) => state.filter = i,
+            Select::Case(i) => {
+                let open = !state.expanded_cases.remove(&i);
+                if open {
+                    state.expanded_cases.insert(i);
+                }
+                evidence::toggle_fold(&mut state.tree_folds, format!("case-{i}"), open);
+            }
+            Select::Group(group) => {
+                let open = !state.groups.remove(&group);
+                evidence::toggle_fold(&mut state.tree_folds, format!("group-{group}"), open);
+                if open {
+                    state.groups.insert(group);
+                }
+            }
+            Select::FailedOnly(only) => state.failed_only = only,
+            Select::Step(c, i, focus, compact) => {
+                if state.case != c {
+                    state.select_case(c);
+                }
+                state.comparison_steps = None;
+                state.step = Some(i);
+                state.http_open = None;
+                state.step_focus = Some(focus);
+                if compact && let Some(heading) = state.evidence_heading.clone() {
+                    window.on_next_frame(move |w, cx| w.focus(&heading, cx));
+                }
+                state.picked = true;
+                state.evidence_tab = evidence::initial_tab(state);
+            }
+            Select::Steps => {
+                state.comparison_steps = None;
+                state.picked = false;
+                if let Some(focus) = state.step_focus.clone() {
+                    window.on_next_frame(move |w, cx| w.focus(&focus, cx));
+                }
+            }
+            Select::More => report_menu::open(self, window, cx),
+            Select::RetryFailed => {
+                let target = &page.target;
+                let Some(report) = &state.report else { return };
+                let target = target.clone();
+                let args = json!({"runId":report.run.run_id});
+                self.start_desktop_tests(&target, target.source.retry.clone(), args, window, cx);
+            }
+            Select::OpenSource => {
+                if let (Some(root), Some(case)) = (
+                    page.project.clone(),
+                    state.report.as_ref().and_then(|r| r.cases.get(state.case)),
+                ) {
+                    open_code(
+                        CodeFile::Project {
+                            root,
+                            file: case.file.clone(),
+                            line: case.line,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Select::Http(i) => state.http_open = (state.http_open != Some(i)).then_some(i),
+            Select::Evidence(tab) => {
+                state.evidence_tab = tab;
+                state.evidence_focus[tab].focus(window, cx);
+                if matches!(tab, 1 | 3)
+                    && let Some(id) = artifacts::visible(state).first().map(|a| a.id.clone())
+                {
+                    self.read_test_artifact(id, window, cx);
+                }
+            }
+            Select::Artifact(id) => self.read_test_artifact(id, window, cx),
+            Select::Zoom => artifacts::zoom(state, window, cx),
+            Select::Ask if state.comparison_steps.is_some() => self.ask_comparison(window, cx),
+            Select::Ask => {
+                let target = &page.target;
+                let Some(file) = evidence::reference(state, target) else {
+                    return;
+                };
+
+                target.navigate(
+                    Navigation::Draft {
+                        source: state.report.as_ref().and_then(|r| r.source_conversation),
+                        files: vec![file],
+                        text: "帮我分析这一步的结果。".into(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Select::Compare if state.comparison_parent.is_some() => {
+                if let Some(parent) = state.comparison_parent.take() {
+                    *state = *parent;
+                    if let Some((_, focus)) = state.time_link_focus.clone() {
+                        window.on_next_frame(move |w, cx| w.focus(&focus, cx));
+                    }
+                }
+            }
+            Select::Compare => {
+                let Some(report) = &state.report else {
+                    return;
+                };
+                let Some(other) = state
+                    .overview
+                    .runs
+                    .iter()
+                    .find(|r| {
+                        r.run_id != report.run.run_id
+                            && r.started_at < report.run.started_at
+                            && r.ended_at.is_some()
+                    })
+                    .or_else(|| {
+                        state
+                            .overview
+                            .runs
+                            .iter()
+                            .find(|r| r.run_id != report.run.run_id && r.ended_at.is_some())
+                    })
+                else {
+                    window.push_notification("还没有可对比的其他运行", cx);
+                    return;
+                };
+                let id = other.run_id.clone();
+                self.load_baseline(id, window, cx);
+            }
+            Select::ToggleUnchanged(focus) => {
+                state.unchanged_expanded = !state.unchanged_expanded;
+                window.focus(&focus, cx);
+            }
+            Select::BaselineMenu => self.choose_baseline(window, cx),
+            Select::ComparisonCase(case_id, in_baseline, step_id, peer) => {
+                let target = &page.target;
+                let pair = (|| {
+                    let old = state.baseline.as_ref()?;
+                    let new = state.report.as_ref()?;
+                    let (selected, other) = if in_baseline { (old, new) } else { (new, old) };
+                    let (peer_case, peer_step) = peer.as_ref()?;
+                    Some(Arc::new([
+                        evidence::ChatStep::from_comparison(
+                            selected,
+                            &case_id,
+                            step_id.as_deref()?,
+                            in_baseline,
+                            target,
+                        )?,
+                        evidence::ChatStep::from_comparison(
+                            other,
+                            peer_case,
+                            peer_step,
+                            !in_baseline,
+                            target,
+                        )?,
+                    ]))
+                })();
+                if in_baseline {
+                    let Some(base) = state.baseline.take() else {
+                        return;
+                    };
+                    state.requested = Some(base.run.run_id.clone());
+                    state.report = Some(base);
+                }
+                self.show_comparison_case(case_id, step_id, pair, window, cx);
+            }
+            Select::ComparisonTime {
+                run,
+                case,
+                step,
+                peer_case,
+            } => {
+                let target = &page.target;
+                let (Some(base), Some(current)) = (&state.baseline, &state.report) else {
+                    return;
+                };
+                let in_baseline = base.run.run_id == run;
+                let (report, other) = if in_baseline {
+                    (base, current)
+                } else {
+                    (current, base)
+                };
+                if report.run.run_id != run {
+                    return;
+                }
+                let report = report.clone();
+                let pair = (|| {
+                    let selected = report.cases.iter().find(|c| c.id == case)?;
+                    let peer = other.cases.iter().find(|c| c.id == peer_case)?;
+                    let peer_step = comparison::time_target(peer, Some(selected))?;
+                    Some(Arc::new([
+                        evidence::ChatStep::from_comparison(
+                            &report,
+                            &case,
+                            &step,
+                            in_baseline,
+                            target,
+                        )?,
+                        evidence::ChatStep::from_comparison(
+                            other,
+                            &peer_case,
+                            &peer_step.step_id,
+                            !in_baseline,
+                            target,
+                        )?,
+                    ]))
+                })();
+                let mut child = Page::new(cx);
+                child.loaded = true;
+                child.overview = state.overview.clone();
+                child.report = Some(report);
+                child.requested = Some(run.clone());
+                state.time_link_focus = Some((comparison::time_id(&run, &case), cx.focus_handle()));
+                let parent = std::mem::replace(state, child);
+                state.comparison_parent = Some(Box::new(parent));
+                self.show_comparison_case(case, Some(step), pair, window, cx);
+            }
+            Select::BackToReport => {
+                state.baseline = None;
+                state.comparing = None;
+                state.comparison_error = None;
+                if let Some(focus) = state.compare_focus.clone() {
+                    window.on_next_frame(move |w, cx| w.focus(&focus, cx));
+                }
+            }
+
+            Select::Attempt(i) => state.select_attempt(i),
+            Select::Run(_) => return,
+        }
+        cx.notify();
+    }
+    fn show_comparison_case(
+        &mut self,
+        case_id: String,
+        step_id: Option<String>,
+        pair: Option<Arc<[evidence::ChatStep; 2]>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self
+            .plugin_surface
+            .open
+            .as_mut()
+            .and_then(|p| p.reports.as_mut())
+        else {
+            return;
+        };
+        let Some(report) = &state.report else { return };
+        let Some(index) = report.cases.iter().position(|c| c.id == case_id) else {
+            return;
+        };
+        state.groups.insert(report.cases[index].project.clone());
+        state.expanded_cases.insert(index);
+        let target_step = step_id.and_then(|id| {
+            report.cases[index]
+                .attempts
+                .last()?
+                .steps
+                .iter()
+                .position(|s| s.step_id == id)
+        });
+        state.select_case(index);
+        state.comparison_steps = pair;
+        if target_step.is_some() {
+            state.step = target_step;
+        }
+        state.comparing = None;
+        state.baseline = None;
+        state.failed_only = false;
+        state.picked = true;
+        state.evidence_tab = evidence::initial_tab(state);
+        state.artifact = Default::default();
+        if let Some(focus) = state.evidence_heading.clone() {
+            window.on_next_frame(move |w, cx| w.focus(&focus, cx));
+        }
+        if target_step.is_some()
+            && let Some(anchor) = state.evidence_anchor.clone()
+        {
+            window.on_next_frame(move |w, cx| {
+                anchor.scroll_to(w, cx);
+                w.on_next_frame(|w, _| w.refresh());
+            });
+        }
+        if target_step.is_some()
+            && let Some((_, _, attempt, step)) = evidence::selection(state)
+            && let Some(image) = artifacts::step_images(attempt, step).first()
+        {
+            let id = image.id.clone();
+            state.evidence_tab = 1;
+            self.read_test_artifact(id, window, cx);
+        }
+    }
+    pub(crate) fn render_test_reports(
+        &self,
+        page: &OpenPage,
+        state: &Page,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gutter = page_gutter(
+            state.report.is_some(),
+            state.report_scroll.max_offset().y > px(0.),
+        );
+        let padding = if width < 600. { 20. } else { 40. };
+        let inner = page_inner_width(width, gutter, padding);
+        let mut body = v_flex()
+            .w_full()
+            .max_w(px(1180.))
+            .mx_auto()
+            .px(px(padding))
+            .pt(px(60.))
+            .pb(px(64.))
+            .gap(px(20.))
+            .child(dashboard::header(self, page, state, width, cx));
+        if let Some(error) = &state.error {
+            body = body.child(panel_message(
+                Lucide::TriangleAlert,
+                "读取测试记录失败",
+                error,
+                Some(pill(
+                    "tl-retry".into(),
+                    "重试".into(),
+                    false,
+                    Select::Reload,
+                    cx,
+                )),
+            ));
+        } else if let Some(report) = &state.report {
+            body = body.child(if state.comparing.is_some() {
+                comparison::view(state, report, inner, cx)
+            } else {
+                report_view(state, report, inner, window, cx)
+            });
+        } else {
+            {
+                let target = &page.target;
+                body = body.child(dashboard::body(state, target, inner, cx));
+            }
+        }
+        div()
+            .id("native-test-reports")
+            .track_scroll(&state.report_scroll)
+            .test_support()
+            .key_context("DolinaPluginPage")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pr(px(gutter))
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn ring_caption(passed: usize, total: usize) -> (String, &'static str) {
+    if total == 0 {
+        ("0".into(), "未执行")
+    } else {
+        (format!("{passed}/{total}"), "通过")
+    }
+}
+
+fn ring(passed: usize, failed: usize, total: usize, size: f32, id: &str, cx: &App) -> AnyElement {
+    let reduced = cx.reduce_motion();
+    let (count, label) = ring_caption(passed, total);
+    let drawing = gpui_kit::canvas(
+        |_, _, _| {},
+        move |b, _, w, cx| {
+            let r = size * 36. / 84.;
+            // Start the entrance on the first result, not on the empty loading frame.
+            let has_results = total > 0 && (passed > 0 || failed > 0);
+            let age = (!reduced && has_results).then(|| {
+                let start = w.use_keyed_state("tl-ring-start", cx, |_, _| Instant::now());
+                start.read(cx).elapsed().as_secs_f32()
+            });
+            let fraction = |delay: f32| {
+                age.map_or(1., |age| {
+                    theme::ease(((age - delay) / 0.9).clamp(0., 1.), [0.2, 0.8, 0.2, 1.])
+                })
+            };
+            let mut arc = |start: f32, length: f32, tone| {
+                if length <= 0. {
+                    return;
+                }
+                let line_width = size * 7. / 84.;
+                let mut path = gpui_kit::PathBuilder::stroke(px(line_width)).with_style(
+                    gpui_kit::PathStyle::Stroke(gpui_kit::StrokeOptions {
+                        line_width,
+                        line_cap: gpui_kit::LineCap::Round,
+                        ..Default::default()
+                    }),
+                );
+                let count = (length * 100.).ceil() as usize;
+                for i in 0..=count {
+                    let theta =
+                        (start + length * i as f32 / count as f32 - 0.25) * std::f32::consts::TAU;
+                    let p = point(
+                        b.center().x + px(r * theta.cos()),
+                        b.center().y + px(r * theta.sin()),
+                    );
+                    if i == 0 {
+                        path.move_to(p)
+                    } else {
+                        path.line_to(p)
+                    }
+                }
+                if let Ok(path) = path.build() {
+                    w.paint_path(path, color(tone));
+                }
+            };
+            arc(0., 1., theme::TRACK);
+            if !has_results {
+                return;
+            }
+            let n = total as f32;
+            let ok = passed as f32 / n;
+            let circumference = 36. * std::f32::consts::TAU;
+            let gap = 3. / circumference;
+            arc(0., (ok - gap).max(0.) * fraction(0.), theme::GREEN);
+            if failed > 0 {
+                let length = (failed as f32 / n - gap).max(2. / circumference);
+                arc(ok, length * fraction(0.15), theme::RED);
+            }
+            let duration = if failed > 0 { 1.05 } else { 0.9 };
+            if age.is_some_and(|age| age < duration) {
+                w.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
+    v_flex()
+        .id(format!("tl-ring-{id}"))
+        .size(px(size))
+        .flex_none()
+        .relative()
+        .items_center()
+        .justify_center()
+        .child(drawing)
+        .child(
+            div()
+                .text_size(px(if size < 80. { 16. } else { 20. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(count),
+        )
+        .child(detail(label).text_size(px(11.)))
+        .into_any_element()
+}
+fn report_view(
+    page: &Page,
+    report: &Report,
+    width: f32,
+    window: &mut Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let r = &report.run;
+    let source = page.overview.runs.iter().find(|s| s.run_id == r.run_id);
+    let title = source
+        .map(|r| r.title.as_str())
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!r.title.is_empty()).then_some(r.title.as_str()))
+        .unwrap_or("运行报告");
+    let (status, tone, _) = status(&r.state);
+    let summary = &report.summary;
+    let chip = if summary.failed > 0 {
+        format!("{} 项失败", summary.failed)
+    } else if r.state == "passed" {
+        "全部通过".into()
+    } else {
+        status.into()
+    };
+    let narrow = width <= evidence::SINGLE_COLUMN;
+    let mut info = v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    detail(chip)
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .text_color(color(tone))
+                        .bg(alpha(tone, 0.1)),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(10.))
+                .mt(px(6.))
+                .child(detail(dashboard::when(r)))
+                .when_some(r.ended_at, |el, end| {
+                    el.child(detail(format!(
+                        "用时 {}",
+                        dashboard::elapsed((end - r.started_at).num_milliseconds())
+                    )))
+                })
+                .when_some(report.source_title.as_ref(), |row, title| {
+                    row.child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(Icon::new(Lucide::MessageCircle).size(px(12.)))
+                            .child(detail(format!("对话「{title}」"))),
+                    )
+                })
+                .when_some(r.source.as_ref(), |row, source| {
+                    row.child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(Icon::new(Lucide::GitBranch).size(px(12.)))
+                            .child(detail(source.summary(&report.platforms))),
+                    )
+                })
+                .when(r.source.is_none(), |row| {
+                    row.child(detail(r.environment.clone()))
+                })
+                .child(detail("不调用模型")),
+        );
+    {
+        let platforms = if r.platforms.is_empty() {
+            source.map_or(&[][..], |run| run.platforms.as_slice())
+        } else {
+            &r.platforms
+        };
+        let mut lanes: Vec<_> = platforms.iter().collect();
+        lanes.sort_by_key(|lane| dashboard::platform_rank(&report.platforms, &lane.name));
+        for lane in lanes {
+            let mut bar = h_flex().flex_1().min_w_0().gap(px(3.));
+            for (i, result) in lane.results.iter().enumerate() {
+                let segment = div()
+                    .h(px(8.))
+                    .rounded(px(2.))
+                    .bg(color(self::status(result).1));
+                let segment = if cx.reduce_motion() {
+                    segment.w_full().into_any_element()
+                } else {
+                    let delay = (i as f32 * 0.022).min(0.55);
+                    segment
+                        .with_animation(
+                            format!("tl-lane-{}-{}-{i}", r.run_id, lane.name),
+                            Animation::new(Duration::from_secs_f32(0.35 + delay)),
+                            move |el, t| {
+                                let progress = theme::ease(
+                                    ((t * (0.35 + delay) - delay) / 0.35).clamp(0., 1.),
+                                    [0.2, 0.8, 0.2, 1.],
+                                );
+                                el.w(relative(progress)).opacity(progress)
+                            },
+                        )
+                        .into_any_element()
+                };
+                bar = bar.child(div().flex_1().child(segment));
+            }
+            let device = report
+                .cases
+                .iter()
+                .filter(|case| case.project == lane.name)
+                .find_map(|case| case.device_label.as_deref())
+                .or_else(|| {
+                    (!dashboard::platform_uses_device(&report.platforms, &lane.name))
+                        .then_some(r.environment.as_str())
+                });
+            let label = h_flex()
+                .gap(px(5.))
+                .w(px(if narrow { 96. } else { 210. }))
+                .min_w_0()
+                .child(detail(
+                    dashboard::platform_label(&report.platforms, &lane.name).to_owned(),
+                ))
+                .when(!narrow, |row| {
+                    row.when_some(device, |row, name| {
+                        row.child(
+                            detail(name.to_owned())
+                                .min_w_0()
+                                .truncate()
+                                .text_color(color(theme::FAINT))
+                                .text_size(px(11.5)),
+                        )
+                    })
+                });
+            let count = if lane.failed > 0 {
+                format!("{} 失败/{}", lane.failed, lane.total)
+            } else {
+                format!("{}/{}", lane.passed, lane.total)
+            };
+            info = info.child(
+                h_flex()
+                    .mt(px(9.))
+                    .gap(px(if narrow { 10. } else { 14. }))
+                    .child(label)
+                    .child(bar)
+                    .child(
+                        detail(count)
+                            .font_family(theme::mono(cx))
+                            .text_right()
+                            .when(lane.failed > 0, |el| el.text_color(color(theme::RED)))
+                            .w(px(if narrow { 60. } else { 76. })),
+                    ),
+            );
+        }
+    }
+    let mut row = h_flex()
+        .items_start()
+        .gap(px(if narrow { 14. } else { 20. }))
+        .child(ring(
+            summary.passed,
+            summary.failed,
+            summary.total,
+            if narrow { 64. } else { 84. },
+            &r.run_id,
+            cx,
+        ))
+        .child(info);
+    let action = dashboard::button_control(
+        "tl-compare",
+        "对比…",
+        Lucide::ArrowLeftRight,
+        false,
+        true,
+        Select::Compare,
+        cx,
+    )
+    .when_some(page.compare_focus.as_ref(), |b, h| b.track_focus(h));
+    let actions = h_flex()
+        .gap(px(8.))
+        .flex_wrap()
+        .child(action)
+        .when(summary.failed > 0 && r.state == "failed", |row| {
+            row.child(dashboard::button(
+                "tl-retry-failed",
+                "重跑失败",
+                Lucide::RefreshCw,
+                false,
+                true,
+                Select::RetryFailed,
+                cx,
+            ))
+        })
+        .child(trigger(
+            h_flex()
+                .id("tl-report-more")
+                .track_scroll(&page.more_anchor)
+                .size(px(28.))
+                .justify_center()
+                .rounded(px(7.))
+                .aria_label("更多操作")
+                .child(Icon::new(Lucide::Ellipsis).size(px(16.))),
+            Select::More,
+            cx,
+        ));
+    let mut header = frame()
+        .rounded(px(14.))
+        .gap(px(14.))
+        .p(px(if narrow { 16. } else { 20. }))
+        .bg(gpui_kit::linear_gradient(
+            110.,
+            gpui_kit::linear_color_stop(color(theme::LANE).blend(alpha(tone, 0.1)), 0.),
+            gpui_kit::linear_color_stop(color(theme::LANE), 0.58),
+        ));
+    if narrow {
+        header = header.child(row).child(actions);
+    } else {
+        row = row.child(actions);
+        header = header.child(row);
+    }
+    let (back_label, back_action) = if page.comparison_parent.is_some() {
+        ("两次对比", Select::Compare)
+    } else {
+        ("运行", Select::Back)
+    };
+    v_flex()
+        .gap(px(16.))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .child(dashboard::button(
+                    "tl-back",
+                    back_label,
+                    Lucide::ChevronLeft,
+                    false,
+                    true,
+                    back_action,
+                    cx,
+                ))
+                .child(detail(format!("/   {}", r.run_id))),
+        )
+        .child(header)
+        .children(
+            report
+                .diagnoses
+                .iter()
+                .map(|diagnosis| evidence::diagnosis(diagnosis, window, cx)),
+        )
+        .child(evidence::split(page, report, width, window, cx))
+        .children(report.errors.iter().map(|e| detail(plain_error(e))))
+        .into_any_element()
+}
+enum CodeFile {
+    Project {
+        root: PathBuf,
+        file: String,
+        line: usize,
+    },
+    Draft(String, String),
+}
+
+fn open_code(file: CodeFile, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::input::{Editor, EditorState, Position};
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    use std::io::{Error, Read};
+                    match file {
+                        CodeFile::Project { root, file, line } => {
+                            let root = root.canonicalize()?;
+                            let path = root.join(&file).canonicalize()?;
+                            if !path.starts_with(&root)
+                                || !path.is_file()
+                                || !matches!(
+                                    path.extension().and_then(|s| s.to_str()),
+                                    Some(
+                                        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+                                    )
+                                )
+                            {
+                                return Err(Error::other("用例源码必须是当前测试项目中的代码文件"));
+                            }
+                            let mut text = String::new();
+                            const LIMIT: u64 = 8 * 1024 * 1024;
+                            std::fs::File::open(&path)?
+                                .take(LIMIT + 1)
+                                .read_to_string(&mut text)?;
+                            if text.len() as u64 > LIMIT {
+                                return Err(Error::other("用例文件超过 8 MiB，无法预览"));
+                            }
+                            let title = path.strip_prefix(&root).unwrap().display().to_string();
+                            Ok((title, text, line.max(1)))
+                        }
+                        CodeFile::Draft(name, text) => Ok((name, text, 1)),
+                    }
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                let (title, text, line) = match result {
+                    Ok(code) => code,
+                    Err(error) => {
+                        w.push_notification(error.to_string(), cx);
+                        return;
+                    }
+                };
+                let row = line.min(text.lines().count().max(1)) - 1;
+                let language = if title.ends_with("js") || title.ends_with("jsx") {
+                    "javascript"
+                } else {
+                    "typescript"
+                };
+                let editor = cx.new(|cx| {
+                    EditorState::new(w, cx)
+                        .language(language)
+                        .line_number(true)
+                        .default_value(text)
+                });
+                let body = editor.clone();
+                w.open_dialog(cx, move |d, w, _| {
+                    d.centered()
+                        .title(title.clone())
+                        .width(px(820.).min(w.viewport_size().width - px(36.)))
+                        .child(
+                            Editor::new(&body)
+                                .readonly(true)
+                                .h(w.viewport_size().height * 0.6),
+                        )
+                });
+                editor.update(cx, |state, cx| {
+                    state.set_cursor_position(Position::new(row as u32, 0), w, cx)
+                });
+            });
+        })
+        .detach();
+}
+fn evidence_item(kind: &str, data: &Value) -> gpui_kit::Div {
+    let item = v_flex()
+        .gap(px(4.))
+        .child(detail(data["label"].as_str().unwrap_or("证据").to_owned()));
+    if kind == "check" {
+        let unit = data["unit"].as_str().unwrap_or("");
+        item.child(detail(format!("期望  {} {unit}", value(&data["expected"]))))
+            .child(
+                detail(format!("实际  {} {unit}", value(&data["actual"]))).text_color(color(
+                    if data["expected"] == data["actual"] {
+                        theme::GREEN
+                    } else {
+                        theme::RED
+                    },
+                )),
+            )
+    } else {
+        item.child(detail(value(&data["value"])))
+    }
+}
+
+impl Report {
+    // A run opened directly from the Run button is newer than the dashboard
+    // snapshot. Derive its lanes once from the same report, without another
+    // device enumeration or a full workspace refresh.
+    fn fill_platforms(&mut self) {
+        if !self.run.platforms.is_empty() || self.cases.is_empty() {
+            return;
+        }
+        let mut lanes = std::collections::BTreeMap::new();
+        for case in &self.cases {
+            let lane = lanes
+                .entry(&case.project)
+                .or_insert_with(|| dashboard::Platform {
+                    name: case.project.clone(),
+                    results: vec![],
+                    total: 0,
+                    passed: 0,
+                    failed: 0,
+                });
+            let result = case.result.as_deref().unwrap_or("running");
+            lane.total += 1;
+            if lane.results.len() < 24 {
+                lane.results.push(result.to_owned());
+            }
+            match result {
+                "passed" | "flaky" => lane.passed += 1,
+                "failed" => lane.failed += 1,
+                _ => {}
+            }
+        }
+        self.run.platforms = lanes.into_values().collect();
+    }
+    fn locate_step(&self, link: &ReportLink) -> Option<(String, usize, usize)> {
+        if self.run.run_id != link.run {
+            return None;
+        }
+        let index = self.cases.iter().position(|c| c.id == link.case)?;
+        let case = &self.cases[index];
+        let step = case
+            .attempts
+            .get(link.attempt)?
+            .steps
+            .iter()
+            .position(|s| s.step_id == link.step)?;
+        Some((case.project.clone(), index, step))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn standalone_evidence_keeps_its_identity_and_opens_the_matching_tab() {
+        let mut s: Step = serde_json::from_value(json!({
+            "category":"test.attach", "title":"Attach \"http\"", "stepId":"11",
+            "evidence":[{"kind":"http","data":{"label":"POST /quote"}}]
+        }))
+        .unwrap();
+        assert_eq!(s.label(), "POST /quote");
+        assert_eq!(s.initial_tab(), 2);
+        assert_eq!(s.step_id, "11");
+        s.category = Some("test.step".into());
+        s.title = "获取报价".into();
+        assert_eq!(s.label(), "获取报价");
+        s.evidence.push(Record {
+            kind: "check".into(),
+            data: json!({}),
+        });
+        assert_eq!(s.initial_tab(), 0);
+        s.category = Some("test.attach".into());
+        s.evidence = vec![Record {
+            kind: "observe".into(),
+            data: json!({"label":"结算页"}),
+        }];
+        assert_eq!(s.label(), "结算页");
+        s.evidence.clear();
+        assert_eq!(s.label(), "获取报价");
+        assert_eq!(s.initial_tab(), 0);
+    }
+
+    #[test]
+    fn card_counts_the_same_steps_as_the_report_tree() {
+        let attempt: Attempt = serde_json::from_value(json!({
+            "checks": [], "observations": [], "steps": [
+                {"stepId":"1","title":"fixture","category":"hook"},
+                {"stepId":"2","title":"登录","category":"test.step"},
+                {"stepId":"3","title":"expect","category":"expect"},
+                {"stepId":"4","title":"请求","category":"api","evidence":[{"kind":"http","data":{}}]},
+                {"stepId":"5","title":"断言","category":"expect","error":"不符"}
+            ]
+        })).unwrap();
+        assert_eq!(
+            attempt.displayed_step_number(attempt.initial_step().unwrap()),
+            3
+        );
+    }
+
+    #[test]
+    fn opens_the_mismatched_check_inside_a_failed_business_step() {
+        let attempt: Attempt = serde_json::from_value(json!({
+            "checks": [], "observations": [], "steps": [
+                {"stepId":"25","title":"结算","error":"优惠不符",
+                 "evidence":[{"kind":"http","data":{"status":200}}]},
+                {"stepId":"31","parentId":"25","title":"试算金额",
+                 "evidence":[{"kind":"check","data":{"expected":1000,"actual":1000}}]},
+                {"stepId":"37","parentId":"25","title":"显示金额","error":"优惠不符",
+                 "evidence":[{"kind":"check","data":{"expected":1000,"actual":900}}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(attempt.initial_step(), Some(2));
+    }
+}

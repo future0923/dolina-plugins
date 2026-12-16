@@ -1,0 +1,7 @@
+{
+  "name": "@dolina/testlab",
+  "version": "0.1.2",
+  "type": "module",
+  "exports": {".": "./index.ts"},
+  "peerDependencies": {"@playwright/test": "^1.65.2"}
+}

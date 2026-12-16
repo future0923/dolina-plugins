@@ -1,0 +1,14 @@
+{
+  "name": "testlab_desktop",
+  "cargo": {
+    "base64": "=0.22.1",
+    "tempfile": "=3.27.0"
+  },
+  "crates": {
+    "testlab_ui": {
+      "path": "crates/testlab-ui/src/lib.rs",
+      "deps": ["dolina_gpui", "gpui_kit", "serde", "serde_json", "uuid", "base64@0.22", "image", "chrono", "tempfile"]
+    }
+  },
+  "surfaces": ["testlab_ui::SURFACE"]
+}

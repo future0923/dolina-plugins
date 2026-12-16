@@ -1,0 +1,13 @@
+[package]
+name = "dolina-desktop"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+dolina = { path = "../../host/crates/dolina" }
+dolina_desktop_sdk = { path = "../../host/sdk/desktop/runtime" }
+libloading = "0.8"

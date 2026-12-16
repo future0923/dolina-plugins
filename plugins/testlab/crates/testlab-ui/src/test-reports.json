@@ -1,0 +1,46 @@
+{
+  "title": "测试",
+  "server": "testlab",
+  "list": "workspace_snapshot",
+  "report": "run_report",
+  "artifact": "artifact_get",
+  "purge": "artifact_purge",
+  "explore": "explore_start",
+  "trace": "explore_status",
+  "control": "explore_control",
+  "export": "explore_export",
+  "cancel": "run_cancel",
+  "retry": "run_retry",
+  "start": "run_start",
+  "devices": "device_manage",
+  "runs": "run_list",
+  "status": "run_status",
+  "inspect": "project_inspect",
+  "bind": "source_bind",
+  "writePrompt": "用 Test Lab 为当前项目补一条自动化用例。先确认业务规则和已有覆盖，再生成代码并运行验证。",
+  "referenceScheme": "testlab",
+  "platforms": [
+    {
+      "id": "ios",
+      "label": "iOS",
+      "kind": "device",
+      "create": "选机型和系统版本",
+      "register": "iOS 需要开发签名",
+      "installFolders": true
+    },
+    {
+      "id": "android",
+      "label": "Android",
+      "kind": "device",
+      "create": "需要先装对应系统镜像",
+      "register": "Android 需要 USB 调试"
+    },
+    {
+      "id": "api",
+      "label": "接口",
+      "kind": "service"
+    }
+  ],
+  "projects": "project_list",
+  "forget": "project_forget"
+}
