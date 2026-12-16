@@ -21,3 +21,38 @@
 2. 在仓库根目录运行 `python3 scripts/catalog.py /path/to/plugin.dolina`。可一次提供多个包。脚本需要 Python 3 和 Node.js，保留其他条目并拒绝覆盖同版本。
 3. 运行 `python3 scripts/catalog.py` 校验整个目录。检查新包内容和目录变更，只提交目录及对应的 packages 文件，推送至 main。
 4. GitHub Actions 会重新验证清单与 Ed25519 签名，创建缺少的 Release，并下载核对。发布任务无需签名私钥。若发布中断，可重新运行工作流。
+
+## 构建与签名
+
+此仓库同时维护 [禅道源码](./plugins/zentao) 和 [Test Lab 源码](./plugins/testlab)。[桌面构建](../../actions/workflows/desktop.yml) 将两个模块与同一提交的 [Dolina](https://github.com/future0923/Dolina) 和 SDK 配套编译，在各自系统上加载模块、检查入口并验证插件清单。工作流没有正式签名私钥。构建产物仅供验收，不能直接当作正式签名插件安装。
+
+维护者下载并审核通过的构建压缩包后，在对应源码版本的本地仓库运行以下命令。摘要取自对应 GitHub Actions 产物，密钥和输出目录须位于仓库外。
+
+```sh
+python3 scripts/sign.py "$ARCHIVE" --sha256 "$DIGEST" --key "$KEY" --out "$OUTPUT"
+python3 scripts/catalog.py "$OUTPUT"/*.dolina
+python3 scripts/catalog.py
+```
+
+目录按插件 ID、系统架构和 SDK 摘要分别记录版本。客户端根据运行平台和已加载的 SDK 选择包。相同插件的多个平台不会产生重复卡片。旧版客户端仍可获得对应的插件。签名流程不运行下载的程序。
+
+## 其他开发者如何发布
+
+自己的插件可以放在自己的 HTTPS Git 仓库。使用者从「添加市场」输入名称和仓库地址即可，更新也回到该仓库，不必提交给 Dolina 官方或在 GitHub 建 Release。
+
+例如在仓库根目录创建 `.dolina-plugin/marketplace.json`，并在 `plugins/notes` 放入带有 `dolina-plugin.json` 的声明式插件。
+
+```json
+{
+  "plugins": [
+    {
+      "name": "example.notes",
+      "description": "项目笔记",
+      "version": "1.0.0",
+      "source": "./plugins/notes"
+    }
+  ]
+}
+```
+
+请保持 name、插件 ID 和仓库地址稳定，更新时同时更新清单和插件版本。以上方式适用于声明式插件。可执行 Worker 有单独的权限审核要求。原生模块在主程序内运行，必须由客户端信任的发行方签名，放到自建服务器也不例外。直接托管本仓库的 registry.json 不会自动获得官方来源身份。

@@ -26,7 +26,7 @@ jobs:
             tag="package-$sha"
             file="packages/$sha.dolina"
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              title=$(jq -r --arg sha "$sha" '.plugins[] | select(.sha256 == $sha) | "\(.name) v\(.version)"' registry.json)
+              title=$(jq -r --arg sha "$sha" '.plugins[] | select(.sha256 == $sha) | "\(.name) v\(.version) · \(.platform)"' registry.json)
               gh release create "$tag" "$file" --target "$GITHUB_SHA" --title "$title" --notes "SHA-256: $sha"
             fi
             gh release download "$tag" -p "$sha.dolina" --dir "$RUNNER_TEMP"
