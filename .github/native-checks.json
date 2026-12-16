@@ -1,11 +1,11 @@
 [
   {
-    "runner": "macos-15",
-    "artifact": 16953977396,
-    "digest": "30fb72340242af9c5e73f744788617d793c6a628215686e61df2db50c3312763",
+    "runner": "macos-15-intel",
+    "artifact": 16953334067,
+    "digest": "d0daa0a6b4bd6d9d5aa0a53658db9118727057ef1b9e0932816288fee0f64e91",
     "packages": [
-      "1252006b5bc1166d4c0aaa52f7d084b10652be6a30da444e5ac9c800c967f9f6",
-      "39387e535a8a35a9837d6e0d182f1911911a846e882960efb5eeb56989368282"
+      "39d75abed4648c6f8fccf31573aee00b76942c982cef53b4ccaa5352ada2eec4",
+      "87437c7e795a95f34ed3125fc429583765ad3d0b315891ea9207021f7884ef8c"
     ]
   }
 ]
