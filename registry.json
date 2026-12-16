@@ -46,6 +46,17 @@
       "sha256": "39d75abed4648c6f8fccf31573aee00b76942c982cef53b4ccaa5352ada2eec4"
     },
     {
+      "id": "example.zentao",
+      "name": "禅道",
+      "version": "0.9.3",
+      "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
+      "platform": "windows-x86_64",
+      "sdk": "b698f94fe25a83f90a0008e59b120083630b2fcc2dda58e16fc6ad46b43fe9fc",
+      "desktop": "8d22e8db370f1cbed1d353744db37b43ffe7d66631e67c826a60c7b7fa3e0141",
+      "size": 593920,
+      "sha256": "4758832bb904983bde0ad3bb17013ace48eef7ea8e6ee49bdb606530bae831c8"
+    },
+    {
       "id": "testlab.mobile",
       "name": "Test Lab",
       "version": "0.2.6",
@@ -88,6 +99,17 @@
       "desktop": "adb93373a8fc0727f527fa633ae6195449a7215cc111b30c4b13839ac20d693d",
       "size": 7854080,
       "sha256": "87437c7e795a95f34ed3125fc429583765ad3d0b315891ea9207021f7884ef8c"
+    },
+    {
+      "id": "testlab.mobile",
+      "name": "Test Lab",
+      "version": "0.2.6",
+      "description": "让 Agent 探索 App、写 UI、接口和流程用例，在 iOS、Android 上运行并出报告。回归运行不调用模型。",
+      "platform": "windows-x86_64",
+      "sdk": "b698f94fe25a83f90a0008e59b120083630b2fcc2dda58e16fc6ad46b43fe9fc",
+      "desktop": "0de7e8772896663e9004cf0b26ddb34a2d76c4f5981602461c2af3551c0615a3",
+      "size": 8212480,
+      "sha256": "9b42e6426c83b310817ac6787bcd932efd4d6517c14a73c866b4813194b1ff4d"
     }
   ]
 }
