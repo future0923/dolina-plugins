@@ -2,7 +2,7 @@ name: Verify and release plugins
 on:
   push:
     branches: [main]
-    paths: ['registry.json', 'packages/**', 'scripts/catalog.py', '.github/workflows/release.yml']
+    paths: ['registry.json', 'scripts/catalog.py', 'scripts/release.py', '.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -21,14 +21,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/catalog.py > "$RUNNER_TEMP/packages"
-          while read -r sha; do
-            tag="package-$sha"
-            file="packages/$sha.dolina"
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              title=$(jq -r --arg sha "$sha" '.plugins[] | select(.sha256 == $sha) | "\(.name) v\(.version) · \(.platform)"' registry.json)
-              gh release create "$tag" "$file" --target "$GITHUB_SHA" --title "$title" --notes "SHA-256: $sha"
-            fi
-            gh release download "$tag" -p "$sha.dolina" --dir "$RUNNER_TEMP"
-            cmp "$file" "$RUNNER_TEMP/$sha.dolina"
-          done < "$RUNNER_TEMP/packages"
+          python3 scripts/catalog.py
+          python3 scripts/release.py
