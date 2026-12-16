@@ -1,0 +1,42 @@
+name: Check signed packages against matching clients
+on:
+  push:
+    branches: [main]
+    paths: ['.github/native-checks.json']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      runners: ${{ steps.matrix.outputs.runners }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: matrix
+        run: |
+          jq -e 'length > 0 and all(.[]; .runner | IN("ubuntu-24.04","macos-15","macos-15-intel","windows-2025"))' .github/native-checks.json
+          echo "runners=$(jq -c 'map(.runner) | unique' .github/native-checks.json)" >> "$GITHUB_OUTPUT"
+  check:
+    needs: select
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.select.outputs.runners) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python scripts/verify_native.py "${{ matrix.runner }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
