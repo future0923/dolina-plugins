@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "id": "example.zentao",
+      "name": "禅道",
+      "version": "0.9.3",
+      "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
+      "platform": "macos-aarch64",
+      "sdk": "1400cc0fee4a331976b1d472a2da6eebf90dc22752460d98776bf78ea43d5eac",
+      "desktop": "8d18ce3eafad976a95d6a72b7c0904917ff4c6587b6af45e720145431353d1cf",
+      "size": 631808,
+      "sha256": "7347a2e6f70e6cf8f5810f9dd099d2200fd73dc87d47945dcb74fad4917b49c7"
+    },
+    {
+      "id": "testlab.mobile",
+      "name": "Test Lab",
+      "version": "0.2.6",
+      "description": "让 Agent 探索 App、写 UI、接口和流程用例，在 iOS、Android 上运行并出报告。回归运行不调用模型。",
+      "platform": "macos-aarch64",
+      "sdk": "1400cc0fee4a331976b1d472a2da6eebf90dc22752460d98776bf78ea43d5eac",
+      "desktop": "0a43976c45433cffa039c8f1e0352c5d29ef8450c8c42d0b78a1eff44cb017e5",
+      "size": 7583744,
+      "sha256": "3d609fe9a48e73838163d28af6a939ac09861b3ae72b3c12b63d1ff4ee3c2fd4"
+    }
+  ]
+}
