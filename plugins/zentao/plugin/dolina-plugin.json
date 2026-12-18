@@ -5,11 +5,9 @@
   "description": "直接连接禅道，读取我的待办和有权查看的 Bug、任务与研发需求。",
   "version": "0.9.3",
   "api": "^1.9",
-  "runtime": {"node": ">=24 <27"},
-  "execution": "worker",
+  "execution": "native",
   "capabilities": ["network"],
-  "main": "main.mjs",
-  "files": ["sdk.mjs"],
+  "files": [],
   "contributes": {
     "views": [
       {"id": "zentao", "title": "禅道", "surface": "taskSource", "taskConnection": "sharedPassword",

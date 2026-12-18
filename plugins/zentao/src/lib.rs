@@ -34,7 +34,10 @@ impl Session for client::Session {
 pub const ADAPTER: Registration = Registration {
     plugin: "example.zentao",
     source: "zentao",
+    // Static hosts pin the data-only manifest. Signed modules bind the verified
+    // package digest at load time. The older digests cover legacy installations.
     fingerprints: &[
+        "8bb935899d2b22a7853666385b77cb23e1646a40de9f5ffd80f3aacd535bab2e",
         "5dc3e5332201250abea9b913bef1e26b098f0b22b6872816a6323b2d004e8864",
         "d1c0fd26b8e83b4f648b0f0ca374e6d76a75800bb333e7b4a76b9aeadfae5111",
     ],

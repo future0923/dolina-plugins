@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: future0923/Dolina
-          ref: 6a257adf75d771f4ee5261f8b3811086aeac0e09
+          ref: daa6d85accf35f06b948805387d8b5131a3f295e
           path: host
           persist-credentials: false
       - uses: actions/setup-node@v6

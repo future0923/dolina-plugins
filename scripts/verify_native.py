@@ -73,7 +73,7 @@ def check(build, archive, work):
         print(item['id'], item['platform'], 'signature and permission checks passed')
     run(probe, images['example.zentao'], images['testlab.mobile'])
     zen = work/'example.zentao'
-    with (zen/'main.mjs').open('ab') as f:
+    with (zen/'dolina-plugin.json').open('ab') as f:
         f.write(b' ')
     if '签名' not in run(host, '--plugin-worker-dev', 'validate', zen, ok=False):
         raise ValueError('Unexpected tamper rejection')

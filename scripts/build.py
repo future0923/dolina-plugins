@@ -69,7 +69,13 @@ shutil.copy2(release/('probe'+exe),out)
 run(out/('probe'+exe), *modules)
 run('cargo','build','--release','--manifest-path','plugins/testlab/Cargo.toml','--bin','testlab-writer')
 run('node','plugins/testlab/script/stage-native.mjs',out/'testlab')
-shutil.copytree('plugins/zentao/plugin',out/'zentao')
+# The native task source ships only data plus the separately signed module.
+zen = ROOT/'plugins/zentao/plugin'
+doc = json.loads((zen/'dolina-plugin.json').read_bytes())
+if (doc['execution'] != 'native' or 'main' in doc or 'runtime' in doc or doc['files']
+        or set(zen.iterdir()) != {zen/'dolina-plugin.json'}):
+    sys.exit('Unexpected executable or runtime in native ZenTao declaration')
+shutil.copytree(zen,out/'zentao')
 for name in ('zentao','testlab'):
     run(out/('dolina'+exe),'--plugin-worker-dev','validate',out/name)
 (out/'receipt.json').write_text(json.dumps(dict(sdk=abi,platform=os_name,
