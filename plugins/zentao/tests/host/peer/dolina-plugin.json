@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 1, "api": "^1.9", "execution": "worker",
+  "id": "qa.peer-source", "name": "离线移交测试", "version": "1.0.0",
+  "description": "仅供跨来源确认测试，无网络权限。",
+  "main": "main.mjs", "files": ["sdk.mjs"], "capabilities": [],
+  "contributes": {
+    "views": [
+      {"id":"incidents","title":"事件工单","surface":"taskSource","taskConnection":"sharedPassword",
+       "task":{
+         "connection":[
+           {"id":"url","label":"本机地址"},
+           {"id":"account","label":"示例账号"},
+           {"id":"secret","label":"模拟口令"},
+           {"id":"team","label":"团队","required":true},
+           {"id":"allowWrite","label":"允许模拟移交"},
+           {"id":"writeId","label":"允许移交的事件编号"}
+         ],
+         "kinds":[{"id":"incident","label":"事件","aliases":["inc-","事件"]}],
+         "operations":[{"id":"handoff","label":"移交","kinds":["incident"],"statuses":["待处理"],
+           "fields":[{"id":"ownerId","label":"接手人工号","required":true,"numeric":true}]}]
+       }},
+      {"id":"pickIncident","title":"事件工单…","surface":"composerSource","taskSource":"incidents"}
+    ]
+  }
+}

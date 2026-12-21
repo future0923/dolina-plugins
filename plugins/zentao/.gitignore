@@ -1,0 +1,10 @@
+
+.DS_Store
+**/target/
+node_modules/
+.env*
+*.pem
+*.sqlite*
+*.log
+*.local.json
+/dist/

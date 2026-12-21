@@ -1,0 +1,15 @@
+[package]
+name = "dolina-combined-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+dolina = { path = "../../../../../Dolina/crates/dolina" }
+dolina_gpui = { path = "../../../../../Dolina/crates/dolina_gpui" }
+dolina-zentao = { path = "../.." }
+dolina-zentao-ui = { path = "../../ui" }
+testlab-ui = { path = "../../../testlab/crates/testlab-ui" }

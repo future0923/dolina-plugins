@@ -1,9 +1,10 @@
 // Assemble an installable local service for the build machine. The source
 // manifest stays usable on machines that have not handed off a database.
 import {chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {dirname, join, resolve, sep} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const workspace = realpathSync(fileURLToPath(new URL('../',import.meta.url)));
 const [output,profile='release',...extra] = process.argv.slice(2);
@@ -29,7 +30,13 @@ try {
       throw Error('Invalid plugin file: '+name);
     const to = join(dest,name);
     mkdirSync(dirname(to),{recursive:true});
-    copyFileSync(from,to,constants.COPYFILE_EXCL);
+    if (name === 'dist/mysql-driver.mjs') {
+      const bundle = execFileSync(process.execPath, [join(workspace,'script/bundle-driver.mjs')], {maxBuffer:8*1024*1024});
+      writeFileSync(to,bundle,{flag:'wx'});
+      const driver = await import(pathToFileURL(to));
+      if (typeof driver.request !== 'function' || typeof driver.casesOf !== 'function')
+        throw Error('Test Lab 团队驱动缺少导出');
+    } else copyFileSync(from,to,constants.COPYFILE_EXCL);
   }
   mkdirSync(join(dest,'bin'));
   const binary = join(dest,executable);

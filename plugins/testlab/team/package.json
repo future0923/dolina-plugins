@@ -1,0 +1,1 @@
+{"name":"@dolina/testlab-team","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test *.test.mjs"},"dependencies":{"mysql2":"3.26.6"},"devDependencies":{"@babel/parser":"7.28.5","esbuild":"0.25.12"}}

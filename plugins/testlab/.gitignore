@@ -1,0 +1,11 @@
+node_modules/
+test-results/
+playwright-report/
+**/target/
+.DS_Store
+.env*
+*.pem
+*.sqlite*
+*.log
+*.local.json
+/dist/

@@ -1,0 +1,18 @@
+[package]
+name = "dolina-zentao"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dolina_plugin_sdk = { path = "../../../Dolina/crates/dolina_plugin_sdk" }
+base64 = "0.22"
+cookie = "0.18"
+md-5 = "0.10"
+regex = "1"
+serde = {version="1", features=["derive"]}
+serde_json = {version="1", features=["preserve_order"]}
+zeroize = "1"
+
+[dev-dependencies]
+dolina_plugin_api = { path="../../../Dolina/crates/dolina_plugin_api" }

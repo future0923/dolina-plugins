@@ -67,8 +67,7 @@ for name in ('zentao','testlab'):
 compile_host('probe',True)
 shutil.copy2(release/('probe'+exe),out)
 run(out/('probe'+exe), *modules)
-run('cargo','build','--release','--manifest-path','plugins/testlab/Cargo.toml','--bin','testlab-writer')
-run('cargo','build','--release','--manifest-path','plugins/testlab/Cargo.toml','-p','testlab-capture')
+run('node','plugins/testlab/script/build-native.mjs')
 run('node','plugins/testlab/script/stage-native.mjs',out/'testlab')
 # The native task source ships only data plus the separately signed module.
 zen = ROOT/'plugins/zentao/plugin'

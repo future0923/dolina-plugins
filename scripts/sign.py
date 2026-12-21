@@ -10,6 +10,13 @@ import zipfile
 from catalog import PUBLIC_KEY, ROOT, inspect, receipt, target
 
 
+def service_file(plugin, original, path):
+    if plugin == "testlab" and path == "dist/mysql-driver.mjs":
+        # Reproduce the bundle locally. Never evaluate files from the CI archive.
+        return subprocess.check_output(["node", ROOT / "plugins/testlab/script/bundle-driver.mjs"])
+    return (original / path).read_bytes()
+
+
 def sign(archive, expected, key, out):
     if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
         raise ValueError("CI artifact hash mismatch")
@@ -61,7 +68,7 @@ def sign(archive, expected, key, out):
                         raise ValueError("Writer platform mismatch")
                     if path.endswith(".sha256") and body.decode().strip() != hashlib.sha256(files[path.removesuffix(".sha256")]).hexdigest():
                         raise ValueError("Invalid writer checksum")
-                elif body != (original/path).read_bytes():
+                elif body != service_file(name, original, path):
                     raise ValueError("Unexpected service file " + path)
                 files[path] = body
             # desktop.dylib is the stable wire name on all three platforms.

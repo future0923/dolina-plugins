@@ -1,0 +1,14 @@
+[package]
+name = "testlab-plugin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dolina_plugin_sdk = { path = "../../../../../Dolina/crates/dolina_plugin_sdk" }
+testlab-storage = { path = "../testlab-storage" }
+base64 = "0.22"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
