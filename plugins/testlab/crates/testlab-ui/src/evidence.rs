@@ -457,7 +457,7 @@ fn tree(
                     )
                     .when_some(attempt.and_then(|a| a.duration_ms), |r, ms| {
                         r.child(
-                            detail(format!("{:.1}s", ms as f64 / 1000.))
+                            detail(elapsed(ms as i64))
                                 .text_size(px(11.))
                                 .font_family(theme::mono(cx))
                                 .text_color(color(theme::FAINT)),
@@ -483,6 +483,7 @@ fn tree(
                 .filter(|(j, step)| (page.case == i && page.step == Some(*j)) || step.in_tree())
                 .peekable();
             while let Some((j, s)) = visible.next() {
+                let indent = 18. * ancestors(a, s).filter(|p| p.in_tree()).count().min(4) as f32;
                 let selected = page.case == i && page.step == Some(j);
                 let last = visible.peek().is_none();
                 let step_focus = page
@@ -508,7 +509,7 @@ fn tree(
                         .flex_none()
                         .aria_selected(selected)
                         .relative()
-                        .pl(px(38.))
+                        .pl(px(38. + indent))
                         .pr(px(12.))
                         .py(px(6.))
                         .gap(px(9.))
@@ -528,7 +529,7 @@ fn tree(
                                 .absolute()
                                 .top_0()
                                 .bottom(if last { relative(0.5) } else { relative(0.) })
-                                .left(px(17.))
+                                .left(px(17. + indent))
                                 .w(px(1.))
                                 .bg(color(theme::LINE)),
                         )
@@ -536,7 +537,7 @@ fn tree(
                             div()
                                 .absolute()
                                 .top(relative(0.5))
-                                .left(px(17.))
+                                .left(px(17. + indent))
                                 .w(px(13.))
                                 .h(px(1.))
                                 .bg(color(theme::LINE)),
@@ -584,7 +585,7 @@ fn tree(
                                 "跳过".to_owned()
                             } else {
                                 s.duration_ms
-                                    .map(|ms| format!("{:.1}s", ms as f64 / 1000.))
+                                    .map(|ms| elapsed(ms as i64))
                                     .unwrap_or_default()
                             })
                             .font_family(theme::mono(cx))
@@ -713,6 +714,53 @@ fn table_values_preserve_types_and_keep_amounts_on_separate_lines() {
     assert_eq!(table_value(&json!("¥10.00")), "¥10.00");
 }
 
+// Device actions and screenshot notices are observations too, but carry no
+// comparison value. A recorded JSON null, in contrast, is a real value.
+fn observation_values<'a>(
+    step: &'a Step,
+    fallback: &'a [Value],
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    step.evidence
+        .iter()
+        .filter(|record| record.kind == "observe")
+        .map(|record| &record.data)
+        .chain(fallback)
+        .filter_map(|data| Some((data["label"].as_str().unwrap_or("证据"), data.get("value")?)))
+}
+
+#[test]
+fn comparison_distinguishes_action_metadata_from_recorded_values() {
+    let mut step: Step = serde_json::from_value(json!({
+        "stepId":"1","title":"操作","evidence":[
+            {"kind":"observe","data":{"kind":"device","label":"点击","durationMs":56,"failed":false}},
+            {"kind":"observe","data":{"kind":"screenshot","label":"截图未保存","reason":"sensitive"}},
+            {"kind":"check","data":{"label":"核对","expected":null,"actual":null,"value":1}}
+        ]
+    })).unwrap();
+    assert!(observation_values(&step, &[]).next().is_none());
+    let observations = [
+        json!({"kind":"device","label":"等待元素","durationMs":10}),
+        json!({"label":"空值","value":null}),
+        json!({"label":"数量","value":0}),
+        json!({"label":"开关","value":false}),
+        json!({"label":"文本","value":""}),
+    ];
+    let rows = |s: &Step, legacy: &[Value]| {
+        observation_values(s, legacy)
+            .map(|(label, v)| format!("{label}={}", value(v)))
+            .collect::<Vec<_>>()
+    };
+    let expected = ["空值=null", "数量=0", "开关=false", "文本="];
+    step.evidence.clear();
+    assert_eq!(rows(&step, &observations), expected);
+    step.evidence
+        .extend(observations.into_iter().map(|data| Record {
+            kind: "observe".into(),
+            data,
+        }));
+    assert_eq!(rows(&step, &[]), expected);
+}
+
 fn checks(
     a: &Attempt,
     s: &Step,
@@ -725,9 +773,13 @@ fn checks(
     // The enclosing business step shows its children's checks in the same table from every entry point.
     let table_only =
         comparison || (!records.is_empty() && !s.evidence.iter().any(|r| r.kind == "check"));
-    if a.steps.iter().all(|s| s.evidence.is_empty()) {
+    let fallback = if a.steps.iter().all(|s| s.evidence.is_empty()) {
         records.extend(a.checks.iter());
-    }
+        a.observations.as_slice()
+    } else {
+        &[]
+    };
+    let mut observations = observation_values(s, fallback).peekable();
     if let Some(v) = records
         .iter()
         .find(|v| v["expected"] != v["actual"])
@@ -870,19 +922,32 @@ fn checks(
             );
         }
         body = body.child(table);
-    } else if !s.evidence.iter().any(|r| r.kind == "observe") {
+    } else if observations.peek().is_none() {
         body = body.child(notice(Lucide::CircleCheck, "这一步没有核对项"));
     }
-    for r in s.evidence.iter().filter(|r| r.kind == "observe") {
-        body = body.child(evidence_item(&r.kind, &r.data));
-    }
-    if a.steps.iter().all(|s| s.evidence.is_empty()) {
-        for v in &a.observations {
-            body = body.child(evidence_item("observe", v));
-        }
+    for (label, observed) in observations {
+        body = body.child(
+            v_flex()
+                .gap(px(4.))
+                .child(detail(label.to_owned()))
+                .child(detail(value(observed))),
+        );
     }
     body.into_any_element()
 }
+fn http_address(data: &Value) -> String {
+    let protocol = match data["scheme"].as_str() {
+        Some("https") => "HTTPS · ",
+        Some("http") => "HTTP · ",
+        _ => "",
+    };
+    format!(
+        "{protocol}{}{}",
+        data["host"].as_str().unwrap_or_default(),
+        data["path"].as_str().unwrap_or_default()
+    )
+}
+
 fn http_records(
     step: &Step,
     page: &Page,
@@ -966,7 +1031,7 @@ fn http_records(
                     .flex_none(),
             )
             .child(
-                detail(data["path"].as_str().unwrap_or("").to_owned())
+                detail(http_address(data))
                     .text_color(color(theme::TEXT_2))
                     .flex_1()
                     .truncate(),
@@ -1109,6 +1174,56 @@ fn screenshot_metadata_fits_the_evidence_column() {
     assert!(!stack_screenshot(1100.));
 }
 
+// Only walk backwards so a malformed parent link cannot form a cycle.
+fn ancestors<'a>(a: &'a Attempt, s: &'a Step) -> impl Iterator<Item = &'a Step> {
+    let mut prior = a.steps.as_slice();
+    let mut parent = s.parent_id.as_deref();
+    std::iter::from_fn(move || {
+        let key = parent?;
+        let index = prior.iter().position(|p| p.step_id == key)?;
+        let current = &prior[index];
+        prior = &prior[..index];
+        parent = current.parent_id.as_deref();
+        Some(current)
+    })
+}
+fn step_log(s: &Step) -> AnyElement {
+    let title = match step_state(s) {
+        "passed" => "步骤通过",
+        "failed" => "步骤失败",
+        "skipped" => "跳过",
+        _ => "运行中",
+    };
+    let time = s
+        .duration_ms
+        .map(|n| format!(" · {}", elapsed(n as i64)))
+        .unwrap_or_default();
+    let mut rows = v_flex()
+        .gap(px(7.))
+        .child(detail(format!("{title}{time}")))
+        .child(detail(s.label().to_owned()));
+    for item in s
+        .evidence
+        .iter()
+        .filter(|e| e.kind == "observe" && e.data["kind"] == "device")
+    {
+        let d = &item.data;
+        rows = rows.child(detail(format!(
+            "{} · {}{}",
+            d["label"].as_str().unwrap_or("设备操作"),
+            elapsed(d["durationMs"].as_i64().unwrap_or(0)),
+            if d["failed"] == true {
+                " · 未完成"
+            } else {
+                ""
+            }
+        )));
+    }
+    if let Some(error) = s.error.as_deref() {
+        rows = rows.child(detail(plain_error(error)).text_color(color(theme::RED)));
+    }
+    frame().p(px(14.)).child(rows).into_any_element()
+}
 fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboard>) -> AnyElement {
     let narrow = width <= SINGLE_COLUMN;
     let Some((report, c, a, s)) = selection(page) else {
@@ -1143,7 +1258,7 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                     c.title
                 )))
                 .when_some(s.duration_ms, |e, ms| {
-                    e.child(detail(format!("· {:.1}s", ms as f64 / 1000.)))
+                    e.child(detail(format!("· {}", elapsed(ms as i64))))
                 })
                 .child(div().flex_1())
                 .child(trigger(
@@ -1183,7 +1298,11 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
         .iter()
         .filter(|record| record.kind == "check" && record.data["actual"] != record.data["expected"])
         .count();
-    let requests = s
+    let http_step = std::iter::once(s)
+        .chain(ancestors(a, s))
+        .find(|step| step.evidence.iter().any(|r| r.kind == "http"))
+        .unwrap_or(s);
+    let requests = http_step
         .evidence
         .iter()
         .filter(|record| record.kind == "http")
@@ -1309,9 +1428,32 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
     }
     let content = match page.evidence_tab {
         0 => checks(a, s, page.comparison_parent.is_some(), narrow, cx),
-        1 => artifacts::view(page, stack_screenshot(width), window, cx),
-        2 if s.evidence.iter().any(|record| record.kind == "http") => {
-            http_records(s, page, narrow, window, cx)
+        1 => {
+            let inherited = !s.artifacts.iter().any(|im| im.is_image())
+                && !artifacts::step_images(a, s).is_empty();
+            v_flex()
+                .gap(px(10.))
+                .when(inherited, |el| el.child(detail("所属步骤截图")))
+                .child(artifacts::view(page, stack_screenshot(width), window, cx))
+                .into_any_element()
+        }
+        2 if requests > 0 => {
+            let device = http_step
+                .evidence
+                .iter()
+                .any(|e| e.kind == "http" && e.data["source"] == "device");
+            let from = if s.step_id == http_step.step_id {
+                ""
+            } else {
+                "所属步骤 · "
+            };
+            v_flex()
+                .gap(px(10.))
+                .when(device, |el| {
+                    el.child(detail(format!("设备代理 · {from}按时间关联 · 已脱敏")))
+                })
+                .child(http_records(http_step, page, narrow, window, cx))
+                .into_any_element()
         }
         2 => {
             let calls = a
@@ -1338,7 +1480,19 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                 })
                 .collect::<Vec<_>>();
             if calls.is_empty() {
-                notice(Lucide::Server, "这一步没有接口请求")
+                notice(
+                    Lucide::Server,
+                    match report.network["state"]
+                        .as_str()
+                        .filter(|_| report.network["platform"] == c.project)
+                    {
+                        Some("waiting") => "代理待连接，尚未确认设备流量",
+                        Some("disconnected") => "代理已断开，记录可能不完整",
+                        Some("tls_error") => "HTTPS 无法解析，请检查测试证书",
+                        Some(_) => "此步骤未发现请求",
+                        None => "未开启网络采集",
+                    },
+                )
             } else {
                 frame()
                     .children(calls.into_iter().map(|call| {
@@ -1355,13 +1509,12 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                     .into_any_element()
             }
         }
-        _ if !artifacts::visible(page).is_empty() => {
-            artifacts::view(page, stack_screenshot(width), window, cx)
-        }
-        _ => match s.error.as_deref().or(a.error.as_deref()) {
-            Some(error) => detail(plain_error(error)).into_any_element(),
-            None => notice(Lucide::ScrollText, "这一步没有记录日志"),
-        },
+        _ if s.artifacts.iter().any(|a| a.content_type == "text/plain") => v_flex()
+            .gap(px(10.))
+            .child(step_log(s))
+            .child(artifacts::view(page, stack_screenshot(width), window, cx))
+            .into_any_element(),
+        _ => step_log(s),
     };
     let content = v_flex().px(px(PANEL_PADDING)).py(px(16.)).child(content);
     let content = if cx.reduce_motion() {
@@ -1412,30 +1565,175 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
         )
         .into_any_element()
 }
-pub(super) fn diagnosis(d: &Diagnosis, window: &Window, cx: &mut Context<Dashboard>) -> AnyElement {
+pub(super) fn open_diagnoses(open: &mut OpenPage, w: &mut Window, cx: &mut Context<Dashboard>) {
+    use gpui_kit::component::dialog::DialogEntrance;
+    let Some(page) = open.reports.as_mut() else {
+        return;
+    };
+    let Some(report) = page.report.as_ref().filter(|r| !r.diagnoses.is_empty()) else {
+        return;
+    };
+    let run = report.run.run_id.clone();
+    let slot = open.slot.clone();
+    let focus = cx.focus_handle();
+    page.diagnosis_panel = Some(focus.clone());
+    page.pending_diagnosis = None;
+    let panel = focus.clone();
+    let owner = cx.weak_entity();
+    w.open_dialog(cx, move |dialog, w, cx| {
+        let cards = owner
+            .update(cx, |ws, cx| {
+                let open = ws
+                    .plugin_surface
+                    .open
+                    .as_ref()
+                    .filter(|o| Arc::ptr_eq(&o.slot, &slot))?;
+                let state = open.reports.as_ref()?;
+                let report = state.report.as_ref().filter(|r| r.run.run_id == run)?;
+                let mut cards = v_flex()
+                    .id("tl-diagnosis-list")
+                    .max_h(w.viewport_size().height * 0.65)
+                    .overflow_y_scroll()
+                    .gap(px(12.))
+                    .px(px(18.))
+                    .pb(px(18.));
+                for d in report.diagnoses.iter().rev() {
+                    cards = cards.child(diagnosis(
+                        d,
+                        state,
+                        open.target.source.delete_diagnosis.is_some(),
+                        w,
+                        cx,
+                    ));
+                }
+                Some(cards)
+            })
+            .ok()
+            .flatten();
+        dialog
+            .centered()
+            .width(px(620.).min(w.viewport_size().width - px(32.)))
+            .entrance(DialogEntrance::Fade)
+            .rounded(px(16.))
+            .p_0()
+            .bg(color(theme::DIALOG))
+            .on_ok(|_, _, _| false)
+            .child(
+                v_flex()
+                    .id("tl-diagnosis-panel")
+                    .test_support()
+                    .track_focus(&panel)
+                    .on_key_down(dismiss_panel)
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .px(px(18.))
+                            .pt(px(18.))
+                            .gap(px(8.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Icon::new(Lucide::Bot).size(px(16.)))
+                            .child("Agent 诊断"),
+                    )
+                    .children(cards),
+            )
+    });
+    w.focus(&focus, cx);
+}
+
+pub(super) fn delete_diagnosis(
+    open: &mut OpenPage,
+    id: String,
+    w: &mut Window,
+    cx: &mut Context<Dashboard>,
+) {
+    let Some(page) = open.reports.as_mut() else {
+        return;
+    };
+    let Some(report) = page.report.as_ref() else {
+        return;
+    };
+    if page.deleting_diagnosis
+        || page.pending_diagnosis.as_ref() != Some(&id)
+        || !report.diagnoses.iter().any(|d| d.id == id)
+    {
+        return;
+    }
+    let Some(method) = open.target.source.delete_diagnosis.clone() else {
+        return;
+    };
+    let run = report.run.run_id.clone();
+    let slot = open.slot.clone();
+    let target = open.target.clone();
+    let args = json!({"runId":run,"id":id});
+    page.deleting_diagnosis = true;
+    if let Some(focus) = &page.diagnosis_panel {
+        w.focus(focus, cx);
+    }
+    cx.spawn_in(w, async move |ws, cx| {
+        let result = cx
+            .background_spawn(async move { target.call(&method, args) })
+            .await;
+        let _ = ws.update_in(cx, |ws, w, cx| {
+            let Some(page) = ws
+                .plugin_surface
+                .open
+                .as_mut()
+                .filter(|o| Arc::ptr_eq(&slot, &o.slot))
+                .and_then(|o| o.reports.as_mut())
+            else {
+                return;
+            };
+            page.deleting_diagnosis = false;
+            let Some(report) = page.report.as_ref().filter(|r| r.run.run_id == run) else {
+                return;
+            };
+            page.pending_diagnosis = None;
+            if let Err(e) = result {
+                w.push_notification(e, cx);
+            } else if report.diagnoses.iter().all(|d| d.id == id)
+                && page
+                    .diagnosis_panel
+                    .as_ref()
+                    .is_some_and(|p| p.contains_focused(w, cx))
+            {
+                w.close_dialog(cx);
+            }
+            if page.requested.as_ref() == Some(&run) {
+                ws.load_test_reports(Some(run), w, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn diagnosis(
+    d: &Diagnosis,
+    page: &Page,
+    can_delete: bool,
+    window: &Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    let confirming = page.pending_diagnosis.as_ref() == Some(&d.id);
     let mut header = h_flex()
         .flex_wrap()
         .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .child("Agent 诊断"),
-        )
-        .child(detail(format!(
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .child(format!(
             "{}{} 保存",
             d.agent
                 .as_ref()
-                .map(|a| format!("{a} · "))
+                .map(|s| format!("{s} · "))
                 .unwrap_or_default(),
             d.at.with_timezone(&chrono::Local).format("%H:%M")
-        )));
-    if let (Some(id), Some(title)) = (d.source_conversation, &d.source_title) {
+        ));
+    if let (Some(id), Some(_)) = (d.source_conversation, &d.source_title) {
         header = header.child(trigger(
             h_flex()
                 .id(format!("tl-diagnosis-{}", d.id))
-                .child(detail(format!("在对话「{title}」里看")).underline()),
-            Select::Source(id),
+                .child(detail("在对话里看").underline()),
+            Select::DiagnosisChat(id),
             cx,
         ));
     }
@@ -1483,20 +1781,83 @@ pub(super) fn diagnosis(d: &Diagnosis, window: &Window, cx: &mut Context<Dashboa
         .border_1()
         .border_color(gpui_kit::rgba(0x8fa3bf40))
         .bg(gpui_kit::rgba(0x8fa3bf0f))
+        .flex_none()
         .child(
-            Icon::new(Lucide::Bot)
-                .mt(px(3.))
-                .size(px(14.))
-                .text_color(color(theme::SLATE)),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(header)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.8))
+                        .child(gpui_kit::StyledText::new(text).with_runs(runs)),
+                )
+                .when(confirming, |col| {
+                    col.child(
+                        h_flex()
+                            .flex_wrap()
+                            .mt(px(7.))
+                            .gap(px(8.))
+                            .child(
+                                detail("删除这条诊断？原对话和报告会保留。")
+                                    .flex_1()
+                                    .min_w(px(150.)),
+                            )
+                            .when(!page.deleting_diagnosis, |row| {
+                                row.child(trigger(
+                                    h_flex()
+                                        .id("tl-diag-cancel")
+                                        .aria_label("取消")
+                                        .px(px(10.))
+                                        .h(px(26.))
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .border_color(color(theme::LINE))
+                                        .text_size(px(12.))
+                                        .child("取消"),
+                                    Select::DiagnosisConfirm(None),
+                                    cx,
+                                ))
+                                .child(trigger(
+                                    h_flex()
+                                        .id("tl-diag-delete")
+                                        .aria_label("删除")
+                                        .px(px(10.))
+                                        .h(px(26.))
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .border_color(alpha(theme::RED, 0.4))
+                                        .bg(alpha(theme::RED, 0.14))
+                                        .text_color(color(theme::RED))
+                                        .text_size(px(12.))
+                                        .child("删除"),
+                                    Select::DiagnosisDelete(d.id.clone()),
+                                    cx,
+                                ))
+                            })
+                            .when(page.deleting_diagnosis, |row| row.child(detail("删除中…"))),
+                    )
+                }),
         )
-        .child(
-            v_flex().flex_1().min_w_0().gap(px(3.)).child(header).child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(20.8))
-                    .child(gpui_kit::StyledText::new(text).with_runs(runs)),
-            ),
-        );
+        .when(can_delete && !confirming, |card| {
+            card.child(trigger(
+                h_flex()
+                    .id(format!("tl-diag-ask-{}", d.id))
+                    .aria_label(format!(
+                        "删除 {} 的诊断",
+                        d.at.with_timezone(&chrono::Local).format("%H:%M")
+                    ))
+                    .size(px(28.))
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_color(color(theme::MUTED))
+                    .child(Icon::new(Lucide::Trash).size(px(14.))),
+                Select::DiagnosisConfirm(Some(d.id.clone())),
+                cx,
+            ))
+        });
     if cx.reduce_motion() {
         card.into_any_element()
     } else {
@@ -1542,4 +1903,20 @@ pub(super) fn split(
                 .child(panel(page, width, window, cx)),
         )
         .into_any_element()
+}
+
+#[test]
+fn protocol_comes_only_from_recorded_evidence() {
+    assert_eq!(
+        http_address(&json!({"scheme":"https","host":"demo.test","path":"/api"})),
+        "HTTPS · demo.test/api"
+    );
+    assert_eq!(
+        http_address(&json!({"scheme":"http","path":"/api"})),
+        "HTTP · /api"
+    );
+    assert_eq!(
+        http_address(&json!({"host":"demo.test","path":"/api"})),
+        "demo.test/api"
+    );
 }

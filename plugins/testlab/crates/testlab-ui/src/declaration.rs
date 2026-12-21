@@ -32,6 +32,36 @@ pub(crate) struct TestReports {
     pub start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<String>,
+    #[serde(
+        default,
+        rename = "networkConfigure",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_configure: Option<String>,
+    #[serde(
+        default,
+        rename = "networkStatus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_status: Option<String>,
+    #[serde(
+        default,
+        rename = "deleteSimulator",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delete_simulator: Option<String>,
+    #[serde(
+        default,
+        rename = "clearExperience",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub clear_experience: Option<String>,
+    #[serde(
+        default,
+        rename = "deleteDiagnosis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delete_diagnosis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,7 +201,19 @@ fn compatible_tool(field: &str, category: &str, tools: &Value) -> bool {
         && spec.get("target").is_none()
         && valid_reset
         && flag("userAction", SURFACE.user_actions.contains(&method))
-        && flag("uiOnly", matches!(field, "projects" | "forget" | "bind"))
+        && flag(
+            "uiOnly",
+            matches!(
+                field,
+                "projects"
+                    | "forget"
+                    | "bind"
+                    | "networkConfigure"
+                    | "deleteSimulator"
+                    | "clearExperience"
+                    | "deleteDiagnosis"
+            ),
+        )
         && flag(
             "notifyChanges",
             matches!(field, "start" | "cancel" | "retry"),
@@ -197,6 +239,11 @@ pub(super) fn accepts(value: &Value) -> bool {
         ("export", "read"),
         ("projects", "read"),
         ("devices", "device"),
+        ("networkConfigure", "device"),
+        ("networkStatus", "read"),
+        ("deleteSimulator", "destructive"),
+        ("clearExperience", "destructive"),
+        ("deleteDiagnosis", "destructive"),
         ("control", "device"),
         ("explore", "device"),
         ("start", "execute"),
@@ -208,6 +255,16 @@ pub(super) fn accepts(value: &Value) -> bool {
     ]
     .iter()
     .all(|&(field, category)| compatible_tool(field, category, tools))
+        && ["team_bind"]
+            .iter()
+            .all(|method| {
+                tools.get(*method).is_some_and(|spec| {
+                    spec["category"] == "execute"
+                        && spec["userAction"] == true
+                        && spec["uiOnly"] == true
+                        && spec.get("target").is_none()
+                })
+            })
         && run_job(value)
 }
 

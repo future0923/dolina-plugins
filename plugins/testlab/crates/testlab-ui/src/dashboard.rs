@@ -2,10 +2,48 @@ use super::*;
 use gpui_kit::{linear_color_stop, linear_gradient};
 use std::collections::BTreeMap;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CatalogItem {
+    title: String,
+    projects: Vec<String>,
+    published: bool,
+    catalog_key: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    file: Option<String>,
+    /// In a team project: published, edited or draft.
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// Who created each team case and which cases the newest team version changed.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct TeamCases {
+    newer: Vec<String>,
+    creators: HashMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Overview {
+    pub(super) split: bool,
+    pub(super) pending: bool,
+    pub(super) cached: bool,
+    pub(super) mysql: bool,
+    #[serde(rename = "hasDevices")]
+    pub(super) has_devices: bool,
+    #[serde(rename = "hasExperience")]
+    pub(super) has_experience: bool,
     pub runs: Vec<Run>,
+    pub(super) catalog: Option<Vec<CatalogItem>>,
+    #[serde(rename = "catalogIssue")]
+    catalog_issue: Option<String>,
+    experience: Experience,
+    #[serde(rename = "teamCases")]
+    team_cases: Option<TeamCases>,
     rules: Vec<Rule>,
     pub(super) devices: Vec<Device>,
     candidates: Vec<Device>,
@@ -15,24 +53,21 @@ pub(super) struct Overview {
     reset: ResetText,
 }
 /// What the plugin says about resetting its devices.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub(super) struct ResetText {
-    /// Tooltip of the disabled reset button.
-    unavailable: SharedString,
     /// Body of the reset confirmation.
     warning: SharedString,
 }
 impl Default for ResetText {
     fn default() -> Self {
         Self {
-            unavailable: "当前设备不支持重置".into(),
             warning: "抹掉这台设备里的 App、数据和登录状态，无法撤销。".into(),
         }
     }
 }
 /// The plugin's own service, such as its name and the runtime it drives.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ServiceInfo {
     label: String,
@@ -54,7 +89,7 @@ fn service_info<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ServiceInf
         Field::Info(info) => info,
     })
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Platform {
     pub(super) name: String,
     pub(super) results: Vec<String>,
@@ -62,7 +97,7 @@ pub(super) struct Platform {
     pub(super) passed: usize,
     pub(super) failed: usize,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Rule {
     pub(super) id: String,
     title: String,
@@ -71,7 +106,7 @@ struct Rule {
     platforms: BTreeMap<String, CellResult>,
     history: Vec<bool>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct RuleChange {
     at: chrono::DateTime<chrono::Utc>,
     source: String,
@@ -93,13 +128,15 @@ pub(super) fn change_badge(change: &RuleChange) -> gpui_kit::Div {
         .child(Icon::new(Lucide::Pencil).size(px(11.)))
         .child(label)
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct CellResult {
     run: String,
     passed: bool,
 }
 #[derive(Clone, Deserialize)]
 pub(super) struct Device {
+    #[serde(default)]
+    proxy: Option<String>,
     /// Display model, system version and frame, as the plugin presents them.
     #[serde(default)]
     model: Option<String>,
@@ -125,14 +162,18 @@ pub(super) struct Device {
     progress: Option<f32>,
     #[serde(default, rename = "canReset")]
     can_reset: bool,
+    #[serde(default, rename = "canDelete")]
+    can_delete: bool,
     #[serde(default, deserialize_with = "preview_image")]
     preview: Option<Arc<gpui_kit::Image>>,
+    #[serde(default)]
+    captured: Option<u64>,
     name: String,
     pub(super) id: String,
     pub(super) platform: String,
     pub(super) state: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Issue {
     message: String,
 }
@@ -183,18 +224,25 @@ pub(super) fn button_control(
     cx: &mut Context<Dashboard>,
 ) -> impl IntoElement + StatefulInteractiveElement {
     let keyboard = choice.clone();
-    action(id, Some(icon), text, primary)
-        .h(px(if small { 26. } else { 32. }))
-        .px(px(if small { 10. } else { 14. }))
-        .rounded(px(if small { 7. } else { 9. }))
-        .text_size(px(if small { 12. } else { 13.5 }))
-        .on_click(cx.listener(move |ws, _, w, cx| ws.test_report_select(choice.clone(), w, cx)))
-        .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
-            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                ws.test_report_select(keyboard.clone(), w, cx)
-            }
-        }))
+    let destructive = matches!(&choice, Select::DeviceAction(verb, _, _) if verb == "delete");
+    action_style(
+        id,
+        Some(Icon::new(icon).size(px(14.)).into_any_element()),
+        text,
+        primary,
+        destructive,
+    )
+    .h(px(if small { 26. } else { 32. }))
+    .px(px(if small { 10. } else { 14. }))
+    .rounded(px(if small { 7. } else { 9. }))
+    .text_size(px(if small { 12. } else { 13.5 }))
+    .on_click(cx.listener(move |ws, _, w, cx| ws.test_report_select(choice.clone(), w, cx)))
+    .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
+        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+            cx.stop_propagation();
+            ws.test_report_select(keyboard.clone(), w, cx)
+        }
+    }))
 }
 #[derive(Deserialize, Clone)]
 pub(crate) struct ProjectRow {
@@ -232,13 +280,19 @@ fn project_header(
         .projects
         .iter()
         .find(|p| Some(&p.root) == open.project.as_ref());
+    let team = super::team::chip(page, cx);
     let Some(focus) = page
         .project_focus
         .as_ref()
         .filter(|_| !page.projects.is_empty())
     else {
-        return muted(format!("插件「{}」 · {name}", open.target.name))
+        return h_flex()
+            .flex_wrap()
+            .min_w_0()
+            .gap(px(4.))
             .line_height(px(16.5))
+            .child(muted(format!("插件「{}」 · {name}", open.target.name)))
+            .when_some(team, |line, chip| line.child(muted("·")).child(chip))
             .into_any_element();
     };
     h_flex()
@@ -281,6 +335,7 @@ fn project_header(
                     }
                 })),
         )
+        .when_some(team, |line, chip| line.child(muted("·")).child(chip))
         .when_some(current, |line, p| {
             line.child(muted("·"))
                 .child(project_card::rich(&p.source, 12.5, theme::FAINT, cx))
@@ -312,7 +367,7 @@ pub(super) fn header(
     if let Some(detail) = &data.service.detail {
         meta.push(detail.clone())
     }
-    if seen {
+    if seen && (!data.split || data.has_devices) {
         let online = data.devices.iter().filter(|d| d.state == "idle").count();
         meta.push(format!("{online} 台设备空闲"));
         let off = data.devices.iter().filter(|d| d.state == "offline").count();
@@ -379,7 +434,7 @@ pub(super) fn header(
                                 if page.starting {
                                     "启动中…"
                                 } else {
-                                    "运行…"
+                                    "批量运行…"
                                 },
                                 Lucide::Play,
                                 true,
@@ -392,9 +447,15 @@ pub(super) fn header(
         )
         .into_any_element()
 }
-fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement {
+fn tabs(page: &Page, provider: &str, window: &Window, cx: &mut Context<Dashboard>) -> AnyElement {
     let data = &page.overview;
-    let counts = [data.runs.len(), data.rules.len(), data.devices.len()];
+    let counts = [
+        data.runs.len(),
+        data.rules.len(),
+        data.devices.len() + usize::from(page.pending_simulator.is_some()),
+        data.experience.rows.len(),
+        data.catalog.as_ref().map_or(0, Vec::len),
+    ];
     let bad = data
         .rules
         .iter()
@@ -402,6 +463,7 @@ fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement 
         .count();
     let mut group = h_flex()
         .id("tl-tablist")
+        .flex_wrap()
         .role(Role::TabList)
         .aria_label("测试工作区")
         .p(px(3.))
@@ -410,7 +472,7 @@ fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement 
         .border_1()
         .border_color(color(theme::LINE_SOFT))
         .bg(color(theme::FIELD));
-    for (i, title) in ["运行", "规则", "设备"].into_iter().enumerate() {
+    for (i, title) in [(4, "用例"), (0, "运行记录"), (1, "规则"), (2, "设备"), (3, "项目经验")] {
         let selected = page.tab == i;
         group = group.child(
             h_flex()
@@ -440,7 +502,10 @@ fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement 
                         .text_color(color(if selected { theme::TEXT } else { theme::MUTED }))
                         .child(title),
                 )
-                .child(muted(counts[i].to_string()))
+                .when(!page.waiting_for(i), |tab| {
+                    tab.child(muted(counts[i].to_string()).text_size(px(11.5))
+                        .when(selected, |n| n.text_color(color(theme::MUTED))))
+                })
                 .when(i == 1 && bad > 0, |b| {
                     b.child(muted(format!("{bad} 失败")).text_color(color(theme::RED)))
                 })
@@ -449,10 +514,10 @@ fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement 
                 )
                 .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, win, cx| {
                     let next = match e.keystroke.key.as_str() {
-                        "right" => (i + 1) % 3,
-                        "left" => (i + 2) % 3,
-                        "home" => 0,
-                        "end" => 2,
+                        "right" => (i + 1) % 5,
+                        "left" => (i + 4) % 5,
+                        "home" => 4,
+                        "end" => 3,
                         "enter" | "space" => i,
                         _ => return,
                     };
@@ -466,14 +531,27 @@ fn tabs(page: &Page, provider: &str, cx: &mut Context<Dashboard>) -> AnyElement 
         .gap(px(10.))
         .child(group)
         .child(div().flex_1())
-        .child(muted(match page.tab {
-            0 => "回归运行按代码执行，不调用模型".to_owned(),
+        .when_some(page.catalog_query.as_ref().filter(|_| page.tab == 4), |bar, query| {
+            use gpui_kit::{Focusable as _, component::input::Input};
+            let focused = query.read(cx).focus_handle(cx).is_focused(window);
+            bar.child(
+                div().id("tl-launch-search").test_support().w(px(250.)).max_w_full().ml_auto()
+                    .child(Styled::h(Input::new(query).appearance(false), px(32.)).w_full()
+                        .px(px(10.)).py(px(5.)).text_size(px(13.)).rounded(px(8.))
+                        .bg(color(theme::RAISED)).border_1()
+                        .border_color(color(if focused { theme::ACCENT } else { theme::LINE }))
+                        .aria_label("搜索用例")),
+            )
+        })
+        .when(page.tab != 4, |bar| bar.child(muted(match page.tab {
+            0 => "仅显示正式运行".to_owned(),
             1 => "期望值只写在规则文件里".to_owned(),
+            3 => "同项目的新对话会按需使用，操作权限不变".to_owned(),
             _ => format!("{provider} 创建的模拟器和登记的真机"),
-        }))
+        })))
         .into_any_element()
 }
-fn loading(provider: &str, width: f32, cx: &App) -> AnyElement {
+fn loading(provider: &str, subject: &str, width: f32, cx: &App) -> AnyElement {
     use gpui_kit::component::{Sizable as _, spinner::Spinner};
     let bar = |i: usize, w: f32, h: f32| {
         let block = div()
@@ -516,7 +594,7 @@ fn loading(provider: &str, width: f32, cx: &App) -> AnyElement {
                 .py(px(12.))
                 .gap(px(8.))
                 .child(Spinner::new().small())
-                .child(detail(format!("正在从 {provider} 读取运行记录…"))),
+                .child(detail(format!("正在从 {provider} 读取{subject}…"))),
         )
         .children((0..5).map(|i| {
             h_flex()
@@ -540,13 +618,27 @@ fn loading(provider: &str, width: f32, cx: &App) -> AnyElement {
         }))
         .into_any_element()
 }
-fn empty(icon: Lucide, cx: &mut Context<Dashboard>) -> AnyElement {
+enum EmptyView {
+    Cases,
+    History,
+    Invalid,
+}
+
+fn empty(icon: Lucide, view: EmptyView, cx: &mut Context<Dashboard>) -> AnyElement {
+    let (id, title, hint) = match view {
+        EmptyView::Cases => ("tl-empty-cases", "还没有可运行的用例", "告诉 Agent 想测什么，确认步骤和预期结果后再写入用例。"),
+        EmptyView::History => ("tl-empty-history", "还没有正式运行记录", "在「用例」里点击运行，结果会显示在这里。编写时的试跑不计入记录。"),
+        EmptyView::Invalid => ("tl-empty-invalid", "暂时无法读取用例", "请检查测试工程和 testlab.flows.json"),
+    };
     v_flex().id("tl-empty").test_support().w_full().items_center().gap(px(10.)).pt(px(56.)).pb(px(60.)).px(px(24.)).border_1().border_dashed().border_color(color(theme::LINE)).rounded(px(14.))
         .child(h_flex().items_center().justify_center().size(px(64.)).rounded(px(20.)).border_1().border_color(theme::alpha(theme::ACCENT,0.25)).relative().child(gpui_kit::svg().path(theme::PLUGIN_EMPTY_GLOW).absolute().inset_0().size_full().text_color(color(theme::ACCENT))).child(Icon::new(icon).size(px(26.)).text_color(color(theme::ACCENT_TEXT))))
-        .child(div().mt(px(6.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("还没有运行记录"))
-        .child(div().max_w(px(440.)).text_center().text_size(px(13.)).line_height(px(20.8)).text_color(color(theme::MUTED)).child("让 Agent 先搭好测试工程，探索 App 并写出第一条用例。用例写好后，回归运行不再调用模型。"))
+        .child(div().id(id).test_support().mt(px(6.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().max_w(px(440.)).text_center().text_size(px(13.)).line_height(px(20.8)).text_color(color(theme::MUTED)).child(hint))
+        .when(matches!(view, EmptyView::Cases), |body| body
         .child(h_flex().mt(px(8.)).gap(px(8.)).child(button("tl-empty-agent","让 Agent 写用例",Lucide::Bot,true,false,Select::Agent,cx)).child(button("tl-empty-devices","看设备",Lucide::Monitor,false,false,Select::Tab(2),cx)))
-        .child(h_flex().mt(px(16.)).gap(px(18.)).flex_wrap().justify_center().children(["Agent 探索 App","写成用例代码","运行并看报告"].into_iter().enumerate().map(|(i,s)|h_flex().gap(px(6.)).child(h_flex().size(px(18.)).justify_center().rounded_full().bg(color(theme::RAISED)).text_size(px(11.)).text_color(color(theme::MUTED)).child((i+1).to_string())).child(detail(s))))).into_any_element()
+        .child(h_flex().mt(px(16.)).gap(px(18.)).flex_wrap().justify_center().children(["梳理场景","确认方案","编写用例"].into_iter().enumerate().map(|(i,s)|h_flex().gap(px(6.)).child(h_flex().size(px(18.)).justify_center().rounded_full().bg(color(theme::RAISED)).text_size(px(11.)).text_color(color(theme::MUTED)).child((i+1).to_string())).child(detail(s)))))
+        )
+        .into_any_element()
 }
 pub(super) fn elapsed(ms: i64) -> String {
     if ms < 1000 {
@@ -572,7 +664,10 @@ fn pulse(data: &Overview, width: f32, cx: &mut Context<Dashboard>) -> AnyElement
     let recent: Vec<_> = data
         .runs
         .iter()
-        .filter(|r| matches!(r.state.as_str(), "passed" | "failed" | "error"))
+        .filter(|r| {
+            matches!(r.state.as_str(), "passed" | "failed" | "error")
+                && !matches!(r.outcome.as_deref(), Some("blocked" | "not_run"))
+        })
         .take(14)
         .collect();
     let passed = recent.iter().filter(|r| r.state == "passed").count();
@@ -772,7 +867,11 @@ fn run_rows(
             .overflow_hidden()
             .justify_end()
             .gap(px(2.));
-        for p in &r.platforms {
+        for p in r
+            .platforms
+            .iter()
+            .filter(|_| !matches!(r.outcome.as_deref(), Some("blocked" | "not_run")))
+        {
             let fail = p.failed > 0;
             plats = plats.child(
                 h_flex()
@@ -820,14 +919,18 @@ fn run_rows(
         };
         let row = h_flex()
             .id(format!("tl-run-{}", r.run_id))
-            .aria_label(format!("{} {}", r.title, status(&r.state).0))
+            .aria_label(format!(
+                "{} {}",
+                r.title,
+                status(r.outcome.as_deref().unwrap_or(&r.state)).0
+            ))
             .gap(px(if width < 520. { 10. } else { 14. }))
             .px(px(16.))
             .py(px(12.))
             .when(count > 0, |el| {
                 el.border_t_1().border_color(color(theme::LINE_SOFT))
             })
-            .child(glyph(&r.state))
+            .child(glyph(r.outcome.as_deref().unwrap_or(&r.state)))
             .child(
                 v_flex()
                     .flex_1()
@@ -845,7 +948,27 @@ fn run_rows(
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(r.title.clone()),
                             )
-                            .child(muted(short).font_family(theme::mono(cx))),
+                            .child(muted(short).font_family(theme::mono(cx)))
+                            .when_some(
+                                r.outcome.as_deref().filter(|s| {
+                                    matches!(
+                                        *s,
+                                        "blocked" | "case_error" | "assertion_failed" | "not_run"
+                                    )
+                                }),
+                                |row, s| {
+                                    let (label, tone, _) = status(s);
+                                    row.child(
+                                        muted(label)
+                                            .flex_none()
+                                            .text_color(color(tone))
+                                            .rounded(px(5.))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .bg(theme::alpha(tone, 0.1)),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         h_flex()
@@ -868,7 +991,7 @@ fn run_rows(
                     .child(detail(when(r)))
                     .child(
                         muted(r.ended_at.map_or_else(
-                            || status(&r.state).0.into(),
+                            || status(r.outcome.as_deref().unwrap_or(&r.state)).0.into(),
                             |end| elapsed((end - r.started_at).num_milliseconds()),
                         ))
                         .font_family(theme::mono(cx)),
@@ -1032,21 +1155,292 @@ fn rules(
 }
 #[path = "fleet.rs"]
 mod fleet;
-pub(super) use fleet::preview_image;
+pub(super) use fleet::{DeviceShots, preview_image};
+impl Page {
+    pub(super) fn catalog_args(&self, key: &str) -> Option<Value> {
+        // Resolve against the current snapshot, never a filtered list index or the display title.
+        let item = self.overview.catalog.as_ref()?.iter().find(|item| item.catalog_key == key)?;
+        if key.is_empty() || item.projects.is_empty() {
+            return None;
+        }
+        let projects = match self.catalog_selection.get(key) {
+            None => item.projects.as_slice(),
+            Some(id) if item.projects.contains(id) => std::slice::from_ref(id),
+            Some(_) => return None,
+        };
+        Some(json!({"projects":projects,"environment":"local","purpose":"regression","catalogKey":key}))
+    }
+    /// "已开始「title」 · platforms · 团队 vN，在「运行记录」里看进度"
+    pub(super) fn launch_notice(&self, key: &str, platforms: &Platforms) -> String {
+        let item = self.overview.catalog.as_ref().and_then(|c| c.iter().find(|i| i.catalog_key == key));
+        let Some(item) = item else {
+            return "已开始运行，在「运行记录」里看进度".into();
+        };
+        let chosen = match self.catalog_selection.get(key) {
+            Some(id) => platform_label(platforms, id),
+            None => item.projects.iter().map(|id| platform_label(platforms, id)).collect::<Vec<_>>().join(" + "),
+        };
+        let version = self
+            .team
+            .as_ref()
+            .filter(|t| t.bound() && item.state.as_deref() == Some("published"))
+            .map(|t| format!(" · 团队 v{}", t.version))
+            .unwrap_or_default();
+        format!("已开始「{}」 · {chosen}{version}，在「运行记录」里看进度", item.title)
+    }
+}
+
+fn catalog_targets(
+    page: &Page,
+    item: &CatalogItem,
+    index: usize,
+    platforms: &Platforms,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
+    use gpui_kit::base::Popover;
+    let names: Vec<_> = item.projects.iter().map(|id| platform_label(platforms, id)).collect();
+    let all = names.join(" + ");
+    let label = page.catalog_selection.get(&item.catalog_key)
+        .map(|id| platform_label(platforms, id))
+        .unwrap_or_else(|| all.clone());
+    let trigger = h_flex()
+        .id(format!("tl-launch-target-{index}"))
+        .test_support()
+        .flex_none()
+        .gap(px(5.))
+        .px(px(7.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(alpha(theme::ACCENT, 0.))
+        .text_size(px(13.))
+        .text_color(color(theme::MUTED))
+        .child(label.clone());
+    let Some(focus) = page.catalog_focus.clone().filter(|_| item.projects.len() > 1) else {
+        return trigger.into_any_element();
+    };
+    let key = item.catalog_key.clone();
+    let options = std::iter::once((all, None))
+        .chain(names.into_iter().zip(item.projects.iter().cloned().map(Some)))
+        .collect::<Vec<_>>();
+    let cursor = page.catalog_cursor.clone();
+    let owner = cx.weak_entity();
+    let reset = cursor.clone();
+    let trigger = trigger
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|row| row.bg(color(theme::FIELD)))
+        .focus_visible(|row| row.border_color(color(theme::ACCENT)))
+        .child(Icon::new(Lucide::ChevronDown).size(px(12.)))
+        .into_any_element();
+    Popover::new(format!("tl-launch-popover-{key}"))
+        .anchor(gpui_kit::Anchor::TopRight)
+        .offset(px(6.))
+        .track_focus(&focus)
+        .on_open_change(move |_, _, _| reset.set(None))
+        .trigger_with(move |_, _, _| trigger)
+        .content(move |_, _, cx| {
+            let popover = cx.entity();
+            let choose = {
+                let popover = popover.clone();
+                let owner = owner.clone();
+                let key = key.clone();
+                let options = options.clone();
+                Rc::new(move |i: usize, w: &mut Window, cx: &mut App| {
+                    let Some((_, chosen)) = options.get(i) else { return };
+                    popover.update(cx, |state, cx| state.dismiss(w, cx));
+                    let _ = owner.update(cx, |ws, cx| {
+                        let Some(page) = ws.plugin_surface.open.as_mut().and_then(|p| p.reports.as_mut()) else { return };
+                        if let Some(id) = chosen {
+                            page.catalog_selection.insert(key.clone(), id.clone());
+                        } else {
+                            page.catalog_selection.remove(&key);
+                        }
+                        cx.notify();
+                    });
+                })
+            };
+            let count = options.len();
+            let current = cursor.get();
+            let cursor = cursor.clone();
+            let keyboard = choose.clone();
+            let mut menu = v_flex()
+                .id("tl-target-menu")
+                .test_support()
+                .role(Role::Menu)
+                .track_focus(&focus)
+                .min_w(px(220.))
+                .max_h(px(380.))
+                .overflow_y_scroll()
+                .p(px(6.))
+                .rounded(px(12.))
+                .bg(color(theme::MENU))
+                .border_1()
+                .border_color(color(theme::MENU_BORDER))
+                .shadow(vec![BoxShadow {
+                    color: theme::shadow(0.45, 0.12), offset: point(px(0.), px(18.)),
+                    blur_radius: px(40.), spread_radius: px(0.), inset: false,
+                }])
+                .on_key_down(move |event, w, cx| {
+                    let backwards = match event.keystroke.key.as_str() {
+                        "up" => true,
+                        "down" => false,
+                        "tab" => event.keystroke.modifiers.shift,
+                        "enter" | "space" => {
+                            cx.stop_propagation();
+                            if let Some(i) = cursor.get() {
+                                keyboard(i, w, cx);
+                            }
+                            return;
+                        }
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    let next = if backwards {
+                        (cursor.get().unwrap_or(0) + count - 1) % count
+                    } else {
+                        (cursor.get().unwrap_or(count - 1) + 1) % count
+                    };
+                    cursor.set(Some(next));
+                    popover.update(cx, |_, cx| cx.notify());
+                })
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(5.))
+                        .pb(px(5.))
+                        .text_size(px(11.5))
+                        .text_color(color(theme::FAINT))
+                        .child("在哪个平台运行"),
+                );
+            for (i, (label, _)) in options.iter().enumerate() {
+                let choose = choose.clone();
+                menu = menu.child(h_flex()
+                    .id(format!("tl-target-item-{i}"))
+                    .test_support()
+                    .role(Role::MenuItem)
+                    .aria_label(label.clone())
+                    .h(px(31.5))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(13.5))
+                    .text_color(color(theme::TEXT_2))
+                    .hover(|row| row.bg(color(theme::MENU_HOVER)))
+                    .when(current == Some(i), |row| row.bg(color(theme::MENU_HOVER)))
+                    .child(label.clone())
+                    .on_click(move |_, w, cx| choose(i, w, cx)));
+            }
+            menu.with_animation("tl-launch-in", Animation::new(Duration::from_millis(160))
+                .with_easing(|t| 1. - (1. - t).powi(4)),
+                |menu, t| menu.relative().top(px(-4. * (1. - t))).opacity(t))
+        })
+        .into_any_element()
+}
+
+/// Where a case comes from. Unpublished parts are in the accent color.
+fn source_line(page: &Page, item: &CatalogItem) -> gpui_kit::Div {
+    let line = h_flex()
+        .flex_wrap()
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(color(theme::MUTED));
+    let mine = |text: &'static str| div().text_color(color(theme::ACCENT)).child(text);
+    let Some(team) = page.team.as_ref().filter(|t| t.bound() && item.state.is_some()) else {
+        return line.child(if item.published { "已发布" } else { "本地草稿" });
+    };
+    let state = item.state.as_deref().unwrap_or_default();
+    if state == "draft" {
+        return line.child(mine("你的草稿 · 未发布"));
+    }
+    let cases = page.overview.team_cases.clone().unwrap_or_default();
+    let creator = cases
+        .creators
+        .get(&item.id)
+        .or_else(|| item.file.as_ref().and_then(|f| cases.creators.get(&format!("file:{f}"))));
+    let mut line = line.child(match creator {
+        Some(who) if Some(who) == team.actor.as_ref() => "团队 · 你创建".to_owned(),
+        Some(who) => format!("团队 · {who}创建"),
+        None => "团队".to_owned(),
+    });
+    if state == "edited" {
+        line = line.child("\u{a0}·\u{a0}").child(mine("你改过，未发布"));
+    } else if cases.newer.contains(&item.id)
+        && let Some(version) = team.newer_version()
+    {
+        line = line.child(format!(" · v{version} 有更新"));
+    }
+    line
+}
+
+fn catalog_view(page: &Page, target: &Target, cx: &mut Context<Dashboard>) -> AnyElement {
+    let items = page.overview.catalog.as_deref().unwrap_or_default();
+    let sync = super::team::sync_bar(page, cx);
+    if page.overview.catalog_issue.is_some() || items.is_empty() {
+        let view = if items.is_empty() && page.overview.catalog_issue.is_none() {
+            EmptyView::Cases
+        } else {
+            EmptyView::Invalid
+        };
+        return v_flex().w_full().gap(px(12.)).children(sync)
+            .child(empty(target.icon, view, cx)).into_any_element();
+    }
+    let query = page.catalog_query.as_ref()
+        .map(|field| field.read(cx).value().trim().to_lowercase())
+        .unwrap_or_default();
+    let mut list = v_flex().w_full().border_1().border_color(color(theme::LINE))
+        .rounded(px(12.)).overflow_hidden();
+    let mut found = false;
+    for (i, item) in items.iter().enumerate() {
+        if !query.is_empty() && !item.title.to_lowercase().contains(&query) {
+            continue;
+        }
+        list = list.child(
+            h_flex()
+                .id(format!("tl-launch-row-{i}"))
+                .test_support()
+                .px(px(16.))
+                .py(px(14.))
+                .min_h(px(66.))
+                .gap(px(12.))
+                .when(found, |row| row.border_t_1().border_color(color(theme::LINE_SOFT)))
+                .child(v_flex().min_w_0().flex_1().gap(px(4.))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight(550.))
+                        .line_height(px(20.)).child(item.title.clone()))
+                    .child(source_line(page, item)))
+                .child(catalog_targets(page, item, i, &target.source.platforms, cx))
+                .child(button(format!("tl-launch-now-{i}"), "运行", Lucide::Play, false, true,
+                    Select::Launch(item.catalog_key.clone()), cx)),
+        );
+        found = true;
+    }
+    let list = list.when(!found, |list| list.child(div().id("tl-no-match").test_support()
+        .p(px(16.)).text_color(color(theme::MUTED)).child("没有匹配的用例")));
+    v_flex().w_full().gap(px(12.)).children(sync).child(list).into_any_element()
+}
+
 pub(super) fn body(
     page: &Page,
     target: &Target,
+    project_name: String,
     width: f32,
+    window: &Window,
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
     v_flex()
         .gap(px(16.))
-        .child(tabs(page, &target.name, cx))
+        .child(tabs(page, &target.name, window, cx))
         .child(match page.tab {
-            _ if !page.loaded && page.loading => loading(&target.name, width, cx),
+            _ if page.waiting_for(page.tab) => loading(
+                &target.name, ["运行记录", "规则", "设备", "项目经验", "用例"][page.tab], width, cx,
+            ),
             1 => rules(&page.overview, &target.source.platforms, width, cx),
             2 => fleet::grid(page, width, cx),
-            _ if page.overview.runs.is_empty() => empty(target.icon, cx),
+            3 => page.overview.experience.render(project_name.clone(), &target.source.platforms, cx),
+            4 => catalog_view(page, target, cx),
+            _ if page.overview.runs.is_empty() => empty(target.icon, EmptyView::History, cx),
             _ => run_rows(page, &target.source.platforms, width, cx),
         })
         .into_any_element()
@@ -1100,6 +1494,7 @@ impl Dashboard {
         for row in &page.projects {
             let root = row.root.clone();
             let current = target.clone();
+            let keep_experience = page.tab == 3;
             let icon = if root == target.project {
                 Lucide::Check
             } else {
@@ -1118,7 +1513,11 @@ impl Dashboard {
                     current.navigate(
                         Navigation::Page {
                             project: root.clone(),
-                            route: json!({"focusProject":true}),
+                            route: if keep_experience {
+                                json!({"focusProject":true,"tab":"experience"})
+                            } else {
+                                json!({"focusProject":true})
+                            },
                         },
                         w,
                         cx,
@@ -1128,8 +1527,11 @@ impl Dashboard {
             ));
         }
         lines.push(Line::Rule);
-        lines.push(Line::Caption(
-            format!("在其他项目里用 {}，会自动加入", target.name).into(),
+        lines.push(Line::Item(
+            MenuItem::new("管理项目…", Lucide::Folder, |ws, w, cx| {
+                ws.team_dialog(super::team::Kind::Projects, w, cx)
+            })
+            .note(Some(format!("在其他项目的对话里用 {}，会自动加入", target.name))),
         ));
         self.host.menu.open(
             lines,
@@ -1151,53 +1553,57 @@ impl Dashboard {
         };
         let target = target.clone();
         let platforms = &target.source.platforms;
+        let items = state.overview.catalog.as_deref().unwrap_or_default();
+        let mut whole = format!(
+            "{} 个 · {}",
+            items.len(),
+            platforms.iter().map(|p| p.label.as_str()).collect::<Vec<_>>().join("、")
+        );
+        if let Some(team) = state.team.as_ref().filter(|t| t.bound() && t.unpublished > 0) {
+            whole.push_str(&format!(" · 含你没发布的 {} 个", team.unpublished));
+        }
         let everything = (
-            "全部回归".to_owned(),
+            "运行全部用例".to_owned(),
             Lucide::Play,
-            platforms
-                .iter()
-                .map(|platform| platform.id.clone())
-                .collect::<Vec<_>>(),
-            platforms
-                .iter()
-                .map(|platform| platform.label.as_str())
-                .collect::<Vec<_>>()
-                .join("、"),
+            platforms.iter().map(|platform| platform.id.clone()).collect::<Vec<_>>(),
+            whole,
         );
         let services = platforms
             .iter()
             .filter(|platform| platform.kind == crate::declaration::PlatformKind::Service)
             .map(|platform| {
+                let count = items.iter().filter(|i| i.projects.contains(&platform.id)).count();
                 (
-                    format!("只跑{}", platform.label),
+                    format!("只运行{}用例", platform.label),
                     Lucide::Server,
                     vec![platform.id.clone()],
-                    "不占设备".to_owned(),
+                    format!("{count} 个 · 不用手机和模拟器"),
                 )
             });
-        let mut lines = vec![Line::Caption("直接运行，不调用模型".into())];
+        let mut lines = vec![Line::Caption("在本机直接跑测试代码，不调用模型".into())];
         for (name, icon, projects, note) in std::iter::once(everything).chain(services) {
             let target = target.clone();
+            let notice = format!("已开始「{name}」，在「运行记录」里看进度");
             lines.push(Line::Item(
                 MenuItem::new(name, icon, move |ws, w, cx| {
                     let args = json!({"projects":projects,"environment":"local"});
-                    ws.start_desktop_tests(&target, target.source.start.clone(), args, w, cx)
+                    ws.start_desktop_tests(&target, target.source.start.clone(), args, Some(notice.clone()), w, cx)
                 })
                 .note(Some(note)),
             ));
         }
         if let Some(retry) = target.source.retry.clone()
-            && let Some(failed) = state
-                .overview
-                .runs
-                .iter()
-                .find(|r| r.state == "failed" && r.ended_at.is_some())
+            && let Some(failed) = state.overview.runs.iter().find(|r| {
+                r.state == "failed"
+                    && r.outcome.as_deref() != Some("blocked")
+                    && r.ended_at.is_some()
+            })
         {
             let id = failed.run_id.clone();
             let source = target.clone();
-            let mut details = Vec::new();
+            let mut details = vec![id.chars().take(8).collect::<String>()];
             if let Some(count) = failed.failed_cases {
-                details.push(format!("{count} 项"));
+                details[0].push_str(&format!(" 失败 {count} 个"));
             }
             details.extend(
                 failed
@@ -1208,25 +1614,22 @@ impl Dashboard {
             );
             lines.push(Line::Rule);
             lines.push(Line::Item(
-                MenuItem::new(
-                    format!("重跑 {} 的失败", id.chars().take(8).collect::<String>()),
-                    Lucide::RefreshCw,
-                    move |ws, w, cx| {
-                        ws.start_desktop_tests(
-                            &source,
-                            Some(retry.clone()),
-                            json!({"runId":id}),
-                            w,
-                            cx,
-                        )
-                    },
-                )
-                .note((!details.is_empty()).then(|| details.join(" · "))),
+                MenuItem::new("重跑上次失败的用例", Lucide::RefreshCw, move |ws, w, cx| {
+                    ws.start_desktop_tests(
+                        &source,
+                        Some(retry.clone()),
+                        json!({"runId":id}),
+                        Some("已开始「重跑上次失败的用例」，在「运行记录」里看进度".into()),
+                        w,
+                        cx,
+                    )
+                })
+                .note(Some(details.join(" · "))),
             ));
         }
         self.host.menu.open(
             lines,
-            "运行测试",
+            "批量运行",
             None,
             MenuPlace::DropdownEnd(state.run_anchor.bounds()),
             window,
@@ -1238,6 +1641,7 @@ impl Dashboard {
         target: &Target,
         tool: Option<String>,
         mut args: Value,
+        notice: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1279,18 +1683,444 @@ impl Dashboard {
                 };
                 state.starting = false;
                 match result {
+                    // Started from the case list: stay here and say where to follow it.
+                    Ok(_) if notice.is_some() => {
+                        w.push_notification(notice.unwrap_or_default(), cx);
+                        ws.load_test_reports(None, w, cx);
+                    }
                     Ok(run) => {
+                        state.shots = Default::default();
                         state.tab = 0;
                         state.filter = 0;
                         ws.load_test_reports(run, w, cx);
                     }
                     Err(e) => {
-                        w.push_notification(e, cx);
+                        w.push_notification(run_start_error(&e), cx);
                         cx.notify();
                     }
                 }
             });
         })
         .detach();
+    }
+}
+
+/// Run tools use short machine codes. Show what the person can do next.
+fn run_start_error(error: &str) -> String {
+    match error.trim() {
+        "SETUP_REQUIRED" => "这个项目还没准备好运行环境。让 Agent 先检查并准备测试工程，再回来运行。".into(),
+        other => other.to_owned(),
+    }
+}
+
+type ConfirmationAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+fn confirmation(
+    title: String,
+    icon: IconName,
+    label: &'static str,
+    warning: SharedString,
+    apply: ConfirmationAction,
+    window: &mut Window,
+    cx: &mut Context<Dashboard>,
+) {
+    use gpui_kit::component::{button::Button, dialog::DialogEntrance};
+    let focus = cx.focus_handle();
+    let panel = focus.clone();
+    let cancel = cx.focus_handle().tab_index(0);
+    let confirm = cx.focus_handle().tab_index(0);
+    window.open_dialog(cx, move |dialog, window, _| {
+        let click = apply.clone();
+        let submit = apply.clone();
+        let (ok, back) = (confirm.clone(), cancel.clone());
+        dialog
+            .centered()
+            .width(px(580.).min(window.viewport_size().width - px(24.)))
+            .entrance(DialogEntrance::Fade)
+            .close_button(false)
+            .rounded(px(16.))
+            .p_0()
+            .bg(color(theme::DIALOG))
+            .on_ok(move |_, w, cx| {
+                if ok.is_focused(w) {
+                    submit(w, cx);
+                } else if back.is_focused(w) {
+                    w.close_dialog(cx);
+                }
+                false
+            })
+            .child(
+                v_flex()
+                    .id("tl-reset-dialog")
+                    .test_support()
+                    .track_focus(&panel)
+                    .on_key_down(dismiss_panel)
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .px(px(18.))
+                            .pt(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Icon::new(icon).size(px(16.)))
+                            .child(title.clone()),
+                    )
+                    .child(detail(warning.clone()).mx(px(18.)).line_height(px(20.)))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .px(px(18.))
+                            .py(px(14.))
+                            .gap(px(8.))
+                            .border_t_1()
+                            .border_color(color(theme::LINE_SOFT))
+                            .child(
+                                Button::new("tl-reset-cancel")
+                                    .outline()
+                                    .track_focus(&cancel)
+                                    .label("取消")
+                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("tl-reset-confirm")
+                                    .outline()
+                                    .bg(theme::alpha(theme::RED, 0.14))
+                                    .border_color(theme::alpha(theme::RED, 0.4))
+                                    .text_color(color(theme::RED))
+                                    .track_focus(&confirm)
+                                    .label(label)
+                                    .on_click(move |_, w, cx| click(w, cx)),
+                            ),
+                    ),
+            )
+    });
+    window.focus(&focus, cx);
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Experience {
+    team: bool,
+    token: String,
+    rows: Vec<ExperienceRow>,
+}
+#[derive(Clone, Deserialize)]
+struct ExperienceRow {
+    id: String,
+    category: String,
+    projects: Vec<String>,
+    problem: String,
+    solution: String,
+    reason: Option<String>,
+}
+impl ExperienceRow {
+    fn group(&self) -> &'static str {
+        match self.category.as_str() {
+            "dialog" | "locator" | "navigation" => "页面操作",
+            "environment" | "device" => "设备与环境",
+            "recovery" | "data" => "数据处理",
+            _ => "其他",
+        }
+    }
+    fn condition(&self) -> String {
+        if self.reason.as_deref() == Some("revision_unknown") {
+            format!("{}（使用前先核对应用版本）", self.problem)
+        } else {
+            self.problem.clone()
+        }
+    }
+    fn render(&self, platforms: &Platforms, cx: &mut Context<Dashboard>) -> gpui_kit::Div {
+        let platform = self
+            .projects
+            .iter()
+            .map(|p| platform_label(platforms, p))
+            .collect::<Vec<_>>()
+            .join("、");
+        h_flex()
+            .group("memo-row")
+            .items_start()
+            .gap(px(12.))
+            .mt(px(12.))
+            .child(
+                detail(platform)
+                    .w(px(68.))
+                    .flex_none()
+                    .line_height(px(20.))
+                    .id(format!("tl-memo-platform-{}", self.id))
+                    .test_support(),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        detail(self.condition())
+                            .text_size(px(13.))
+                            .line_height(px(20.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .child(self.solution.clone()),
+                    ),
+            )
+            .child(trigger(
+                h_flex()
+                    .id(format!("tl-memo-delete-{}", self.id))
+                    .aria_label("删除这条经验")
+                    .size(px(26.))
+                    .justify_center()
+                    .flex_none()
+                    .rounded(px(7.))
+                    .text_color(color(theme::MUTED))
+                    .opacity(0.)
+                    .group_hover("memo-row", |s| s.opacity(1.))
+                    .focus_visible(|s| s.opacity(1.))
+                    .tooltip(|w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("删除这条经验").build(w, cx)
+                    })
+                    .child(Icon::new(Lucide::Trash).size(px(14.))),
+                Select::ClearExperience(Some(self.id.clone())),
+                cx,
+            ))
+    }
+}
+impl Experience {
+    fn scope(&self, name: String) -> String {
+        format!(
+            "{name} · {}",
+            if self.team {
+                "团队工作副本"
+            } else {
+                "本地模式"
+            }
+        )
+    }
+    fn render(
+        &self,
+        name: String,
+        platforms: &Platforms,
+        cx: &mut Context<Dashboard>,
+    ) -> AnyElement {
+        let title = h_flex()
+            .flex_wrap()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(14.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("项目经验"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(color(theme::MUTED))
+                    .child(format!("{} · 仅保存在本机", self.scope(name))),
+            )
+            .when(!self.rows.is_empty(), |h| {
+                h.child(button(
+                    "tl-experience-clear",
+                    "清空经验",
+                    Lucide::Trash,
+                    false,
+                    true,
+                    Select::ClearExperience(None),
+                    cx,
+                ))
+            });
+        let section = || {
+            v_flex()
+                .border_t_1()
+                .border_color(color(theme::LINE))
+                .px(px(18.))
+        };
+        let mut card = frame()
+            .bg(color(theme::RAISED))
+            .text_size(px(13.))
+            .child(title);
+        if self.rows.is_empty() {
+            card = card.child(
+                section()
+                    .py(px(36.))
+                    .gap(px(6.))
+                    .text_center()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("还没有验证过的做法"),
+                    )
+                    .child(div().text_color(color(theme::MUTED)).child(
+                        "解决问题并复验通过后，Agent 会在这里记下做法。同项目的新对话会按需使用。",
+                    )),
+            );
+        }
+        for group in ["页面操作", "设备与环境", "数据处理", "其他"] {
+            let rows = self
+                .rows
+                .iter()
+                .filter(|r| r.group() == group)
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                card = card.child(
+                    section()
+                        .py(px(16.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(group),
+                        )
+                        .children(rows.into_iter().map(|r| r.render(platforms, cx))),
+                );
+            }
+        }
+        card.into_any_element()
+    }
+}
+impl Dashboard {
+    pub(super) fn confirm_experience(
+        &self,
+        id: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.plugin_surface.open.as_ref() else {
+            return;
+        };
+        let Some(page) = open.reports.as_ref().filter(|p| p.tab == 3) else {
+            return;
+        };
+        let exp = &page.overview.experience;
+        if exp.token.is_empty() || exp.rows.is_empty() {
+            return;
+        }
+        let target = open.target.clone();
+        let token = exp.token.clone();
+        let mut args = json!({"token":token});
+        let (title, label, warning, done) = if let Some(id) = id {
+            let Some(row) = exp.rows.iter().find(|row| row.id == id) else {
+                return;
+            };
+            args["id"] = json!(id);
+            (
+                "删除这条项目经验？".to_owned(),
+                "删除",
+                format!(
+                    "{} · {}\n\n删除后，新对话不再使用这条经验。用例和报告会保留。",
+                    row.condition(),
+                    row.solution
+                ),
+                "已删除这条经验",
+            )
+        } else {
+            (format!("清空 {} 的项目经验？",exp.scope(self.project_title(&target.project))),"清空经验",
+             "清除当前项目和工作副本在本机记住的构建经验、处理方法和近期失败提示。用例、运行报告、设备和账号会保留。无法撤销。".to_owned(),"已清空项目经验")
+        };
+        let slot = open.slot.clone();
+        let owner = cx.entity().downgrade();
+        let apply = Rc::new(move |w: &mut Window, cx: &mut App| {
+            w.close_dialog(cx);
+            let _ = owner.update(cx, |ws, cx| {
+                let Some(current) = ws
+                    .plugin_surface
+                    .open
+                    .as_ref()
+                    .filter(|p| Arc::ptr_eq(&slot, &p.slot) && p.target == target)
+                else {
+                    return;
+                };
+                if !current
+                    .reports
+                    .as_ref()
+                    .is_some_and(|p| p.tab == 3 && p.overview.experience.token == token)
+                {
+                    return;
+                }
+                let target = target.clone();
+                let args = args.clone();
+                let slot = slot.clone();
+                cx.spawn_in(w, async move |ws, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            target.call(
+                                target
+                                    .source
+                                    .clear_experience
+                                    .as_deref()
+                                    .ok_or("插件未声明清空经验")?,
+                                args,
+                            )
+                        })
+                        .await;
+                    let _ = ws.update_in(cx, |ws, w, cx| {
+                        if !ws
+                            .plugin_surface
+                            .open
+                            .as_ref()
+                            .is_some_and(|p| Arc::ptr_eq(&slot, &p.slot))
+                        {
+                            return;
+                        }
+                        w.push_notification(
+                            result.map(|_| done.to_owned()).unwrap_or_else(|e| e),
+                            cx,
+                        );
+                        ws.load_test_reports(None, w, cx);
+                    });
+                })
+                .detach();
+            });
+        });
+        confirmation(title, Lucide::Trash, label, warning.into(), apply, w, cx);
+    }
+}
+
+impl Page {
+    fn waiting_for(&self, tab: usize) -> bool {
+        (!self.loaded && self.loading) || (self.overview.split && match tab {
+            2 => !self.overview.has_devices && self.fleet_loading,
+            3 => !self.overview.has_experience && self.experience_loading,
+            _ => false,
+        })
+    }
+}
+
+impl Overview {
+    pub(super) fn catalog_fingerprint(&self) -> Vec<(String, Option<String>)> {
+        self.catalog
+            .iter()
+            .flatten()
+            .map(|i| (i.catalog_key.clone(), i.state.clone()))
+            .collect()
+    }
+    pub(super) fn merge(&mut self, section: Section, data: Self) {
+        match section {
+            Section::Devices => {
+                self.devices = data.devices;
+                self.candidates = data.candidates;
+                self.issues = data.issues;
+                self.reset = data.reset;
+                self.has_devices = true;
+            }
+            Section::Experience => {
+                self.experience = data.experience;
+                self.has_experience = true;
+            }
+            Section::Cases => self.team_cases = data.team_cases,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_start_error;
+
+    #[test]
+    fn setup_required_explains_the_next_step() {
+        assert_eq!(
+            run_start_error("SETUP_REQUIRED"),
+            "这个项目还没准备好运行环境。让 Agent 先检查并准备测试工程，再回来运行。"
+        );
+        assert_eq!(run_start_error("其他错误"), "其他错误");
     }
 }

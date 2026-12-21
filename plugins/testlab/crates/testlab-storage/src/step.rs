@@ -74,11 +74,13 @@ struct Event {
     evidence: Option<Vec<Value>>,
     evidence_step_id: Option<String>,
     artifact_id: Option<String>,
+    blob_id: Option<String>,
     content_type: Option<String>,
     bytes: Option<usize>,
 }
 
 struct Image {
+    blob_id: Option<String>,
     id: String,
     mime: String,
     length: Option<usize>,
@@ -219,6 +221,7 @@ impl ReportReader {
                         continue;
                     }
                     steps.get_mut(&id).ok_or(InvalidRecord)?.images.push(Image {
+                        blob_id: event.blob_id,
                         id: event
                             .artifact_id
                             .filter(|s| !s.is_empty())
@@ -269,7 +272,7 @@ impl ReportReader {
         remaining: usize,
     ) -> Result<Screenshot, StepError> {
         use StepError::{InvalidRecord, TooLarge};
-        let Image { id, mime, length } = image;
+        let Image { id, blob_id, mime, length } = image;
         let limit = remaining.min(MAX_IMAGE);
         // Do not materialize purged, expired or oversized BLOBs in Rust.
         let mut stmt = self.db.prepare_cached(
@@ -278,7 +281,7 @@ impl ReportReader {
              FROM artifacts WHERE run=?1 AND id=?2",
         )?;
         let (stored_mime, expires, size, bytes) = stmt
-            .query_row(params![run, id, now, limit], |row| {
+            .query_row(params![run, blob_id.as_ref().unwrap_or(&id), now, limit], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,

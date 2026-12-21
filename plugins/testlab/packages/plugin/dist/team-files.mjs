@@ -45,7 +45,7 @@ function flows(value) {
   if (!Array.isArray(value) || value.length > 128) throw Error('流程必须是长度不超过 128 的数组');
   const ids = new Set();
   return Array.from(value, flow => {
-    if (!only(flow, ['id','title','projects','grep','repeat','retries'])) throw Error('流程字段无效');
+    if (!only(flow, ['id','title','projects','grep','repeat','retries','independentDevices','requiredChecks','requiredChecksByProject'])) throw Error('流程字段无效');
     const {id,title,projects,grep,repeat,retries} = flow;
     if (typeof id !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(id) || id.includes('..') ||
         id in Object.prototype || id === 'prototype' || ids.has(id)) throw Error('流程 ID 无效或重复');
@@ -56,7 +56,16 @@ function flows(value) {
     if (Object.hasOwn(flow,'grep') && (typeof grep !== 'string' || grep.length > 512 || grep.includes('\0'))) throw Error('流程筛选无效');
     if (Object.hasOwn(flow,'repeat') && (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) ||
         Object.hasOwn(flow,'retries') && (!Number.isInteger(retries) || retries < 0 || retries > 10)) throw Error('流程运行次数无效');
-    return {id, title, projects:[...projects], ...(grep !== undefined && {grep}),
+    const checks=list=>Array.isArray(list)&&list.length>0&&list.length<=64&&new Set(list).size===list.length&&
+      list.every(x=>typeof x==='string'&&x.trim()===x&&x.length>0&&x.length<=180&&!control.test(x));
+    const {requiredChecks,requiredChecksByProject}=flow;
+    if (requiredChecks!==undefined&&!checks(requiredChecks) ||
+        requiredChecksByProject!==undefined&&(!only(requiredChecksByProject,projects)||
+          !Object.values(requiredChecksByProject).every(checks))) throw Error('流程的验收项无效');
+    if (Object.hasOwn(flow,'independentDevices') && typeof flow.independentDevices!=='boolean')
+      throw Error('请明确设备与测试数据是否独立');
+    return {id,title,projects:[...projects],...(flow.independentDevices!==undefined && {independentDevices:flow.independentDevices}),...(requiredChecks&&{requiredChecks}),
+      ...(requiredChecksByProject&&{requiredChecksByProject}), ...(grep !== undefined && {grep}),
       ...(repeat !== undefined && {repeat}), ...(retries !== undefined && {retries})};
   });
 }
@@ -118,7 +127,7 @@ function checkContent(path, content) {
 }
 
 function canonical(files) {
-  if (!Array.isArray(files) || !files.length || files.length > fileLimit) throw Error('套件文件数量无效');
+  if (!Array.isArray(files) || files.length > fileLimit) throw Error('套件文件数量无效');
   let size = 0, definitions = [];
   const paths = new Map();
   const list = Array.from(files, item => {
@@ -139,7 +148,10 @@ function canonical(files) {
     if (path === flowFile) definitions = parsed;
     return {path,content};
   });
-  if (!list.some(f => spec.test(f.path) && f.content.trim())) throw Error('套件中没有 .spec 或 .test 用例');
+  if (!list.some(f => spec.test(f.path) && f.content.trim())) {
+    if (definitions.length) throw Error('已声明测试编排，套件中没有 .spec 或 .test 用例');
+    throw Object.assign(Error('套件中没有 .spec 或 .test 用例'),{code:'NO_TEST_CASES'});
+  }
   list.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return {files:list,flows:definitions};
 }

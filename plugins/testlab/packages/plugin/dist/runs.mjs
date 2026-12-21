@@ -1,19 +1,31 @@
+import {beginCapture,endCapture,correlate} from './network.mjs';
+import {selectCase} from './catalog.mjs';
+import {assessRun,runTitle,workflow} from './workflow.mjs';
+import {mkdtempSync, renameSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {rememberBuild,toolchain} from './build-history.mjs';
+import {mysqlStatus} from './mysql-team.mjs';
+import {accountFor} from './http.mjs';
 import {openTeam} from './team.mjs';
 import {mutation, lockLegacy, openLegacy} from './writer.mjs';
-import {configNames, inspectProject, platformLabels, selectedRepository, resolveSource, testsDirectory} from './source-config.mjs';
+import {configNames, targetRef, platformRepository, inspectProject, platformLabels, selectedRepository, resolveSource, testsDirectory} from './source-config.mjs';
 import {projectRules, recordRules, ruleChanges} from './rules.mjs';
 import {deviceList} from './devices.mjs';
 import {stableAndroid} from './android-fleet.mjs';
 import {deviceModule} from './agent-device.mjs';
 import {startRuntime} from '../templates/project/kit/device.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { availableParallelism } from 'node:os';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import {lockDevice} from './device-lock.mjs';
+import { readFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {lockDevice,syncSimulators} from './device-lock.mjs';
+import {outcome} from './outcomes.mjs';
+import {deviceEnv,targetOptions,catalogTargets,bindTargets,clearTargetEnv,preflightTargets,prepareScreen,targetReport,retryScope} from './run-targets.mjs';
+import {probeSnapshot} from './ios-driver.mjs';
+import {validateWriteScope,createWriteGuard} from './write-guard.mjs';
 import {exploring} from './explore.mjs';
 import { location } from './location.mjs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -22,11 +34,11 @@ import { fileURLToPath } from 'node:url';
 
 const reporter = fileURLToPath(new URL('./reporter.mjs', import.meta.url));
 const terminal = new Set(['passed', 'failed', 'cancelled', 'interrupted', 'error']);
-function startReceipt(runId, state, deduplicated) {
+function startReceipt(runId, state, deduplicated, purpose) {
   const nextForResult = terminal.has(state)
     ? {name:'run_report', arguments:{runId}}
     : {name:'run_status', arguments:{runId, waitFor:'completion'}};
-  return {runId, state, deduplicated, nextForResult};
+  return {runId, state, deduplicated, purpose, nextForResult};
 }
 const format = value => JSON.stringify(value);
 function signalGroup(pid, signal) {
@@ -71,17 +83,23 @@ function projectLiveCase(snapshot, event) {
   item.attempts = current ? [{steps:[current],checks:[],observations:[]}] : [];
 }
 
-const deviceEnv = new Map([['ios','TESTLAB_IOS_UDID'], ['android','TESTLAB_ANDROID_SERIAL']]);
-
 export class Runs {
-  runTargets(projects,planId) {
+  runTargets(projects,planId,iosDevice,androidDevice,ignoreEnvironment=false) {
     // Scheduled runs use only the explicit targets covered by the approved plan digest.
     const targets = {};
     const deviceIds = [];
     const pending = [];
     for (const [platform, key] of deviceEnv) {
       if (!projects.includes(platform)) continue;
-      const serial = process.env[key];
+      const explicit=platform==='ios'?iosDevice:androidDevice;
+      if(platform==='android'&&explicit) {
+        const row=this.db.prepare("SELECT json_extract(model,'$.kind') kind FROM devices WHERE key=?").get('android:'+explicit);
+        if(row?.kind==='emulator') {
+          pending.push({platform,key,kind:'emulator',registered:new Set(['android:'+explicit])});
+          continue;
+        }
+      }
+      const serial=explicit??(ignoreEnvironment?undefined:process.env[key]);
       if (serial) {
         targets[key] = serial;
         deviceIds.push(`${platform}:${serial}`);
@@ -96,7 +114,11 @@ export class Runs {
 
   async onlineSimulators(simulatorPlatforms) {
     const {devices} = await deviceList({simulatorPlatforms});
-    return stableAndroid(devices.filter(d => d.state === 'Booted' || d.state === 'device'));
+    const issues=[];
+    const live=await stableAndroid(devices.filter(d => d.state === 'Booted' || d.state === 'device'),issues);
+    if(issues.length&&!live.some(d=>d.platform==='android'))
+      throw Error('DEVICE_CHECK_FAILED · '+issues[0].message);
+    return live;
   }
 
   active = new Map();
@@ -109,6 +131,7 @@ export class Runs {
 
   constructor(project, data, owner) {
     const paths = location(project, data);
+    this.paths = paths;
     this.project = paths.project;
     this.dir = paths.dir;
     this.team = openTeam(paths);
@@ -124,6 +147,7 @@ export class Runs {
       CREATE TABLE IF NOT EXISTS rule_snapshots(run TEXT, rule TEXT, digest TEXT NOT NULL, source TEXT NOT NULL, changed TEXT, PRIMARY KEY(run,rule));
       CREATE INDEX IF NOT EXISTS rule_snapshot_rule ON rule_snapshots(rule);
       CREATE TABLE IF NOT EXISTS source_binding(id INTEGER PRIMARY KEY CHECK(id=1), repository TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS platform_targets(platform TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL, ref TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS platform_sources(platform TEXT PRIMARY KEY, directory TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS project_info(id INTEGER PRIMARY KEY CHECK(id=1), root TEXT NOT NULL, name TEXT NOT NULL, dirs TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS project_summary(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
@@ -154,6 +178,33 @@ export class Runs {
 
   get tests() {
     return this.team?.directory ?? testsDirectory(this.project);
+  }
+
+  get localTests() {
+    return testsDirectory(this.project);
+  }
+
+  teamStatus() {
+    return mysqlStatus(this);
+  }
+
+  targets() {
+    const rows = this.db.prepare('SELECT platform,repository,branch,ref FROM platform_targets').all();
+    return Object.fromEntries(rows.map(({platform,...target}) => [platform,target]));
+  }
+
+  setTarget({platform,branch},project) {
+    if (!Object.hasOwn(platformLabels,platform)) throw Error('请选择 iOS 或 Android');
+    if (branch === 'HEAD') {
+      mutation(this.db,'resetTarget').run(platform);
+    } else {
+      const info = this.inspect(true,project);
+      const repository = platformRepository(info,platform);
+      if (!repository) throw Error('未找到该平台的 Git 工程');
+      const ref = targetRef(repository,branch);
+      mutation(this.db,'setTarget').run(platform,repository,branch,ref);
+    }
+    return this.inspect(true,project);
   }
 
   picks() {
@@ -197,14 +248,14 @@ export class Runs {
     const setup = {config: config ?? null, runner, state: config && runner ? 'ready' : 'SETUP_REQUIRED'};
     if (!includeSources) return {project: this.project, tests, ...setup};
     const context = this.projectContext(project);
-    const inspected = inspectProject(context, this.sourceDirectory(), this.picks(), this.tests);
+    const inspected = inspectProject(context, this.sourceDirectory(), this.picks(), this.tests, this.targets());
     mutation(this.db, 'project').run(context.root, context.name, JSON.stringify(context.dirs));
     mutation(this.db, 'summary').run(JSON.stringify(inspected.summary));
     return {project: this.project, ...inspected, ...setup, ...(this.team && {team:this.team.status()})};
   }
 
   // Every project data folder under the shared data root that has been inspected and not forgotten.
-  projectDatabases(visit) {
+  projectDatabases(visit, {includeUnlisted = false} = {}) {
     const root = dirname(this.dir);
     for (const entry of readdirSync(root, {withFileTypes: true})) {
       const file = join(root, entry.name, 'runs.sqlite');
@@ -215,6 +266,7 @@ export class Runs {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_info'").get()) continue;
         const info = db.prepare("SELECT root, name, dirs FROM project_info WHERE id=1").get();
         if (info) visit(db, {...info, dirs: JSON.parse(info.dirs)},file);
+        else if (includeUnlisted) visit(db, null, file);
       } finally {
         if (db !== this.db) db.close();
       }
@@ -229,11 +281,15 @@ export class Runs {
       const saved = db !== this.db && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_summary'").get()
         ? db.prepare('SELECT body FROM project_summary WHERE id=1').get() : null;
       let summary;
-      if (saved) summary = JSON.parse(saved.body);
+      const targets = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_targets'").get()
+        ? Object.fromEntries(db.prepare('SELECT platform, repository, branch, ref FROM platform_targets').all()
+          .map(({platform, ...target}) => [platform, target]))
+        : {};
+      if (saved && !Object.keys(targets).length) summary = JSON.parse(saved.body);
       else {
         const binding = db.prepare('SELECT repository FROM source_binding WHERE id=1').get()?.repository;
         const picks = Object.fromEntries(db.prepare('SELECT platform, directory FROM platform_sources').all().map(row => [row.platform, row.directory]));
-        try { summary = inspectProject(info, binding, picks).summary; }
+        try { summary = inspectProject(info, binding, picks, undefined, targets).summary; }
         catch { summary = {kind:'待检查', brief:'待检查', tests:'待检查', source:'暂时无法读取源码信息'}; }
       }
       const runs = db.prepare('SELECT count(*) AS count FROM runs').get().count;
@@ -257,6 +313,7 @@ export class Runs {
         db.exec('BEGIN IMMEDIATE');
         if (db.prepare('SELECT root FROM project_info WHERE id=1').get()?.root!==root) throw Error('项目已变化');
         if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_summary'").get()) mutation(db,'forgetSummary').run();
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_targets'").get()) mutation(db,'forgetTargets').run();
         for (const op of ['forgetProject','forgetSources','forgetPlatforms']) mutation(db,op).run();
         db.exec('COMMIT');
         found = true;
@@ -277,15 +334,19 @@ export class Runs {
     return row;
   }
 
-  list() {
+  list(filter) {
+    if(filter!==undefined&&!['debug','regression'].includes(filter))throw Error('无效的运行用途');
     const rows = this.db.prepare(`SELECT id AS runId,state,started AS startedAt,ended AS endedAt,params,plan AS sourcePlan
-      FROM runs LEFT JOIN plan_origins ON plan_origins.run=runs.id ORDER BY runs.rowid DESC LIMIT 100`).all()
+      FROM runs LEFT JOIN plan_origins ON plan_origins.run=runs.id
+      WHERE json_extract(params,'$.team.scope') IS ?
+      AND (? IS NULL OR coalesce(json_extract(params,'$.purpose'),'regression')=?)
+      ORDER BY runs.rowid DESC LIMIT 100`).all(this.team?.scope ?? null,filter??null,filter??null)
       .map(({params, ...row}) => {
-        const {projects, environment, grep, planTitle} = JSON.parse(params);
-        return {...row, projects, environment, planTitle, title: grep || planTitle || projects.join(' · ') + ' 回归'};
+        const {projects, environment, grep, planTitle, purpose='regression'} = JSON.parse(params);
+        return {...row,outcome:outcome(this.db,row.runId,row.state), projects, environment, planTitle, purpose, title:runTitle({projects,grep,planTitle,purpose})};
       });
     const latest = rows[0];
-    if (latest?.state === 'failed') {
+    if (latest?.state === 'failed' && latest.outcome!=='blocked') {
       if (this.latestFailure?.id !== latest.runId) {
         const final = new Map();
         for (const {body} of this.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end' ORDER BY seq").iterate(latest.runId)) {
@@ -304,25 +365,35 @@ export class Runs {
     if(typeof background!=='boolean')throw Error('后台运行设置无效');
     mutation(this.db, 'background').run(Number(background));return {background};
   }
-  retry({runId, requestId}, sourceConversation,host) {
+  retry({runId, requestId,writeScope}, sourceConversation,host) {
+    if(writeScope!==undefined)throw Error('WRITE_SCOPE_INVALID · 重跑不能沿用或追加写入授权');
     const row = this.row(runId);
     if (!terminal.has(row.state) || row.state === 'passed') throw Error('只有失败、中断或取消的运行可以重跑');
-    const {projects, environment, grep, repeat, retries, source} = JSON.parse(row.params);
-    const failedTests = row.state==='failed' ? this.report(runId).cases.filter(c=>c.result==='failed').map(c=>c.caseId) : [];
-    return this.start({requestId, projects, environment, select:grep ? {grep} : {}, repeat, retries, source}, {runId, failedTests, source}, sourceConversation,host);
+    const params=JSON.parse(row.params);
+    if(params.team?.scope!==this.team?.scope)throw Error('RUN_NOT_FOUND');
+    const {purpose,requiredChecks,environment,grep,repeat,retries,planTitle,file}=params;
+    const report=this.report(runId);
+    const failed=row.state==='failed'?report.cases.filter(c=>c.result==='failed'):[];
+    // A cancelled or blocked retry may not have reached the runner. Keep
+    // its exact selection instead of silently expanding to every matching test.
+    const failedTests=failed.length?failed.map(c=>c.caseId):params.failedTests??[];
+    const targets=report.run.targets;
+    const scope=retryScope(params,failed,targets);
+    return this.start({requestId,purpose,requiredChecks,environment,select:grep?{grep}:{},repeat,retries,...scope},
+      {runId,failedTests,source:scope.source,targets,file,planTitle},sourceConversation,host);
   }
 
   // Platforms of a project with several directories build from the checkout project_inspect chose for them.
   locatedSources(project, projects) {
     const context = this.projectContext(project);
     if (context.dirs.length < 2) return {};
-    const found = inspectProject(context, this.sourceDirectory(), this.picks(), this.tests);
+    const found = inspectProject(context, this.sourceDirectory(), this.picks(), this.tests, this.targets());
     const undecided = found.pending.find(entry => projects.includes(entry.platform));
     if (undecided) throw Error(`${{ios: "iOS", android: "Android"}[undecided.platform]} 有 ${undecided.candidates.length} 个工程，请让用户在项目卡片上选择用哪个`);
     return Object.fromEntries(Object.entries(found.platforms).map(([platform, entry]) => [platform, entry.directory]));
   }
 
-  start({ requestId, projects, environment, select = {}, repeat = 1, retries = 0, source, flow }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam) {
+  start({ requestId, purpose='regression', requiredChecks=[], requiredChecksByProject, projects, environment, select = {}, repeat = 1, retries = 0, source, flow, catalogKey, iosDevice, androidDevice, appId, appIds, writeScope }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam,userGesture=false) {
     if (!Array.isArray(projects) || !projects.length || projects.length > 16 ||
         projects.some(p => typeof p !== 'string' || !/^[\w.-]{1,64}$/.test(p))) throw Error('Invalid projects');
     if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 160 ||
@@ -330,18 +401,21 @@ export class Runs {
     if (select === null || typeof select !== 'object' || Object.keys(select).some(k => k !== 'grep') ||
         (select.grep !== undefined && (typeof select.grep !== 'string' || select.grep.length > 512))) throw Error('Invalid selection');
     if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100 || !Number.isInteger(retries) || retries < 0 || retries > 10) throw Error('Invalid run limits');
+    const mobile=[...new Set(projects.filter(p=>deviceEnv.has(p)))];
+    const options=targetOptions({mobile,appId,appIds,iosDevice,androidDevice,planId,source});
+    if (projects.includes('ios')) syncSimulators(this);
     let plan;
     if(source !== undefined) {
       const old = this.db.prepare('SELECT params FROM runs WHERE request=?').get(requestId);
       const stored = old && JSON.parse(old.params).source;
-      if(old && (!stored || stored.app!==source?.app || stored.revision!==source?.revision)) throw Error('REQUEST_CONFLICT');
-      plan = stored ?? previous?.source ?? resolveSource(this.project, source, projects, this.sourceDirectory(), this.tests, this.locatedSources(project, projects));
+      if(old && (!stored || stored.app!==source?.app || (stored.followTargets&&!previous ? undefined : stored.revision)!==source?.revision)) throw Error('REQUEST_CONFLICT');
+      plan = stored ?? previous?.source ?? resolveSource(this.project, source, projects, this.sourceDirectory(), this.tests, this.locatedSources(project, projects), this.targets());
     }
     // Preserve the original display label across renames and idempotent retries.
     const existingRequest = this.db.prepare('SELECT params,plan FROM runs LEFT JOIN plan_origins ON run=id WHERE request=?').get(requestId);
     if (existingRequest && existingRequest.plan!==(planId ? String(planId) : null)) throw Error('REQUEST_CONFLICT');
-    const label = existingRequest ? JSON.parse(existingRequest.params).planTitle :
-      planId && typeof planTitle==='string' ? Array.from(planTitle.trim()).slice(0,80).join('') : undefined;
+    let label = existingRequest ? JSON.parse(existingRequest.params).planTitle :
+      planId && typeof planTitle==='string' ? Array.from(planTitle.trim()).slice(0,80).join('') : previous?.planTitle;
     const saved = existingRequest && JSON.parse(existingRequest.params);
     const captured = saved ? undefined : this.team?.capture(flow);
     const binding = saved ? saved.team : captured?.ref;
@@ -352,22 +426,62 @@ export class Runs {
         binding.digest!==approvedTeam.digest || this.tests!==approvedTeam.directory)) {
       throw Error('团队套件已变化，请重新确认计划');
     }
-    if (flow !== undefined) {
+    let file=previous?.file,partialSelection=false,independentDevices=false;
+    if (saved && saved.catalogKey!==catalogKey) throw Error('REQUEST_CONFLICT');
+    if (catalogKey!==undefined) {
+      if (typeof catalogKey!=='string') throw Error('catalogKey 必须是 workspace_snapshot 返回的字符串');
+      const extra = [
+        flow!==undefined && 'flow', select.grep!==undefined && 'select', retries && 'retries',
+        repeat!==1 && 'repeat', planId && 'planId', requiredChecks.length && 'requiredChecks',
+        requiredChecksByProject!==undefined && 'requiredChecksByProject',
+      ].filter(Boolean);
+      if (extra.length) throw Error(`用 catalogKey 运行时，筛选、验收和重试都取自用例条目。去掉 ${extra.join('、')} 后重试，只保留 catalogKey、requestId、environment、purpose、projects、设备和 appId/appIds`);
+      const entry=saved??selectCase(this,captured,catalogKey,projects);
+      if (!saved) {
+        label=entry.title;
+        if (binding&&!entry.file) binding.flow=entry.id;
+      }
+      file=entry.file;
+      independentDevices=entry.independentDevices===true;
+      partialSelection=saved?!!saved.partialSelection:projects.length!==entry.projects.length;
+      select={grep:entry.grep};
+      repeat=entry.repeat??1;
+      retries=entry.retries??0;
+      requiredChecks=entry.requiredChecks??[];
+      if(entry.requiredChecksByProject) requiredChecksByProject=Object.fromEntries(
+        Object.entries(entry.requiredChecksByProject).filter(([name])=>projects.includes(name)));
+    } else if (flow !== undefined) {
       const entry = captured?.suite.flows.find(f=>f.id===flow);
       if (typeof flow!=='string' || binding?.flow!==flow || (!entry && !saved) ||
-          (entry && JSON.stringify([...projects].sort())!==JSON.stringify([...entry.projects].sort()))) throw Error('团队编排不存在或平台不一致');
+          (entry && JSON.stringify([...projects].sort())!==JSON.stringify([...entry.projects].sort()))) throw Error(!entry && !saved
+            ? `flow 只用于已签出的团队编排，当前没有名为 ${flow} 的团队编排。本地 testlab.flows.json 条目请先用 workspace_snapshot 的 section=overview 取 catalogKey，再只传 catalogKey 运行`
+            : `团队编排 ${flow} 的平台是 ${entry.projects.join('、')}，projects 需要与之一致`);
       if (select.grep!==undefined || retries || repeat!==1) throw Error('选择编排后请沿用编排的筛选与重试设置');
+      const definition=saved??entry;
+      independentDevices=definition.independentDevices===true;
+      if (definition.requiredChecks || definition.requiredChecksByProject) {
+        if (!saved && (requiredChecks.length || requiredChecksByProject)) throw Error('请选择编排内的验收项');
+        requiredChecks=definition.requiredChecks??[];
+        requiredChecksByProject=definition.requiredChecksByProject;
+      }
       select={grep:saved ? saved.grep : entry.grep};
       repeat=saved?.repeat ?? entry.repeat ?? 1;
       retries=saved?.retries ?? entry.retries ?? 0;
     } else if (binding?.flow) throw Error('REQUEST_CONFLICT');
-    const params = format({ ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}) });
+    let grant;
+    if(writeScope!==undefined) {
+      grant=validateWriteScope(writeScope,projects);
+      if(!sourceConversation||planId||plan||previous||repeat!==1||retries||
+         grant.projects.some(p=>!options[p+'Device']||!(appId||options.appIds?.[p])))
+        throw Error('WRITE_SCOPE_INVALID · 只能在原会话为明确的设备和应用授权一次，不能自动重试、重复或定时执行');
+    }
+    const params = format({ ...workflow(purpose,requiredChecks,requiredChecksByProject,projects), ...options, ...(catalogKey && {catalogKey}), ...(partialSelection && {partialSelection}), ...(file && {file}), ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}), ...(previous?.failedTests.length && {failedTests:previous.failedTests}) });
     const runId = randomUUID();
     const prior = () => {
       const existing = this.db.prepare('SELECT * FROM runs WHERE request=?').get(requestId);
       if (!existing) return null;
       if (existing.params !== params) throw Error('REQUEST_CONFLICT');
-      return startReceipt(existing.id, existing.state, true);
+      return startReceipt(existing.id, existing.state, true, purpose);
     };
     const existing = prior();
     if (existing) return existing;
@@ -377,6 +491,7 @@ export class Runs {
     const output = join(this.dir, runId);
     const args = [cli, 'test', '--config', info.config, '--output', join(output, 'artifacts'), '--reporter', reporter + ',html',
       '--workers=1', '--retries=' + retries, '--repeat-each=' + repeat, ...projects.map(p => '--project=' + p)];
+    if (file) args.push('(?:^|/)'+file.replace(/[.*+?^$\{\}()|[\]\\]/g,'\\$&')+'$');
     if (select.grep) args.push('--grep=' + select.grep);
     // Estimate a lease only from completed runs with the same suite and options.
     const durations = this.db.prepare(`SELECT started, ended FROM runs
@@ -385,7 +500,11 @@ export class Runs {
     const mid = Math.floor(durations.length / 2);
     const estimatedMs = durations.length ? (durations[mid] + durations[Math.floor((durations.length - 1) / 2)]) / 2 : null;
     const started = Date.now();
-    const {targets,deviceIds,pending} = this.runTargets(projects,planId);
+    const fromCatalog=!!catalogKey&&mobile.length>0&&!plan;
+    const reuse=fromCatalog&&userGesture===true&&purpose==='regression'&&!previous&&!writeScope&&!Object.keys(options).length;
+    const resolved=reuse?catalogTargets(this,mobile,catalogKey,environment):options;
+    const {targets,deviceIds,pending}=this.runTargets(projects,planId,resolved.iosDevice,resolved.androidDevice,fromCatalog);
+    const bindings=bindTargets(this,{mobile,options:resolved,owner:sourceConversation,plan,planId,targets,pending,previous});
     const rules = projectRules(info.tests);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -402,6 +521,7 @@ export class Runs {
       throw error;
     }
     const launch = releases => {
+      if (catalogKey && !captured) selectCase(this,undefined,catalogKey,projects);
       const cwd = captured ? this.team.freeze(output,captured.suite,info.tests) : info.tests;
       if (previous?.failedTests.length) {
         mkdirSync(output, {recursive:true, mode:0o700});
@@ -410,9 +530,27 @@ export class Runs {
         args.push('--last-failed', '--last-failed-file', selection);
       }
       const runnerEnv = {...process.env, ...targets};
+      clearTargetEnv(runnerEnv,targets);
+      delete runnerEnv.TESTLAB_INPUT_DIR;
+      delete runnerEnv.TESTLAB_FIXTURES;
+      let localOnly=false;
+      try {
+        const entries=JSON.parse(readFileSync(join(cwd,'testlab.environments.json'),'utf8'));
+        const url=entries[environment]?.baseURL;
+        localOnly=!!entries && typeof entries==='object' && !Array.isArray(entries) && !Object.hasOwn(entries,environment);
+        const account=url && accountFor(this,environment,url);
+        if(account?.fixtures)runnerEnv.TESTLAB_FIXTURES=JSON.stringify(account.fixtures);
+      } catch { /* Suites can use their own environment provider. */ }
+      // Only a declared, local pair on the stock, one-worker-per-project
+      // configuration may overlap. Never infer independence from platform names.
+      if (localOnly && independentDevices && mobile.length===2 && projects.length===2 && environment==='local' &&
+          !plan && !previous && !writeScope && !runnerEnv.TESTLAB_FIXTURES && !planId &&
+          readFileSync(join(cwd,info.config),'utf8')===readFileSync(new URL('../templates/project/playwright.config.ts',import.meta.url),'utf8')) {
+        args[args.indexOf('--workers=1')]='--workers=2';
+      }
       delete runnerEnv.TESTLAB_DEVICE_SDK;
       delete runnerEnv.TESTLAB_DEVICE_STATE_DIR;
-      if (deviceIds.length) runnerEnv.TESTLAB_DEVICE_SDK = deviceModule(this);
+
       delete runnerEnv.TESTLAB_SOURCE_RECEIPT;
       if (plan) {
         mkdirSync(output,{recursive:true,mode:0o700});
@@ -421,7 +559,7 @@ export class Runs {
         args.unshift(fileURLToPath(new URL('./source-run.mjs',import.meta.url)),manifest);
       }
       mutation(this.db, 'running').run(runId);
-      const slot = { child:null, deviceIds, timer: null, cancelling: false, sourceConversation,
+      const slot = { child:null, deviceIds, timer: null, cancelling: false, sourceConversation, controller:new AbortController(),
         estimatedReleaseAt: estimatedMs === null ? null : Math.round(Date.now() + estimatedMs) };
       this.active.set(runId, slot);
       const watch = Number.isSafeInteger(host) && host>1 ? setInterval(()=>{
@@ -430,7 +568,19 @@ export class Runs {
       let runtime, ended, phase='running', attempted=false, diagnostic = '';
       const finish = async (code, signal) => {
         clearInterval(watch);clearTimeout(slot.timer);
+        endCapture(this,runId);
         slot.child = null;
+        if(slot.guard) {
+          const blocked=slot.guard.blocked();
+          await slot.guard.close();
+          if(blocked) {
+            this.append(runId,{kind:'runner.error',phase:'preflight',message:'RESTORE_UNVERIFIED · 测试数据恢复未确认，请核实后再运行'});
+            ended='blocked';
+          }
+        }
+        if (slot.inputDir) {
+          try { rmSync(slot.inputDir,{recursive:true,force:true}); } catch { diagnostic='人工步骤临时目录清理失败'; }
+        }
         try { await runtime?.stop(); }
         catch (error) { ended=undefined; diagnostic='设备会话清理失败 '+error.message; }
         for (const release of releases) release();
@@ -441,12 +591,34 @@ export class Runs {
           diagnostic = diagnostic ? reason + '\n' + diagnostic : reason;
         }
         if (!ended && diagnostic) this.append(runId, {kind:'runner.error', message:diagnostic});
-        const passed = code === 0 && ended === 'passed';
+        let passed = code === 0 && ended === 'passed';
+        // A successful Playwright exit can still have skipped a whole platform
+        // or swallowed a failed assertion. Keep the runner result and evidence,
+        // but don't publish a green formal run when its contract wasn't met.
+        if (passed && !slot.cancelling && purpose==='regression' && !previous &&
+            (requiredChecks.length || Object.keys(requiredChecksByProject??{}).length)) {
+          try {
+            const {acceptance}=readReport(this.db,this.dir,runId,new Map(),undefined,true);
+            if(!acceptance.allVerified) {
+              const missing=Object.entries(acceptance.byProject)
+                .filter(([,p])=>p.missingChecks.length||p.missing||!p.passed)
+                .map(([project,p])=>project+' · '+(p.missingChecks.join('、')||'缺少用例结果'));
+              this.append(runId,{kind:'runner.error',phase:'verification',
+                message:'验收未完成 · '+(missing.join(' / ').slice(0,800)||'请核对断言、跳过项和数据恢复')});
+              passed=false;
+            }
+          } catch {
+            this.append(runId,{kind:'runner.error',phase:'verification',message:'验收证据无法核对'});
+            passed=false;
+          }
+        }
         const infraError = !ended || (!passed && (!attempted || phase==='building'));
         const status = slot.cancelling ? 'cancelled' : passed ? 'passed' : infraError ? 'error' : 'failed';
         this.finish(runId, status);
         this.dispatch();
       };
+      const diagnostics=new Map();
+      const remaining=new Set(Object.keys(plan?.platforms??{}));
       const launchRunner = () => {
         const child = slot.child = spawn(process.execPath, args, {
           cwd, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe'],
@@ -457,13 +629,22 @@ export class Runs {
         lines.on('line', line => {
           try {
             const event = JSON.parse(line);
+            if(['source.install','source.failure'].includes(event.kind)&&!remaining.has(event.platform))return;
+            if(event.kind==='source.install'&&event.device!==runnerEnv[deviceEnv.get(event.platform)])return;
+            if(['source.plan','source.diagnosis'].includes(event.kind))diagnostics.set(event.platform,event.evidence);
+            if (!slot.cancelling && ['source.install','source.failure'].includes(event.kind) && remaining.delete(event.platform)) {
+              const spec=plan.platforms[event.platform];
+              const ios=event.platform==='ios';
+              const code=event.kind==='source.install'?'installed':event.code;
+              try {rememberBuild({dir:this.dir,team:binding},spec,ios?'simulator':'android',ios?toolchain():process.platform,code,event.scheme??diagnostics.get(event.platform)?.scheme,diagnostics.get(event.platform));} catch {}
+            }
             if (event.kind === 'run.end') ended = event.status;
             if (event.kind === 'case.begin') attempted=true;
             if (event.kind === 'run.phase' && ['building','running'].includes(event.phase)) {
               phase=event.phase;
               if (!slot.cancelling) mutation(this.db, 'phase').run(phase,runId);
             }
-            this.append(runId, event);
+            if(!['network.state','network.request','device.target'].includes(event.kind))this.append(runId, event);
           } catch { diagnostic = 'Invalid runner event'; }
         });
         child.once('error', error => { diagnostic = error.message; });
@@ -471,15 +652,36 @@ export class Runs {
       };
       const begin = async () => {
         try {
+          const record=target=>this.append(runId,{kind:'device.target',...target});
+          const signal=slot.controller.signal;
+          const {phone,android}=bindings.length?await preflightTargets(this,{bindings,env:runnerEnv,plan,record,signal}):{};
+          if(slot.cancelling)return finish();
           if (deviceIds.length) {
-            runtime = await startRuntime(await import(runnerEnv.TESTLAB_DEVICE_SDK));
+            runnerEnv.TESTLAB_DEVICE_SDK = deviceModule(this);
+            const sdk=await import(runnerEnv.TESTLAB_DEVICE_SDK);
+            runtime = await startRuntime(sdk);
             runnerEnv.TESTLAB_DEVICE_STATE_DIR = runtime.stateDir;
+            signal.throwIfAborted();
+            await probeSnapshot(this,{sdk,runtime,phone,env:runnerEnv,record,signal});
           }
           if (slot.cancelling) return finish();
+          if (sourceConversation) {
+            slot.inputDir=mkdtempSync(join(tmpdir(),'testlab-wait-'));
+            runnerEnv.TESTLAB_INPUT_DIR=slot.inputDir;
+            if(grant) {
+              slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant});
+              runnerEnv.TESTLAB_WRITE_SOCKET=slot.guard.path;
+              if(slot.cancelling)return finish();
+            }
+          }
+          if(android)await prepareScreen(this,{android,record,signal});
+          if(slot.cancelling)return finish();
+          if(!planId)beginCapture(this,runId,deviceIds,binding?.scope);
           launchRunner();
         } catch (error) {
-          diagnostic = error.message;
-          return finish();
+          if(!slot.cancelling)this.append(runId,{kind:'runner.error',phase:'preflight',message:error.message});
+          ended='blocked';
+          return finish(1);
         }
       };
       void begin();
@@ -489,11 +691,14 @@ export class Runs {
     if (job.resolving) {
       this.onlineSimulators(pending.map(d=>d.platform)).then(live => {
         if (!this.waiting.has(runId)) return; // Cancelled during discovery.
-        for (const {platform,key,kind,registered} of pending) {
+        for (const entry of pending) {
+          const {platform,key,kind,registered}=entry;
           const matches = live.filter(d => d.kind === kind && registered.has(`${d.platform}:${d.id}`));
           const serial = platform === 'ios' ? matches[0]?.id : matches[0]?.serial;
-          if (matches.length > 1) throw Error(`${platformLabels[platform]} 有多台已登记的模拟器在线，请只启动一台或指定 ${key}`);
-          if (!serial) throw Error(`请先启动已登记的 ${platformLabels[platform]} 模拟器`);
+          if (matches.length > 1) throw Error(`DEVICE_NOT_SELECTED · ${platformLabels[platform]} 有多台已登记的模拟器在线，请指定 ${platform}Device`);
+          if (!serial) throw Error(`DEVICE_OFFLINE · 请先启动已登记的 ${platformLabels[platform]} 模拟器`);
+          entry.resolved=matches[0].id;
+          if(this.network?.key===platform+':'+matches[0].id)this.network.serial=serial;
           targets[key] = serial;
           deviceIds.push(`${platform}:${serial}`);
         }
@@ -501,13 +706,13 @@ export class Runs {
         this.dispatch();
       }).catch(error => {
         if (!this.waiting.delete(runId)) return;
-        this.append(runId,{kind:'runner.error',message:error.message});
+        this.append(runId,{kind:'runner.error',phase:'preflight',message:error.message});
         this.finish(runId,'error');
         this.dispatch();
       });
     }
     this.dispatch();
-    return startReceipt(runId, this.row(runId).state, false);
+    return startReceipt(runId, this.row(runId).state, false, purpose);
   }
 
   dispatch() {
@@ -535,10 +740,11 @@ export class Runs {
       } catch (error) {
         for (const release of releases) release();
         if (error.code==='DEVICE_BUSY') {
+          job.busy=true;
           job.deviceIds.forEach(device => reserved.add(device));
           continue;
         }
-        this.append(id,{kind:'runner.error',message:error.message});
+        this.append(id,{kind:'runner.error',phase:'preflight',message:error.message});
         this.waiting.delete(id);
         this.finish(id,'error');
         continue;
@@ -566,6 +772,25 @@ export class Runs {
     return {runId:row.id,purged:true};
   }
 
+  deleteDiagnosis({runId,id}, gesture) {
+    if (gesture !== true) throw Error('请在运行报告里确认删除诊断');
+    if (typeof runId !== 'string' || !runId || typeof id !== 'string' || !id) throw Error('无效的诊断标识');
+    const binding = JSON.parse(this.row(runId).params).team;
+    if (binding?.scope !== this.team?.scope) throw Error('RUN_NOT_FOUND');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!mutation(this.db,'deleteDiagnosis').run(runId,id).changes) throw Error('诊断不存在，请刷新报告');
+      // Preserve the original request parameters and count only successful team deletions.
+      if (binding) mutation(this.db,'countDiagnosisDeletion').run(runId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.changes.emit('team-sync',runId);
+    return {runId,id,deleted:true};
+  }
+
   saveDiagnosis({runId, caseId, category, verified, inferred = [], missing = []}, sourceConversation) {
     this.row(runId);
     if (!['product','test','environment','data','flaky','unknown'].includes(category)) throw Error('无效的诊断分类');
@@ -583,23 +808,32 @@ export class Runs {
 
   artifact(runId, id) {
     this.expireArtifacts();
-    const row = this.db.prepare('SELECT mime,bytes FROM artifacts WHERE run=? AND id=?').get(runId,id);
+    const row = this.db.prepare(`SELECT mime,bytes FROM artifacts WHERE run=:run AND id=COALESCE(
+      (SELECT json_extract(body,'$.blobId') FROM events WHERE run=:run AND json_extract(body,'$.kind')='artifact'
+       AND json_extract(body,'$.artifactId')=:id LIMIT 1),:id)`).get({run:runId,id});
     if (!row) throw Error('ARTIFACT_NOT_FOUND');
     return {contentType:row.mime, purged:row.bytes===null, body:row.bytes && Buffer.from(row.bytes).toString('base64')};
   }
 
   append(id, event) {
+    if (event.kind==='user.wait') return this.inputEvent(id,event);
     if (event.kind === 'artifact') {
       if (!['image/png','image/jpeg','text/plain'].includes(event.contentType) || typeof event.body !== 'string' || event.body.length > 2800000) return;
       const bytes=Buffer.from(event.body,'base64');
       if (!bytes.length || bytes.length > 2*1024*1024) return;
+      // Keep distinct logical owners even when several steps saw the same frame.
       const artifactId=randomUUID();
+      const slot=this.active.get(id);
+      const images=slot && event.contentType.startsWith('image/') && (slot.images??=new Map());
+      const digest=images && event.contentType+':'+createHash('sha256').update(bytes).digest('hex');
+      const blobId=images && images.get(digest);
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        mutation(this.db, 'artifact').run(artifactId,id,event.contentType,bytes,Date.now()+14*86400000);
-        const {body, ...metadata}=event;
-        this.recordEvent(id,{...metadata,artifactId,bytes:bytes.length});
+        if (!blobId) mutation(this.db, 'artifact').run(artifactId,id,event.contentType,bytes,Date.now()+14*86400000);
+        const {body,blobId:ignored, ...metadata}=event;
+        this.recordEvent(id,{...metadata,artifactId,...(blobId && {blobId}),bytes:bytes.length});
         this.db.exec('COMMIT');
+        if (images && !blobId) images.set(digest,artifactId);
       } catch(error) { this.db.exec('ROLLBACK'); throw error; }
     } else this.recordEvent(id,event);
     this.changes.emit(id);
@@ -608,11 +842,13 @@ export class Runs {
   recordEvent(id,event) {
     mutation(this.db, 'event')
       .run(id, new Date().toISOString(), format(event), id);
+    this.inputEvent(id,event);
   }
 
   finish(id, state) {
     mutation(this.db, 'finish').run(state, new Date().toISOString(), id);
     this.changes.emit(id);
+    this.active.get(id)?.inputs?.clear();
     this.changes.emit('complete:' + id);
     this.changes.emit('team-sync',id);
     this.changes.emit('finished');
@@ -639,6 +875,7 @@ export class Runs {
       return label+' 正被运行 '+holder[0].slice(0,8)+' 占用，等待设备释放。';
     }
     if (this.active.size>=this.capacity) return '已达到并发上限，等待可用的运行名额。';
+    if (job.busy) return '目标设备已被占用，正在等待设备释放。';
   }
 
   progress(runId) {
@@ -671,27 +908,120 @@ export class Runs {
     const cases=[...snapshot.cases.values()];
     const summary={total:cases.length,passed:0,failed:0};
     for(const item of cases) if(item.result==='passed'||item.result==='failed') summary[item.result]++;
-    const {projects,grep,environment,source}=JSON.parse(row.params);
+    const {projects,grep,environment,source,purpose='regression',planTitle}=JSON.parse(row.params);
     const installed = source && {app:source.app,revision:source.revision,commit:source.commit,builds:[...snapshot.builds.values()]};
     const queuePosition=[...this.waiting.keys()].indexOf(runId)+1 || null;
     return {runId,state:row.state,nextSeq:cursor,progress:{planned,plannedByProject,phaseTitle,queuePosition,summary,cases,
-      run:{runId,state:row.state,projects,environment,startedAt:row.started,title:grep||projects.join(' · ')+' 回归',
+      run:{runId,state:row.state,projects,environment,startedAt:row.started,purpose,title:runTitle({projects,grep,planTitle,purpose}),
         ...(installed && {source:installed})}}};
   }
 
-  async status({ runId, afterSeq = 0, waitFor = 'events', waitMs = waitFor === 'completion' ? 30000 : 0 }) {
+  // Runner notifications are transient, scoped to one run and never part of a report.
+  inputEvent(runId,event) {
+    const slot=this.active.get(runId);
+    if (!slot?.sourceConversation || slot.cancelling) return;
+    const {caseId,attempt=0,stepId,kind}=event;
+    if (kind==='user.wait') {
+      const {token,question,deadlineAt,revision,state}=event.data ?? {};
+      if (!slot.inputDir || typeof token!=='string' || !/^[a-f0-9-]{36}$/.test(token) || !stepId) return;
+      const current=slot.inputs?.get(token);
+      if (current) {
+        if (current.caseId!==caseId || current.attempt!==attempt || current.stepId!==stepId
+          || current.state!=='checking' || revision!==current.revision
+          || !['paused','pending'].includes(state)) return;
+        current.state=state;
+      } else {
+        if (typeof question!=='string' || !question.trim() || question.length>180 ||
+            !Number.isSafeInteger(deadlineAt) || deadlineAt<=Date.now() || deadlineAt>Date.now()+300000) return;
+        // An attachment can arrive after the owning step has finished or retried.
+        this.progress(runId);
+        const live=this.progressCache.get(runId)?.active.get(caseId);
+        if (!live || live.attempt!==attempt || !live.steps.has(stepId)) return;
+        (slot.inputs??=new Map()).set(token,{token,question,deadlineAt,caseId,attempt,stepId,revision:0,state:'pending'});
+      }
+    } else if (slot.inputs?.size && ['step.end','case.end','case.begin'].includes(kind)) {
+      const count=slot.inputs.size;
+      for (const [key,item] of slot.inputs) {
+        if (item.caseId===caseId && (kind==='case.begin' || (item.attempt===attempt &&
+          (kind==='case.end' || item.stepId===stepId)))) slot.inputs.delete(key);
+      }
+      if (count===slot.inputs.size) return;
+    } else return;
+    this.changes.emit('input:'+runId);
+  }
+
+  async interactiveStatus(args,source,context) {
+    const {runId,waitFor}=args;
+    if (!context || !source) {
+      return {value:waitFor==='progress' ? this.progress(runId) : await this.status(args)};
+    }
+    const active=()=>{
+      const slot=this.active.get(runId);
+      return slot?.sourceConversation===source && !slot.cancelling ? slot : undefined;
+    };
+    const identify=item=>runId+':'+item.token+':'+item.revision;
+    const current=()=>[...(active()?.inputs?.values()??[])].filter(item=>item.deadlineAt>Date.now());
+    const question=()=>{
+      const item=current().find(item=>item.state!=='checking' && !context.handled?.includes(identify(item)));
+      if (!item) return;
+      return {id:identify(item),question:item.question,deadlineAt:item.deadlineAt,
+        paused:item.state==='paused'};
+    };
+    if (!['progress','completion'].includes(waitFor)) return {value:await this.status(args)};
+    const read=()=>waitFor==='progress'?this.progress(runId):this.status({...args,waitMs:0});
+    const signal=context.signal;
+    if (signal && context.probe===true) {
+      const item=current().find(item=>identify(item)===signal.id);
+      const action=signal.action;
+      if (!item || !({paused:['resume'],pending:['pause','recheck']}[item.state]?.includes(action))) {
+        return {value:{...await read(),userWait:'expired'}};
+      }
+      const path=join(active().inputDir,item.token);
+      const revision=item.revision+1;
+      const temp=path+'.'+randomUUID();
+      writeFileSync(temp,JSON.stringify({revision,action}),{mode:0o600,flag:'wx'});
+      renameSync(temp,path);
+      item.revision=revision;
+      item.state='checking';
+      // Return as soon as the runner acknowledges or the step ends.
+      await this.status({runId,waitFor:'completion',waitMs:Math.max(0,Math.min(1500,item.deadlineAt-Date.now()))},
+        ()=>!current().includes(item) || item.state!=='checking');
+      return {value:{...await read(),userWait:current().includes(item)?item.state:'ended'}};
+    }
+    if (waitFor==='progress' || context.probe) return {value:await read(),input:question()};
+    const previous=current().filter(item=>context.handled?.includes(identify(item)));
+    if (previous.some(item=>item.state==='paused') && !question()) return {value:{...await read(),userWait:'paused'}};
+    const untilExpiry=Math.max(0,Math.min(...previous.map(item=>item.deadlineAt))-Date.now());
+    const waitMs=args.waitMs??30000;
+    const wait=Number.isInteger(waitMs) && waitMs<=30000 ? Math.min(waitMs,untilExpiry) : waitMs;
+    const value=await this.status({...args,waitMs:wait},()=>question() || previous.some(item=>!current().includes(item)));
+    return {value,input:question()};
+  }
+
+
+  async status({ runId, afterSeq = 0, waitFor = 'events', waitMs = waitFor === 'completion' ? 30000 : 0 }, question) {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw Error('Invalid cursor or wait');
     if (!['events','completion'].includes(waitFor)) throw Error('Invalid wait mode');
     const read = () => this.db.prepare('SELECT seq,at,body FROM events WHERE run=? AND seq>? ORDER BY seq LIMIT 100')
       .all(runId, afterSeq).map(({seq, at, body}) => ({ ...JSON.parse(body), seq, at }));
     const row = this.row(runId);
     const completion = waitFor === 'completion';
-    if (waitMs && !terminal.has(row.state) && (completion || !read().length)) {
+    if (waitMs && !terminal.has(row.state) && (completion || !read().length) && !question?.()) {
       const channel = completion ? 'complete:' + runId : runId;
-      await new Promise(resolve => {
-        const done = () => { clearTimeout(timer); this.changes.off(channel, done); resolve(); };
+      await new Promise((resolve,reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          this.changes.off(channel, done);
+          if (question) this.changes.off('input:'+runId, check);
+        };
+        const done = () => { cleanup(); resolve(); };
+        const check = () => {
+          try { if (question()) done(); }
+          catch (error) { cleanup(); reject(error); }
+        };
         const timer = setTimeout(done, waitMs);
         this.changes.once(channel, done);
+        if (question) this.changes.on('input:'+runId, check);
       });
     }
     if (completion) return {runId, state:this.row(runId).state};
@@ -716,6 +1046,9 @@ export class Runs {
     if (!slot) throw Error('RUN_OWNED_BY_ANOTHER_RELAY');
     if (!slot.cancelling) {
       slot.cancelling = true;
+      slot.controller?.abort();
+      void slot.guard?.close();
+      endCapture(this,id);
       mutation(this.db, 'cancel').run(id);
       const pid = slot.child?.pid;
       if (pid) {
@@ -728,19 +1061,28 @@ export class Runs {
 }
 
 
+const screenshotReasons=new Set(['disabled','unavailable','limit','sensitive','oversize']);
+
 // Pure reader shared with the offline sync command. It cannot become a writer,
 // expire attachments, or mark another process's run as interrupted.
-export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null) {
+export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,checkingCompletion=false) {
   const row=db.prepare('SELECT * FROM runs WHERE id=?').get(runId);
   if (!row) throw Error('RUN_NOT_FOUND');
   const purged = new Map(db.prepare('SELECT id,expires FROM artifacts WHERE run=? AND bytes IS NULL').all(runId).map(row=>[row.id,row.expires]));
   const changes = ruleChanges(db,runId);
   const mark = check => changes.has(check?.rule) ? {...check,ruleChange:changes.get(check.rule)} : check;
-  const cases = new Map(), errors = [];
-  const builds=[];
+  const cases = new Map(), errors = [], networkEvents=[];
+  const builds=[],diagnostics=[],targets={};
+  const screenshots={total:0,steps:0,cases:0,available:0,purged:0,reasons:{}};
   let planned=0, plannedByProject={}, phaseTitle=null, buildLog="";
   for (const event of db.prepare('SELECT body FROM events WHERE run=? ORDER BY seq').iterate(runId)) {
     const e = JSON.parse(event.body);
+    if(e.kind==='network.request'||e.kind==='network.state')networkEvents.push(e);
+    if(e.kind==='device.target'&&deviceEnv.has(e.platform)) {
+      const {kind,platform,...data}=e;
+      targets[platform]=data;
+    }
+    if (e.kind === 'source.diagnosis'||e.kind==='source.plan') diagnostics.push(e);
     if (e.kind === 'source.install') { const {kind,...receipt}=e; builds.push(receipt); }
     if (e.kind === 'run.begin') { planned=e.total; plannedByProject=e.plannedByProject ?? {}; }
     if (e.kind === 'run.phase') phaseTitle=e.title;
@@ -749,19 +1091,33 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null) 
     if (!e.caseId) continue;
     if (!cases.has(e.caseId)) cases.set(e.caseId, { caseId: e.caseId, logicalCaseId:e.logicalCaseId || (e.file && e.title ? JSON.stringify([e.file,e.title]) : undefined), title: e.title, project: e.project, deviceLabel:e.deviceLabel, file: e.file, line: e.line, attempts: [] });
     const item = cases.get(e.caseId);
-    if (e.kind === 'case.begin') item.attempts.push({ steps: [], checks: [], observations: [] });
+    if (e.kind === 'case.begin') item.attempts.push({ atMs:e.atMs,steps: [], checks: [], observations: [] });
     const attempt = item.attempts.at(-1);
-    if (e.kind === 'step.begin') attempt.steps.push({ stepId: e.stepId, parentId: e.parentId, semantic:e.semantic ?? (e.category==='test.step' ? 'business' : e.category==='pw:api' && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(e.title) ? 'http' : undefined), category: e.category, title: e.title });
+    if (e.kind === 'step.begin') attempt.steps.push({ atMs:e.atMs,stepId: e.stepId, parentId: e.parentId, semantic:e.semantic ?? (e.category==='test.step' ? 'business' : e.category==='pw:api' && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(e.title) ? 'http' : undefined), category: e.category, title: e.title });
     if (e.kind === 'step.end') Object.assign(attempt.steps.find(s => s.stepId === e.stepId) ?? {}, { durationMs: e.durationMs, error: e.error, skipped:e.skipped });
     if (e.kind === 'step.end' && e.evidence?.length) {
       const step = attempt.steps.find(s => s.stepId === (e.evidenceStepId ?? e.stepId));
       if (step) (step.evidence ??= []).push(...e.evidence.map(item=>item.kind==='check' ? {...item,data:mark(item.data)} : item));
     }
     if (e.kind === 'check') attempt.checks.push(mark(e.data));
-    if (e.kind === 'observe') attempt.observations.push(e.data);
+    if (e.kind === 'observe') {
+      attempt.observations.push(e.data);
+      // The reporter also links this observation to its step. Count only
+      // the canonical observation, never repeat it or infer missing reasons.
+      if(e.data?.kind==='screenshot'&&screenshotReasons.has(e.data.reason)) {
+        const {reason}=e.data;
+        screenshots.reasons[reason]=(screenshots.reasons[reason]??0)+1;
+      }
+    }
+    if (e.kind === 'data.restore' && attempt) (attempt.restoration??=[]).push({label:e.label,value:e.value});
     if (e.kind === 'artifact' && attempt) {
       const owner = attempt.steps.find(s=>s.stepId===e.stepId) ?? attempt;
-      (owner.artifacts ??= []).push({id:e.artifactId,name:e.name,contentType:e.contentType,bytes:e.bytes,purged:purged.has(e.artifactId),expiresAt:purged.get(e.artifactId)});
+      if(e.contentType==='image/png'||e.contentType==='image/jpeg') {
+        screenshots.total++;
+        screenshots[owner===attempt?'cases':'steps']++;
+        screenshots[purged.has(e.blobId??e.artifactId)?'purged':'available']++;
+      }
+      (owner.artifacts ??= []).push({id:e.artifactId,name:e.name,contentType:e.contentType,bytes:e.bytes,purged:purged.has(e.blobId??e.artifactId),expiresAt:purged.get(e.blobId??e.artifactId)});
     }
     if (e.kind === 'case.end') {
       Object.assign(attempt, { status: e.result, durationMs: e.durationMs, error: e.error });
@@ -773,13 +1129,22 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null) 
   const html = join(dir, row.id, 'html', 'index.html');
   const htmlReport = terminal.has(row.state) && existsSync(html) ? { path: html, uri: pathToFileURL(html).href } : null;
   const params = JSON.parse(row.params);
+  const network=correlate(cases,networkEvents);
+  const {verification,acceptance}=assessRun(cases,checkingCompletion?{state:'passed'}:row,planned,errors,params,plannedByProject);
+  const targetInfo=targetReport(params,targets,builds);
+  const unverified=Object.entries(targetInfo.targets??{}).filter(([,t])=>t.requestedRevision&&!t.revisionVerified);
+  if(unverified.length) {
+    acceptance.unverifiedRevisions=unverified.map(([project])=>project);
+    acceptance.fullRegression=false;
+  }
   const queueIndex = [...waiting.keys()].indexOf(runId);
   if (queueIndex>=0) phaseTitle=queueReason(runId) ?? phaseTitle;
   const diagnoses = db.prepare('SELECT body FROM diagnoses WHERE run=? ORDER BY rowid').all(runId).map(row=>JSON.parse(row.body));
   const origin = db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(runId);
-  const source=params.source && {app:params.source.app,revision:params.source.revision,commit:params.source.commit,builds};
+  const source=params.source && {app:params.source.app,revision:params.source.revision,commit:params.source.commit,
+    platforms:Object.fromEntries(Object.entries(params.source.platforms ?? {}).map(([key,{revision,commit}])=>[key,{revision,commit}])),builds,...(diagnostics.length&&{diagnostics})};
   const sourcePlan=db.prepare('SELECT plan FROM plan_origins WHERE run=?').get(runId)?.plan;
   const team=params.team && {version:params.team.version,digest:params.team.digest,flow:params.team.flow};
-  return { ...(team && {team}), diagnoses, sourcePlan, sourceConversation:origin?.conversation, htmlReport, buildLog, planned, plannedByProject, phaseTitle, queuePosition:queueIndex < 0 ? null : queueIndex+1, run: { ...(source && {source}), sourcePlan, planTitle:params.planTitle, title:params.grep || params.planTitle || params.projects.join(' · ')+' 回归', projects:params.projects, runId, state: row.state, startedAt: row.started, endedAt: row.ended, environment: JSON.parse(row.params).environment },
-    summary, cases: [...cases.values()], errors };
+  return { ...(network&&{network}), ...(team && {team}), diagnoses, sourcePlan, sourceConversation:origin?.conversation, htmlReport, buildLog, planned, plannedByProject, phaseTitle, queuePosition:queueIndex < 0 ? null : queueIndex+1, run: { outcome:outcome(db,runId,row.state), ...(source && {source}), ...targetInfo, sourcePlan, planTitle:params.planTitle, purpose:params.purpose??'regression',requiredChecks:params.requiredChecks??[],requiredChecksByProject:params.requiredChecksByProject,title:runTitle(params), projects:params.projects, runId, state: row.state, startedAt: row.started, endedAt: row.ended, environment: JSON.parse(row.params).environment },
+    summary, screenshots, verification, acceptance, cases: [...cases.values()], errors };
 }

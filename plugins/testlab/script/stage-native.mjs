@@ -40,6 +40,16 @@ try {
   manifest.api = '^1.6';
   manifest.files.push(executable,executable+'.sha256');
   manifest.executables = [executable];
+  // Keep the TLS stack optimized even when staging a debug writer.
+  const capture=executable.replace('writer','capture');
+  const proxy=join(target,'release',capture.slice(4));
+  const stat=lstatSync(proxy);
+  if(!stat.isFile()||stat.size>8*1024*1024||!stat.size)throw Error('无效的网络代理程序');
+  copyFileSync(proxy,join(dest,capture),constants.COPYFILE_EXCL);
+  chmodSync(join(dest,capture),0o755);
+  writeFileSync(join(dest,capture)+'.sha256',createHash('sha256').update(readFileSync(proxy)).digest('hex')+'\n',{flag:'wx'});
+  manifest.files.push(capture,capture+'.sha256');
+  manifest.executables.push(capture);
   writeFileSync(join(dest,file),JSON.stringify(manifest,null,2)+'\n',{flag:'wx'});
   console.log(JSON.stringify({directory:dest,platform:process.platform,arch:process.arch,profile,sha256:digest}));
 } catch (error) {

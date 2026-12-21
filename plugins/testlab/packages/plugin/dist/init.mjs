@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { constants, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import { cp, mkdir, readdir, mkdtemp, rename, rm, copyFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +78,9 @@ export async function initProject(project) {
     const entries = await readdir(project);
     if (entries.some(name => !['.git', '.testlab-init'].includes(name))) throw Error('PROJECT_NOT_EMPTY');
     stage = await mkdtemp(join(guard, 'stage-'));
-    await cp(template, stage, {recursive:true});
+    // A new customer suite must not run DemoShop orders or the system Settings app.
+    const examples=new Set(['rules/coupon.json','tests/mobile/settings.spec.ts','tests/api/checkout.spec.ts']);
+    await cp(template, stage, {recursive:true,filter:path=>!examples.has(relative(template,path).replaceAll('\\','/'))});
     await execute('npm', ['install','--ignore-scripts','--no-audit','--no-fund','--install-links'], {cwd:stage, timeout:120000});
     const move = async (source, dest) => {
       for (const entry of await readdir(source,{withFileTypes:true})) {
@@ -92,7 +94,7 @@ export async function initProject(project) {
       }
     };
     await move(stage,project);
-    return {state:'ready', projects:['api','ios','android'], config:'testlab.config.ts'};
+    return {state:'ready', projects:['api','ios','android'], config:'playwright.config.ts',tests:project,next:'在 tests/api 或 tests/mobile 编写首条用例。接口环境需要单独配置。'};
   } catch (error) {
     for (const path of installed.reverse()) await rm(path,{recursive:true,force:true});
     throw error;

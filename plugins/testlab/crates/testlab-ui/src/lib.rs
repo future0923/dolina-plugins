@@ -33,6 +33,7 @@ mod artifacts;
 mod comparison;
 mod dashboard;
 mod evidence;
+mod network;
 mod report_menu;
 
 #[cfg(test)]
@@ -40,9 +41,9 @@ mod contract_tests;
 mod declaration;
 mod explore_card;
 mod project_card;
-mod projects;
 mod run_card;
 mod status;
+mod team;
 use declaration::TestReports;
 type Line = dolina_gpui::menu::Line<Dashboard>;
 type MenuItem = dolina_gpui::menu::Entry<Dashboard>;
@@ -56,17 +57,22 @@ pub const SURFACE: Contribution = Contribution {
     user_actions: &[
         "run_start",
         "device_manage",
+        "network_configure",
+        "simulator_delete",
+        "experience_clear",
+        "diagnosis_delete",
         "run_cancel",
         "run_retry",
         "explore_control",
         "artifact_purge",
         "source_bind",
         "project_forget",
+        "team_bind",
     ],
     progress: Some(("run_start", "run_status")),
     accepts: declaration::accepts,
     mount,
-    settings: Some(projects::panel),
+    settings: None,
     review: Some(declaration::review),
     card_policy: Some(run_card::card_policy),
     card: Some(|service, key, method, output, w, cx| {
@@ -133,9 +139,10 @@ impl Target {
     fn lists_runs(&self) -> bool {
         self.source.runs.is_some()
     }
-    fn run_states(&self) -> Result<Vec<Run>, String> {
+    fn run_states(&self, purpose: Option<&str>) -> Result<Vec<Run>, String> {
         let tool = self.source.runs.as_deref().ok_or("插件没有声明运行列表")?;
-        serde_json::from_value(self.read_tool(tool, &json!({}))?).map_err(|e| e.to_string())
+        let args = purpose.map_or_else(|| json!({}), |purpose| json!({"purpose":purpose}));
+        serde_json::from_value(self.read_tool(tool, &args)?).map_err(|e| e.to_string())
     }
     /// URI scheme of references to this plugin's runs.
     pub(crate) fn scheme(&self) -> &str {
@@ -163,17 +170,86 @@ impl Target {
         self.read(Some(id))
     }
     fn read(&self, run: Option<&str>) -> Result<Loaded, String> {
-        self.fetch(run, false)
+        self.fetch(run, json!({}))
     }
-    fn fetch(&self, run: Option<&str>, refresh: bool) -> Result<Loaded, String> {
+    fn query<'a>(&'a self, run: Option<&str>, args: Value) -> (&'a str, Value) {
+        match run {
+            Some(id) => (&self.source.report, json!({"runId":id})),
+            None => (&self.source.list, args),
+        }
+    }
+    fn fetch(&self, run: Option<&str>, args: Value) -> Result<Loaded, String> {
+        let (tool, input) = self.query(run, args);
+        self.decode(run, &input, self.read_tool(tool, &input))
+    }
+    async fn fetch_visible(
+        &self,
+        owner: &WeakEntity<Dashboard>,
+        cx: &mut gpui_kit::AsyncWindowContext,
+        generation: u64,
+        projection: Option<(Section, u64)>,
+        run: Option<&str>,
+        args: Value,
+    ) -> Option<Result<Loaded, String>> {
+        let (tool, input) = self.query(run, args);
+        let result = dolina_gpui::read_recovery::read_while_open(
+            cx, &self.backend, tool, &input, |cx, outage| {
+                owner.update(cx, |view, cx| {
+                    view.recheck_plugin_page(cx);
+                    let Some(state) = view.plugin_surface.open.as_mut()
+                        .filter(|o| o.generation == generation)
+                        .and_then(|o| o.reports.as_mut()) else { return false };
+                    if state.error.is_some() || projection.is_some_and(|(s,t)| s == Section::Devices && state.fleet_request != t) {
+                        return false;
+                    }
+                    if let Some(error) = outage {
+                        state.reconnecting.insert(projection.map(|(s,_)| s), format!("{}，正在自动重试。", error.message()));
+                        cx.notify();
+                    }
+                    true
+                }).unwrap_or(false)
+            },
+        ).await?;
+        let target = self.clone();
+        let run = run.map(str::to_owned);
+        Some(cx.background_spawn(async move { target.decode(run.as_deref(), &input, result) }).await)
+    }
+    fn decode(&self, run: Option<&str>, args: &Value, result: Result<Value, String>) -> Result<Loaded, String> {
+        // The host deliberately hides MCP error text. Check the service's
+        // capabilities only after a failed read, never on the normal open path.
+        let read = |tool: &str, input: &Value| {
+            result.or_else(|error| {
+                if self.source.projects.is_some()
+                    && let Ok(status) = self.read_tool("team_status", &json!({}))
+                {
+                    match status["step"].as_str() {
+                        Some("login" | "connect" | "init") => return Err("请先登录 Test Lab".into()),
+                        // The team database refused the session check. Name the cause
+                        // the service mapped, since the host hides tool errors.
+                        Some("offline") => {
+                            let cause = status["error"].as_str().unwrap_or("团队数据库没有响应");
+                            return Err(format!(
+                                "连不上团队数据库（{cause}）。可以从团队菜单重新登录，或改回只在本机。"
+                            ));
+                        }
+                        // An older daemon can still own this project's socket after
+                        // a plugin upgrade. Only it needs the whole-snapshot call.
+                        Some("local" | "active")
+                            if tool == "workspace_snapshot"
+                                && matches!(input["section"].as_str(), Some("open" | "overview"))
+                                && status.get("workspaceSections").is_none() =>
+                        {
+                            return self.read_tool(tool, &json!({}));
+                        }
+                        _ => {}
+                    }
+                }
+                Err(error)
+            })
+        };
         match run {
             None => {
-                let args = if refresh && self.source.devices.is_some() {
-                    json!({"refresh":true})
-                } else {
-                    json!({})
-                };
-                let data = self.read_tool(&self.source.list, &args)?;
+                let data = read(&self.source.list, args)?;
                 let data = if data.is_array() {
                     json!({"runs":data})
                 } else {
@@ -181,6 +257,8 @@ impl Target {
                 };
                 let mut overview: dashboard::Overview =
                     serde_json::from_value(data).map_err(|e| e.to_string())?;
+                // Keep debug runs accessible by direct report links, outside history and its metrics.
+                overview.runs.retain(|run| run.purpose.as_deref().is_none_or(|p| p == "regression"));
                 for device in &mut overview.devices {
                     if device.os.is_none() {
                         device.os = Some(dashboard::platform_label(
@@ -194,11 +272,13 @@ impl Target {
                         device.source_title = self.backend.conversation(id).map(|s| s.title);
                     }
                 }
-                self.state_revision(true);
+                if matches!(args["section"].as_str(), None | Some("open" | "overview")) {
+                    self.state_revision(true);
+                }
                 Ok(Loaded::Runs(Arc::new(overview)))
             }
             Some(id) => {
-                let data = self.read_tool(&self.source.report, &json!({"runId":id}))?;
+                let data = read(&self.source.report, args)?;
                 let mut report: Report = serde_json::from_value(data).map_err(|e| e.to_string())?;
                 report.platforms.clone_from(&self.source.platforms);
                 report.fill_platforms();
@@ -265,7 +345,7 @@ fn panel_message(
                 .min_w_0()
                 .gap(px(4.))
                 .child(div().text_size(px(14.)).child(title.to_owned()))
-                .child(detail(message.to_owned())),
+                .child(detail(message.to_owned()).text_size(px(13.))),
         )
         .children(end)
         .into_any_element()
@@ -275,6 +355,30 @@ pub(crate) fn action(
     icon: Option<IconName>,
     label: impl Into<SharedString>,
     primary: bool,
+) -> impl IntoElement + StatefulInteractiveElement + Styled + gpui_kit::ParentElement {
+    action_with_icon(
+        id,
+        icon.map(|icon| Icon::new(icon).size(px(14.)).into_any_element()),
+        label,
+        primary,
+    )
+}
+
+fn action_with_icon(
+    id: impl Into<ElementId>,
+    icon: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> impl IntoElement + StatefulInteractiveElement + Styled + gpui_kit::ParentElement {
+    action_style(id, icon, label, primary, false)
+}
+
+fn action_style(
+    id: impl Into<ElementId>,
+    icon: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    primary: bool,
+    destructive: bool,
 ) -> impl IntoElement + StatefulInteractiveElement + Styled + gpui_kit::ParentElement {
     let label = label.into();
     h_flex()
@@ -307,9 +411,23 @@ pub(crate) fn action(
         .text_size(px(12.5))
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|item| item.opacity(0.84))
-        .focus_visible(|item| item.border_color(color(theme::ACCENT_TEXT)))
-        .when_some(icon, |item, icon| item.child(Icon::new(icon).size(px(14.))))
+        .hover(move |item| {
+            let item = item.opacity(0.84);
+            if destructive {
+                item.text_color(color(theme::RED))
+            } else {
+                item
+            }
+        })
+        .focus_visible(move |item| {
+            let item = item.border_color(color(theme::ACCENT_TEXT));
+            if destructive {
+                item.text_color(color(theme::RED))
+            } else {
+                item
+            }
+        })
+        .children(icon)
         .child(label)
 }
 
@@ -371,13 +489,28 @@ impl Render for Dashboard {
 fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
     let target = Target::new(m.service);
     cx.new(|cx| {
+        use gpui_kit::component::input::{InputEvent, InputState};
         let mut page = Page::new(cx);
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索用例"));
+        cx.subscribe(&query, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change | InputEvent::Focus | InputEvent::Blur) {
+                cx.notify();
+            }
+        })
+        .detach();
+        page.catalog_query = Some(query);
+        if m.route["tab"] == "experience" {
+            page.tab = 3;
+        }
         page.reference = serde_json::from_value(m.route.clone()).ok();
         let run = m
             .route
             .get("run")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if run.is_some() {
+            page.tab = 0;
+        }
         if m.route.get("focusProject") == Some(&Value::Bool(true))
             && let Some(focus) = page.project_focus.clone()
         {
@@ -402,6 +535,7 @@ fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
         };
         view.load_test_reports(None, w, cx);
         view.load_report_projects(w, cx);
+        view.load_team(w, cx);
         if run.is_some() {
             view.load_test_reports(run, w, cx);
         }
@@ -467,14 +601,16 @@ impl AppSource {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
+    purpose: Option<String>,
     source: Option<AppSource>,
     source_plan: Option<String>,
     plan_title: Option<String>,
     run_id: String,
     state: String,
+    outcome: Option<String>,
     started_at: chrono::DateTime<chrono::Utc>,
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
     failed_cases: Option<usize>,
@@ -491,6 +627,8 @@ struct Run {
 }
 #[derive(Deserialize)]
 struct Report {
+    #[serde(default)]
+    network: Value,
     #[serde(skip)]
     platforms: Vec<crate::declaration::Platform>,
     #[serde(default)]
@@ -657,6 +795,14 @@ struct Record {
     data: Value,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Section {
+    Devices,
+    Experience,
+    Cases,
+}
+
 enum Loaded {
     Runs(Arc<dashboard::Overview>),
     Report(Box<Report>),
@@ -681,18 +827,37 @@ pub(crate) struct Page {
     tab: usize,
     loaded: bool,
     tab_focus: Vec<FocusHandle>,
+    catalog_query: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
+    catalog_selection: HashMap<String, String>,
+    catalog_focus: Option<FocusHandle>,
+    catalog_cursor: Rc<Cell<Option<usize>>>,
     project_anchor: ScrollHandle,
+    team: Option<Arc<team::Status>>,
+    team_focus: Option<FocusHandle>,
+    publish_focus: Option<FocusHandle>,
+    team_anchor: ScrollHandle,
+    team_busy: bool,
     run_anchor: ScrollHandle,
     baseline_anchor: ScrollHandle,
     device_anchor: ScrollHandle,
     more_anchor: ScrollHandle,
     device_busy: bool,
+    fleet_loading: bool,
+    fleet_request: u64,
+    experience_loading: bool,
+    shots: dashboard::DeviceShots,
     resetting_device: Option<(String, String)>,
+    pending_simulator: Option<dashboard::Device>,
+    last_created: Option<(String, String)>,
     device_message: Option<String>,
     starting: bool,
     report: Option<Arc<Report>>,
+    diagnosis_panel: Option<FocusHandle>,
+    pending_diagnosis: Option<String>,
+    deleting_diagnosis: bool,
     loading: bool,
     error: Option<String>,
+    reconnecting: HashMap<Option<Section>, String>,
     requested: Option<String>,
     after_overview: Option<String>,
     filter: usize,
@@ -728,13 +893,17 @@ impl Page {
         let report_scroll = ScrollHandle::new();
         Self {
             project_focus: Some(cx.focus_handle()),
+            team_focus: Some(cx.focus_handle()),
+            publish_focus: Some(cx.focus_handle()),
             evidence_anchor: Some(gpui_kit::ScrollAnchor::for_handle(report_scroll.clone())),
             report_scroll,
             evidence_heading: Some(cx.focus_handle()),
             compare_focus: Some(cx.focus_handle()),
             unchanged_focus: Some([cx.focus_handle(), cx.focus_handle()]),
             evidence_focus: (0..4).map(|_| cx.focus_handle()).collect(),
-            tab_focus: (0..3).map(|_| cx.focus_handle()).collect(),
+            tab: 4,
+            tab_focus: (0..5).map(|_| cx.focus_handle()).collect(),
+            catalog_focus: Some(cx.focus_handle()),
             ..Default::default()
         }
     }
@@ -779,9 +948,15 @@ enum Select {
     Source(uuid::Uuid),
     Agent,
     RunMenu,
+    Launch(String),
     Devices,
     DeviceAction(String, String, String),
     Tab(usize),
+    ClearExperience(Option<String>),
+    Diagnoses,
+    DiagnosisChat(uuid::Uuid),
+    DiagnosisConfirm(Option<String>),
+    DiagnosisDelete(String),
     Reload,
     Run(String),
     Back,
@@ -817,13 +992,23 @@ fn trigger(
     choice: Select,
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
+    let deleting = matches!(choice, Select::DiagnosisConfirm(Some(_)));
+    let retry = matches!(choice, Select::Reload);
     let key = choice.clone();
     element
         .test_support()
         .role(Role::Button)
         .tab_index(0)
         .cursor_pointer()
-        .hover(|el| el.bg(color(theme::HOVER)))
+        .hover(move |el| {
+            if deleting {
+                el.text_color(color(theme::RED))
+            } else if retry {
+                el.bg(color(theme::RAISED_2)).border_color(color(0x3a3a40))
+            } else {
+                el.bg(color(theme::HOVER))
+            }
+        })
         .focus_visible(|el| el.border_1().border_color(color(theme::ACCENT_TEXT)))
         .on_click(
             cx.listener(move |ws, _, window, cx| ws.test_report_select(choice.clone(), window, cx)),
@@ -879,6 +1064,10 @@ fn frame() -> gpui_kit::Div {
 }
 fn status(state: &str) -> (&'static str, theme::Tone, IconName) {
     match state {
+        "blocked" => ("环境阻塞", theme::ORANGE, Lucide::TriangleAlert),
+        "case_error" => ("用例异常", theme::RED, Lucide::TriangleAlert),
+        "assertion_failed" => ("断言失败", theme::RED, Lucide::X),
+        "not_run" => ("未执行", theme::MUTED, Lucide::Minus),
         "passed" => ("通过", theme::GREEN, Lucide::Check),
         "failed" => ("失败", theme::RED, Lucide::X),
         "queued" => ("排队中", theme::MUTED, Lucide::Clock),
@@ -936,7 +1125,164 @@ impl Dashboard {
         self.fetch_reports(run, false, window, cx);
     }
     fn refresh_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fetch_reports(None, true, window, cx);
+        if self
+            .plugin_surface
+            .open
+            .as_ref()
+            .and_then(|page| page.reports.as_ref())
+            .is_some_and(|state| state.overview.split)
+        {
+            self.load_section(Section::Devices, true, window, cx);
+        } else {
+            self.fetch_reports(None, true, window, cx);
+        }
+    }
+    // A page generation owns all its projections. Within one generation a
+    // manual device refresh can also supersede an earlier inventory read.
+    fn load_section(
+        &mut self,
+        section: Section,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.plugin_surface.open.as_mut() else {
+            return;
+        };
+        let Some(state) = open.reports.as_mut() else {
+            return;
+        };
+        let generation = open.generation;
+        let target = open.target.clone();
+        if section == Section::Devices {
+            if state.creating_simulator() {
+                return;
+            }
+            state.fleet_request += 1;
+            state.fleet_loading = true;
+        } else if section == Section::Experience {
+            state.experience_loading = true;
+        }
+        let ticket = state.fleet_request;
+        cx.spawn_in(window, async move |ws, cx| {
+            let mut args = json!({"section":section,"refresh":refresh});
+            let mut polls = 0;
+            let result = loop {
+                let Some(reply) = target.fetch_visible(&ws, cx, generation, Some((section, ticket)), None, args).await else { return };
+                if section != Section::Devices
+                    || !matches!(&reply, Ok(Loaded::Runs(data)) if data.pending)
+                {
+                    break reply;
+                }
+                polls += 1;
+                if polls > 60 {
+                    break Err("读取设备超时".into());
+                }
+                let delay = if polls < 5 { 250 } else { 500 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let current = ws
+                    .read_with(cx, |ws, _| {
+                        ws.plugin_surface
+                            .open
+                            .as_ref()
+                            .filter(|open| open.generation == generation)
+                            .and_then(|open| open.reports.as_ref())
+                            .is_some_and(|state| {
+                                state.fleet_request == ticket && state.error.is_none()
+                            })
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+                args = json!({"section":"deviceStatus"});
+            };
+            let _ = ws.update_in(cx, |ws, window, cx| {
+                ws.recheck_plugin_page(cx);
+                let Some(state) = ws
+                    .plugin_surface
+                    .open
+                    .as_mut()
+                    .filter(|open| open.generation == generation)
+                    .and_then(|open| open.reports.as_mut())
+                else {
+                    return;
+                };
+                if state.error.is_some() {
+                    return;
+                }
+                if section == Section::Devices && ticket != state.fleet_request {
+                    return;
+                }
+                state.reconnecting.remove(&Some(section));
+                if section == Section::Devices {
+                    state.fleet_loading = false;
+                    if state.creating_simulator() {
+                        return;
+                    }
+                } else if section == Section::Experience {
+                    state.experience_loading = false;
+                }
+                cx.notify();
+                match result {
+                    Ok(Loaded::Runs(data)) => {
+                        Arc::make_mut(&mut state.overview)
+                            .merge(section, Arc::unwrap_or_clone(data));
+                    }
+                    Err(error) if error == "请先登录 Test Lab" => {
+                        state.error = Some(error);
+                        state.overview = Default::default();
+                        state.shots = Default::default();
+                        return;
+                    }
+                    Err(error) => {
+                        window.push_notification(error, cx);
+                        return;
+                    }
+                    Ok(Loaded::Report(_)) => unreachable!(),
+                }
+                if section != Section::Devices {
+                    return;
+                }
+                state.reconcile_simulator();
+                let captures = state.shots.refresh(&state.overview);
+                let devices = &state.overview.devices;
+                let active = devices
+                    .iter()
+                    .any(|d| matches!(d.state.as_str(), "booting" | "busy"));
+                if active || (state.tab == 2 && !devices.is_empty()) {
+                    cx.spawn_in(window, async move |ws, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(if active { 2 } else { 12 }))
+                            .await;
+                        let _ = ws.update_in(cx, |ws, w, cx| {
+                            let current = ws
+                                .plugin_surface
+                                .open
+                                .as_ref()
+                                .filter(|o| o.generation == generation)
+                                .and_then(|o| o.reports.as_ref())
+                                .is_some_and(|p| {
+                                    p.fleet_request == ticket
+                                        && (active || p.tab == 2)
+                                        && !p.device_busy
+                                        && p.error.is_none()
+                                });
+                            if current {
+                                ws.refresh_fleet(w, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                for key in captures {
+                    ws.capture_device(key, window, cx);
+                }
+            });
+        })
+        .detach();
     }
     fn fetch_reports(
         &mut self,
@@ -953,6 +1299,11 @@ impl Dashboard {
         let Some(state) = &mut page.reports else {
             return;
         };
+        // The device might already be registered on the server before the
+        // create reply identifies it. The reply always requests a fresh list.
+        if run.is_none() && state.creating_simulator() {
+            return;
+        }
         // A chat link can arrive while opening the workspace's first overview.
         // Let that read populate the run list used by platform lanes and comparison.
         if !state.loaded && state.loading && state.requested.is_none() && run.is_some() {
@@ -968,13 +1319,19 @@ impl Dashboard {
         page.generation = self.plugin_surface.generation;
         state.loading = true;
         state.error = None;
+        state.reconnecting.clear();
         state.requested = run.clone();
+        let args = if refresh && target.source.devices.is_some() {
+            json!({"refresh":true})
+        } else if run.is_none() && target.source.list == "workspace_snapshot" {
+            json!({"section": if state.loaded { "overview" } else { "open" }})
+        } else {
+            json!({})
+        };
         let (generation, target) = (page.generation, target.clone());
         cx.notify();
         cx.spawn_in(window, async move |ws, cx| {
-            let result = cx
-                .background_spawn(async move { target.fetch(run.as_deref(), refresh) })
-                .await;
+            let Some(result) = target.fetch_visible(&ws, cx, generation, None, run.as_deref(), args).await else { return };
             let _ = ws.update_in(cx, |ws, window, cx| {
                 ws.recheck_plugin_page(cx);
                 let Some(state) = ws
@@ -986,12 +1343,30 @@ impl Dashboard {
                 else {
                     return;
                 };
+                state.reconnecting.remove(&None);
                 state.loading = false;
+                if state.creating_simulator() && state.requested.is_none() {
+                    return;
+                }
+                let mut captures = Vec::new();
                 let follow = state.after_overview.take();
+                let mut split = false;
+                let mut reload_team = false;
                 match result {
                     Ok(Loaded::Runs(runs)) => {
+                        if !state.loaded && state.tab == 4 && runs.catalog.is_none() {
+                            state.tab = 0;
+                        }
+                        // Edited or published cases change the team's sync bar.
+                        reload_team = state.loaded
+                            && state.overview.catalog_fingerprint() != runs.catalog_fingerprint();
                         state.loaded = true;
                         state.overview = runs;
+                        split = state.overview.split;
+                        if !split {
+                            state.reconcile_simulator();
+                            captures = state.shots.refresh(&state.overview);
+                        }
                         state.report = None;
                         if let Some(id) =
                             follow.or_else(|| state.reference.as_ref().map(|link| link.run.clone()))
@@ -1061,7 +1436,10 @@ impl Dashboard {
                         ws.load_test_reports(follow, window, cx);
                         return;
                     }
-                    Err(error) => state.error = Some(error),
+                    Err(error) => {
+                        state.shots = Default::default();
+                        state.error = Some(error);
+                    }
                 }
                 let active = state.error.is_none()
                     && if let Some(r) = &state.report {
@@ -1075,7 +1453,7 @@ impl Dashboard {
                                 r.state.as_str(),
                                 "queued" | "building" | "running" | "cancelling"
                             )
-                        }) || state
+                        }) || !split && state
                             .overview
                             .devices
                             .iter()
@@ -1090,8 +1468,34 @@ impl Dashboard {
                             .map(|r| (r.run_id.clone(), r.state.clone()))
                             .collect()
                     });
+                // Device connections can change without a run or database update.
+                if !split && !active && idle.is_some() && state.tab == 2 && !state.overview.devices.is_empty()
+                {
+                    cx.spawn_in(window, async move |ws, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(12))
+                            .await;
+                        let _ = ws.update_in(cx, |ws, w, cx| {
+                            let visible = ws
+                                .plugin_surface
+                                .open
+                                .as_ref()
+                                .filter(|o| o.generation == generation)
+                                .and_then(|o| o.reports.as_ref())
+                                .is_some_and(|p| p.tab == 2 && !p.device_busy && !p.loading);
+                            if visible {
+                                ws.refresh_fleet(w, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 if active {
                     let requested = state.requested.clone();
+                    // Bypass the inventory cache while booting. Android can
+                    // come online between two otherwise identical snapshots.
+                    let check_boot = !split && requested.is_none()
+                        && state.overview.devices.iter().any(|d| d.state == "booting");
                     cx.spawn_in(window, async move |ws, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         let _ = ws.update_in(cx, |ws, w, cx| {
@@ -1101,16 +1505,34 @@ impl Dashboard {
                                 .as_ref()
                                 .is_some_and(|o| o.generation == generation)
                             {
-                                ws.load_test_reports(requested, w, cx);
+                                ws.fetch_reports(requested, check_boot, w, cx);
                             }
                         });
                     })
                     .detach();
                 }
+                if split {
+                    if state.overview.cached {
+                        ws.load_test_reports(None, window, cx);
+                        return;
+                    }
+                    let mysql = state.overview.mysql;
+                    ws.load_section(Section::Experience, false, window, cx);
+                    if mysql {
+                        ws.load_section(Section::Cases, false, window, cx);
+                    }
+                    ws.load_section(Section::Devices, refresh, window, cx);
+                }
                 if let Some(known) = idle
                     && let Some(target) = ws.plugin_surface.open.as_ref().map(|o| &o.target)
                 {
                     ws.watch_idle_runs(target.clone(), generation, known, window, cx);
+                }
+                for key in captures {
+                    ws.capture_device(key, window, cx);
+                }
+                if reload_team {
+                    ws.load_team(window, cx);
                 }
                 cx.notify();
             });
@@ -1180,7 +1602,12 @@ impl Dashboard {
         };
         match select {
             Select::Agent => {
-                let draft = page.target.source.write_prompt.clone().unwrap_or_else(|| "为当前项目补一条自动化用例。先确认业务规则和已有覆盖，再生成代码并运行验证。".into());
+                let draft = page
+                    .target
+                    .source
+                    .write_prompt
+                    .clone()
+                    .unwrap_or_else(|| "/test".into());
 
                 let target = &page.target;
                 target.navigate(
@@ -1202,11 +1629,26 @@ impl Dashboard {
                 self.fleet_select(action, platform, id, window, cx)
             }
             Select::RunMenu => self.test_run_menu(window, cx),
+            Select::Launch(key) => {
+                let Some(args) = state.catalog_args(&key) else { return };
+                let notice = state.launch_notice(&key, &page.target.source.platforms);
+                let target = page.target.clone();
+                self.start_desktop_tests(&target, target.source.start.clone(), args, Some(notice), window, cx);
+            }
+            Select::ClearExperience(id) => self.confirm_experience(id, window, cx),
             Select::Tab(tab) => {
+                state.shots = Default::default();
                 state.tab = tab;
                 state.tab_focus[tab].focus(window, cx);
+                if tab == 2 && !state.device_busy {
+                    state.shots.request_on_entry();
+                    if !state.loading && !state.fleet_loading {
+                        self.refresh_fleet(window, cx);
+                    }
+                }
             }
             Select::Run(id) if state.overview.runs.iter().any(|r| r.run_id == id) => {
+                state.shots = Default::default();
                 self.load_test_reports(Some(id), window, cx)
             }
             Select::Reload => {
@@ -1256,13 +1698,28 @@ impl Dashboard {
                     window.on_next_frame(move |w, cx| w.focus(&focus, cx));
                 }
             }
+            Select::Diagnoses => evidence::open_diagnoses(page, window, cx),
+            Select::DiagnosisChat(id) => {
+                window.close_dialog(cx);
+                page.target
+                    .navigate(Navigation::Conversation(id), window, cx);
+            }
+            Select::DiagnosisConfirm(id) => {
+                if !state.deleting_diagnosis {
+                    state.pending_diagnosis = id;
+                    if let Some(focus) = &state.diagnosis_panel {
+                        window.focus(focus, cx);
+                    }
+                }
+            }
+            Select::DiagnosisDelete(id) => evidence::delete_diagnosis(page, id, window, cx),
             Select::More => report_menu::open(self, window, cx),
             Select::RetryFailed => {
                 let target = &page.target;
                 let Some(report) = &state.report else { return };
                 let target = target.clone();
                 let args = json!({"runId":report.run.run_id});
-                self.start_desktop_tests(&target, target.source.retry.clone(), args, window, cx);
+                self.start_desktop_tests(&target, target.source.retry.clone(), args, None, window, cx);
             }
             Select::OpenSource => {
                 if let (Some(root), Some(case)) = (
@@ -1529,17 +1986,67 @@ impl Dashboard {
             .px(px(padding))
             .pt(px(60.))
             .pb(px(64.))
-            .gap(px(20.))
-            .child(dashboard::header(self, page, state, width, cx));
-        if let Some(error) = &state.error {
+            .gap(px(20.));
+        let locked = state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("请先登录 Test Lab"));
+        if !locked && (state.loaded || !state.loading || !state.reconnecting.is_empty()) {
+            body = body.child(dashboard::header(self, page, state, width, cx));
+        }
+        if locked {
+            let message = match state.team.as_ref().filter(|t| t.bound()) {
+                Some(team) => format!(
+                    "{} 连接了团队 {}，登录后就能运行团队用例。",
+                    self.project_title(&page.target.project),
+                    team.label()
+                ),
+                None => "这个项目连接了团队，登录后就能运行团队用例。".into(),
+            };
+            body = body.child(panel_message(
+                Lucide::Users,
+                "登录 Test Lab",
+                &message,
+                Some(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            gpui_kit::component::button::Button::new("tl-team-local")
+                                .outline()
+                                .label("改回只在本机")
+                                .on_click(cx.listener(|ws, _, w, cx| ws.team_unbind_prompt(w, cx))),
+                        )
+                        .child(
+                            gpui_kit::component::button::Button::new("tl-team-login")
+                                .outline()
+                                .label("登录…")
+                                .on_click(cx.listener(|ws, _, w, cx| {
+                                    ws.team_dialog(team::Kind::Connect, w, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+            ));
+        } else if let Some(error) = state.error.as_ref().or_else(|| state.reconnecting.values().next()) {
             body = body.child(panel_message(
                 Lucide::TriangleAlert,
                 "读取测试记录失败",
                 error,
-                Some(pill(
-                    "tl-retry".into(),
-                    "重试".into(),
-                    false,
+                Some(trigger(
+                    h_flex()
+                        .id("tl-retry")
+                        .aria_label("重试")
+                        .flex_none()
+                        .px(px(10.))
+                        .h(px(26.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(color(theme::LINE))
+                        .bg(color(theme::RAISED))
+                        .text_color(color(theme::TEXT_2))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("重试"),
                     Select::Reload,
                     cx,
                 )),
@@ -1553,7 +2060,14 @@ impl Dashboard {
         } else {
             {
                 let target = &page.target;
-                body = body.child(dashboard::body(state, target, inner, cx));
+                body = body.child(dashboard::body(
+                    state,
+                    target,
+                    self.project_title(&target.project),
+                    inner,
+                    window,
+                    cx,
+                ));
             }
         }
         div()
@@ -1680,9 +2194,14 @@ fn report_view(
         .filter(|t| !t.is_empty())
         .or_else(|| (!r.title.is_empty()).then_some(r.title.as_str()))
         .unwrap_or("运行报告");
-    let (status, tone, _) = status(&r.state);
+    let (status, tone, _) = status(r.outcome.as_deref().unwrap_or(&r.state));
     let summary = &report.summary;
-    let chip = if summary.failed > 0 {
+    let chip = if matches!(
+        r.outcome.as_deref(),
+        Some("blocked" | "case_error" | "assertion_failed" | "not_run")
+    ) {
+        status.into()
+    } else if summary.failed > 0 {
         format!("{} 项失败", summary.failed)
     } else if r.state == "passed" {
         "全部通过".into()
@@ -1911,15 +2430,33 @@ fn report_view(
                     back_action,
                     cx,
                 ))
-                .child(detail(format!("/   {}", r.run_id))),
+                .child(
+                    detail(format!("/   {}", r.run_id))
+                        .min_w_0()
+                        .flex_1()
+                        .truncate(),
+                )
+                .when(!report.diagnoses.is_empty(), |row| {
+                    let label = format!("Agent 诊断 {}", report.diagnoses.len());
+                    row.child(trigger(
+                        h_flex()
+                            .id("tl-diagnoses")
+                            .aria_label(label.clone())
+                            .flex_none()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .text_size(px(12.))
+                            .text_color(color(theme::MUTED))
+                            .child(Icon::new(Lucide::Bot).size(px(14.)))
+                            .child(label),
+                        Select::Diagnoses,
+                        cx,
+                    ))
+                }),
         )
         .child(header)
-        .children(
-            report
-                .diagnoses
-                .iter()
-                .map(|diagnosis| evidence::diagnosis(diagnosis, window, cx)),
-        )
         .child(evidence::split(page, report, width, window, cx))
         .children(report.errors.iter().map(|e| detail(plain_error(e))))
         .into_any_element()
@@ -2008,26 +2545,6 @@ fn open_code(file: CodeFile, window: &mut Window, cx: &mut App) {
             });
         })
         .detach();
-}
-fn evidence_item(kind: &str, data: &Value) -> gpui_kit::Div {
-    let item = v_flex()
-        .gap(px(4.))
-        .child(detail(data["label"].as_str().unwrap_or("证据").to_owned()));
-    if kind == "check" {
-        let unit = data["unit"].as_str().unwrap_or("");
-        item.child(detail(format!("期望  {} {unit}", value(&data["expected"]))))
-            .child(
-                detail(format!("实际  {} {unit}", value(&data["actual"]))).text_color(color(
-                    if data["expected"] == data["actual"] {
-                        theme::GREEN
-                    } else {
-                        theme::RED
-                    },
-                )),
-            )
-    } else {
-        item.child(detail(value(&data["value"])))
-    }
 }
 
 impl Report {

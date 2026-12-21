@@ -42,8 +42,10 @@ def sign(archive, expected, key, out):
             source = json.loads((original/"dolina-plugin.json").read_bytes())
             if name == "testlab":
                 writer = "bin/testlab-writer" + (".exe" if platform.startswith("windows-") else "")
-                source["files"].extend([writer, writer + ".sha256"])
-                source["executables"] = [writer]
+                binaries = [writer, writer.replace("writer","capture")]
+                for binary in binaries:
+                    source["files"].extend([binary, binary + ".sha256"])
+                source["executables"] = binaries
             if doc != source:
                 raise ValueError("Manifest does not match local plugin source")
             files = {}
@@ -54,10 +56,10 @@ def sign(archive, expected, key, out):
                 if any(part in ("", ".", "..") for part in path.split("/")) or "\\" in path:
                     raise ValueError("Unsafe archive path")
                 body = checked(name + "/" + path)
-                if name == "testlab" and path in (writer, writer + ".sha256"):
-                    if path == writer and target(body) != platform:
+                if name == "testlab" and path.removesuffix(".sha256") in binaries:
+                    if path in binaries and target(body) != platform:
                         raise ValueError("Writer platform mismatch")
-                    if path.endswith(".sha256") and body.decode().strip() != hashlib.sha256(files[writer]).hexdigest():
+                    if path.endswith(".sha256") and body.decode().strip() != hashlib.sha256(files[path.removesuffix(".sha256")]).hexdigest():
                         raise ValueError("Invalid writer checksum")
                 elif body != (original/path).read_bytes():
                     raise ValueError("Unexpected service file " + path)

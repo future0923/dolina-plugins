@@ -70,7 +70,7 @@ fn artifacts(db: &Connection, now: i64) -> Result<BTreeMap<String, Artifact>> {
     let dangling: bool = db.query_row(
         "SELECT EXISTS (
         SELECT 1 FROM events e LEFT JOIN artifacts a
-        ON a.id=json_extract(e.body,'$.artifactId') AND a.run=e.run
+        ON a.id=coalesce(json_extract(e.body,'$.blobId'),json_extract(e.body,'$.artifactId')) AND a.run=e.run
         WHERE json_extract(e.body,'$.kind')='artifact' AND (
             a.id IS NULL OR json_extract(e.body,'$.contentType') IS NOT a.mime OR
             (a.bytes IS NOT NULL AND json_extract(e.body,'$.bytes') IS NOT NULL

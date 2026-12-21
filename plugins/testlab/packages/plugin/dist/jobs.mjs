@@ -25,6 +25,11 @@ function describe(service, project) {
   const config=read(info.config);
   const environments=Object.keys(JSON.parse(read('testlab.environments.json')||'{"local":{}}'));
   const platforms=[...new Set([...config.matchAll(/\bname['"]?\s*:\s*['"]([\w.-]+)['"]/g)].map(match=>match[1]))];
+  if(!environments.length){
+    environments.push('device');
+    const api=platforms.indexOf('api');
+    if(api!==-1)platforms.splice(api,1);
+  }
   const sets=platforms.map(name=>[name]);
   if (platforms.length>1) sets.unshift(platforms);
   if (platforms.length>2 && platforms.includes('ios') && platforms.includes('android'))

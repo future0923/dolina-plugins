@@ -8,7 +8,7 @@ use gpui_kit::component::button::Button;
 pub(super) struct Artifact {
     pub id: String,
     pub(super) name: String,
-    content_type: String,
+    pub(super) content_type: String,
     pub(super) purged: bool,
     #[serde(rename = "expiresAt")]
     expires_at: Option<i64>,
@@ -53,15 +53,39 @@ fn fit(width: u32, height: u32, available_width: f32, available_height: f32) -> 
         (available_width.max(1.) / width as f32).min(available_height.max(1.) / height as f32);
     (width as f32 * scale, height as f32 * scale)
 }
-// Screenshots may be attached to the enclosing business step before its checks run.
+// The recorder saves a failed assertion once, even when the error also
+// propagates to every enclosing step. Follow parent IDs within this attempt,
+// never a neighbouring check or a previous retry. Only descend from the
+// selected failure: looking down again from an ancestor would cross siblings.
 pub(super) fn step_images<'a>(attempt: &'a Attempt, mut step: &'a Step) -> Vec<&'a Artifact> {
     let mut preceding = attempt.steps.as_slice();
+    let mut selected = true;
     loop {
         let images: Vec<_> = step.artifacts.iter().filter(|a| a.is_image()).collect();
         if !images.is_empty() {
             return images;
         }
-        let Some(parent) = step.parent_id.as_deref() else {
+        if selected && step.error.is_some() && !step.step_id.is_empty() {
+            let mut family = HashSet::from([step.step_id.as_str()]);
+            let mut failures = Vec::new();
+            // The event stream records step starts in parent-before-child order.
+            for child in &attempt.steps {
+                if !child.parent_id.as_deref().is_some_and(|id| family.contains(id)) {
+                    continue;
+                }
+                if !child.step_id.is_empty() {
+                    family.insert(child.step_id.as_str());
+                }
+                if child.error.is_some() {
+                    failures.extend(child.artifacts.iter().filter(|a| a.is_image()));
+                }
+            }
+            if !failures.is_empty() {
+                return failures;
+            }
+        }
+        selected = false;
+        let Some(parent) = step.parent_id.as_deref().filter(|id| !id.is_empty()) else {
             return Vec::new();
         };
         let Some(index) = preceding.iter().position(|s| s.step_id == parent) else {
@@ -96,7 +120,6 @@ pub(super) fn visible(page: &Page) -> Vec<&Artifact> {
     }
     s.artifacts
         .iter()
-        .chain(&a.artifacts)
         .filter(|a| match page.evidence_tab {
             3 => a.content_type == "text/plain",
             _ => false,
@@ -861,6 +884,29 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn failed_steps_share_their_own_nested_failure_image_only() {
+        let shot = |id: &str| json!({"id":id, "name":id, "contentType":"image/png", "purged":false, "bytes":1});
+        let attempt: Attempt = serde_json::from_value(json!({
+            "checks": [], "observations": [], "steps": [
+                {"stepId":"root","title":"root","artifacts":[shot("outer")]},
+                {"stepId":"op","parentId":"root","title":"operation","error":"failure"},
+                {"stepId":"pass","parentId":"op","title":"earlier check","artifacts":[shot("before")]},
+                {"stepId":"mid","parentId":"op","title":"nested","error":"failure"},
+                {"stepId":"fail","parentId":"mid","title":"check","error":"failure","artifacts":[shot("failure")]},
+                {"stepId":"sibling","parentId":"op","title":"other check"},
+                {"stepId":"separate","title":"unrelated","error":"failure","artifacts":[shot("different")]},
+                {"stepId":"orphan","title":"missing","error":"failure","parentId":"missing"}
+            ]
+        })).unwrap();
+        for (index, expected) in [(0, "outer"), (1, "failure"), (2, "before"), (3, "failure"), (4, "failure"), (5, "outer"), (6, "different")] {
+            let images = step_images(&attempt, &attempt.steps[index]);
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].id, expected);
+        }
+        assert!(step_images(&attempt, &attempt.steps[7]).is_empty());
+    }
+
     #[test]
     fn screenshot_follows_the_selected_check_scope() {
         let shot = |id: &str| json!({"id":id, "name":id, "contentType":"image/png", "purged":false, "bytes":1});

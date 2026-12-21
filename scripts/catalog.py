@@ -59,8 +59,8 @@ def inspect(data):
         raise ValueError("Unexpected contents")
     platform = target(files["native/desktop.dylib"])
     for executable in doc.get("executables", []):
-        if executable.startswith("bin/testlab-writer") and target(files[executable]) != platform:
-            raise ValueError("Writer platform does not match the module")
+        if executable.startswith(("bin/testlab-writer","bin/testlab-capture")) and target(files[executable]) != platform:
+            raise ValueError("Test Lab binary platform does not match the module")
     if not (re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,95}", doc["id"])
             and re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", doc["version"])
             and re.fullmatch("[0-9a-f]{64}", proof["sdk"])

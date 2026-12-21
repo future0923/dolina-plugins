@@ -40,14 +40,16 @@ pub(crate) fn status_indicator(
                 seen = Some(revision);
                 let target = t.clone();
                 let runs = cx
-                    .background_spawn(async move { target.run_states() })
+                    .background_spawn(async move { target.run_states(None) })
                     .await;
                 let summary = runs.ok().and_then(|runs| {
                     let mut active = runs.iter().filter(|r| r.ended_at.is_none());
                     if let Some(first) = active.next() {
                         return Some(Summary::Active(1 + active.count(), first.run_id.clone()));
                     }
-                    let latest = runs.first().filter(|r| r.state == "failed")?;
+                    let latest = runs.first().filter(|r| {
+                        r.state == "failed" && r.outcome.as_deref() != Some("blocked")
+                    })?;
                     Some(Summary::Failed(latest.failed_cases, latest.run_id.clone()))
                 });
                 active = matches!(summary, Some(Summary::Active(..)));
@@ -172,7 +174,7 @@ impl Dashboard {
                 seen = revision;
                 let target = target.clone();
                 let runs = cx
-                    .background_spawn(async move { target.run_states() })
+                    .background_spawn(async move { target.run_states(Some("regression")) })
                     .await;
                 let Ok(runs) = runs else { break };
                 if runs

@@ -13,7 +13,6 @@ test('系统设置 · 导航并保存证据', async ({lab}, info) => {
       expect(await device.waitFor(marker)).toBeTruthy();
     });
   } finally {
-    try { await info.attach('设备截图', {body:await device.screenshot(), contentType:'image/png'}); }
-    finally { await device.close(); }
+    await device.close();
   }
 });

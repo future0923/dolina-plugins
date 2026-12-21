@@ -11,9 +11,11 @@ const writes = Object.freeze(JSON.parse(bytes.toString('utf8')));
 // Always resolve against the installed relay, never a project, PATH or
 // inherited executable override. The sidecar checks packaging integrity,
 // not publisher identity. Trust is established by the host at installation.
-export function bundledWriter() {
+export function bundledWriter() {return bundledBinary('writer');}
+export function bundledBinary(kind) {
+  if(!['writer','capture'].includes(kind))throw Error('无效的程序');
   const root = fileURLToPath(new URL('../',import.meta.url));
-  const name = 'bin/testlab-writer' + (process.platform === 'win32' ? '.exe' : '');
+  const name = 'bin/testlab-'+kind + (process.platform === 'win32' ? '.exe' : '');
   const binary = join(root,name);
   const digest = binary+'.sha256';
   try {
@@ -28,6 +30,7 @@ export function bundledWriter() {
     if (hash+'\n'!==readFileSync(digest,'utf8')) throw Error();
     return binary;
   } catch {
+    if(kind==='capture')throw Error('请安装包含已校验网络代理的 Test Lab 服务包');
     throw Error('项目已交给原生写入程序，请安装包含匹配写入程序的 Test Lab 服务包');
   }
 }
@@ -54,7 +57,7 @@ function supported(db) {
 }
 
 function requireWritable(db) {
-  if (!supported(db)) throw Error('测试库版本不受支持，仅允许只读访问');
+  if (!supported(db)) throw Error('测试库版本不受支持，只能查看，不能写入');
 }
 
 function canOpen(path) {
@@ -84,7 +87,7 @@ export function writerState(dir, project) {
 }
 
 function requireLegacy(dir, project) {
-  if (writerState(dir,project).phase !== 'legacy') throw Error('测试库正在交接、只读或已由原生服务接管');
+  if (writerState(dir,project).phase !== 'legacy') throw Error('测试库正在交接、只能查看或已由原生服务接管');
 }
 
 export function openLegacy(dir, project) {

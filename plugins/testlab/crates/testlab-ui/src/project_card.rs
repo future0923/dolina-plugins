@@ -352,10 +352,15 @@ impl Render for ProjectCard {
                     .text_color(color(theme::TEXT))
                     .child(dir.name.clone());
                 let role = rich(&dir.role, 12.5, theme::TEXT_2, cx);
-                let git = rich(&dir.detail, 12.5, theme::FAINT, cx)
-                    .flex_nowrap()
-                    .overflow_hidden()
-                    .whitespace_nowrap();
+                let git = v_flex().min_w_0().children(dir.detail.lines().map(|line| {
+                    if line.starts_with("本地 ") {
+                        rich(line, 12., theme::FAINT, cx)
+                    } else if dir.detail.contains('\n') {
+                        rich(line, 12.5, theme::TEXT_2, cx)
+                    } else {
+                        rich(line, 12.5, theme::FAINT, cx).flex_nowrap().overflow_hidden().whitespace_nowrap()
+                    }
+                }));
                 let action = dir
                     .action
                     .as_ref()

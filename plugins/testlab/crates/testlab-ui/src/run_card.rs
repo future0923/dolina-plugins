@@ -1,8 +1,8 @@
 use super::*;
-use gpui_kit::base::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use dolina_gpui::plugin_progress::{Progress, Segment, SegmentedProgress};
 use dolina_gpui::surface::{CallState, CardDisplay, ToolCall};
+use gpui_kit::base::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use std::collections::BTreeMap;
 
 /// Only fold progress into a successful receipt for this exact run. The host
@@ -575,15 +575,26 @@ impl Render for RunCard {
                 (r.run.ended_at.unwrap_or_else(chrono::Utc::now) - r.run.started_at)
                     .num_milliseconds(),
             );
-            let label = match state {
+            let display = r
+                .run
+                .outcome
+                .as_deref()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "blocked" | "not_run" | "assertion_failed" | "case_error"
+                    )
+                })
+                .unwrap_or(state);
+            let label = match display {
                 "failed" if r.summary.failed > 0 => format!("{} 项失败", r.summary.failed),
                 "failed" => "出错".into(),
                 "running" if total > 0 => format!("运行中 · {done}/{total}"),
                 "passed" => "全部通过".into(),
-                _ => status(state).0.into(),
+                _ => status(display).0.into(),
             };
             let tone = if matches!(state, "failed" | "passed" | "error") {
-                status(state).1
+                status(display).1
             } else {
                 theme::MUTED
             };
@@ -591,7 +602,7 @@ impl Render for RunCard {
                 h_flex()
                     .flex_none()
                     .gap(px(6.))
-                    .child(header_glyph(state))
+                    .child(header_glyph(display))
                     .child(detail(label).text_color(color(tone)))
                     .child(
                         detail(elapsed.clone())
@@ -787,14 +798,13 @@ impl Render for RunCard {
                         .child(dolina_gpui::running_feedback::running_mark(12.))
                         .when_some(rule, |row, rule| row.child(badge(rule, cx)))
                         .child(div().flex_1().min_w_0().text_size(px(12.5)).child(
-                            dolina_gpui::running_feedback::running_label(
-                                "tl-card-current",
-                                title,
-                            ),
+                            dolina_gpui::running_feedback::running_label("tl-card-current", title),
                         )),
                 );
             }
-            let summary = match state {
+            let summary = match display {
+                "blocked" if r.cases.is_empty() => Some("环境阻塞，未执行用例。".into()),
+                "not_run" => Some("未执行".into()),
                 "passed" => Some(format!("{total} 项全部通过 · 用时 {elapsed}")),
                 "error" if r.cases.is_empty() => {
                     Some(if let Some((platform, _)) = build_phase(r) {

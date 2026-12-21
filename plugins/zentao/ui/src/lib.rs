@@ -34,7 +34,7 @@ impl Layout for ZenTao {
         let mode = if header.writable {
             "确认后写回"
         } else {
-            "只读"
+            "仅查询"
         };
         h_flex()
             .min_w_0()

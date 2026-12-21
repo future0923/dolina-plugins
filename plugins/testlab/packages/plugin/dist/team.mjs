@@ -1,74 +1,141 @@
+import {mysqlIdentity,mysqlRequest} from './mysql-team.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import {existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
 import {readSuite, suiteDigest, materializeSuite, validateSuite} from './team-files.mjs';
 import {hash, sharedReport} from './team-report.mjs';
 
-const bindingFile='team.local.json';
-const safeId = id => typeof id==='string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id);
 const key = (c) => hash(JSON.stringify([c.url,c.team,c.project,c.actor]));
-const target = c => c.url+'/v1/'+c.team+'/'+c.project;
 const validNum = n => Number.isSafeInteger(n) && n>=0;
-function config({url,team,project,actor,token}) {
-  if (![team,project,actor].every(safeId) || typeof token!=='string'|| !/^[!-~]{32,1024}$/.test(token)) throw Error('团队配置无效');
-  const u=URL.parse(url);
-  if (!u || !(u.protocol==='https:' || (u.protocol==='http:' && u.hostname==='127.0.0.1')) ||
-      u.pathname!=='/' || u.username || u.password || u.search || u.hash) throw Error('团队服务需 HTTPS，只有本机回环可用 HTTP');
-  return {url:u.origin,team,project,actor,token};
+const flowFile = 'testlab.flows.json';
+function privateDirectory(dir) {
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const s=lstatSync(dir);
+  if (!s.isDirectory() || s.isSymbolicLink() || s.uid!==process.getuid() || s.mode & 0o077) throw Error('团队配置目录必须为私有目录');
+  return realpathSync(dir);
 }
-function credentials(dir) {
-  const file=join(dir,bindingFile);
+export function readPrivate(file,limit=8192) {
   const s=lstatSync(file,{throwIfNoEntry:false});
   if (!s) return null;
-  if (!s.isFile() || s.nlink!==1 || s.size>8192 || s.uid!==process.getuid() || s.mode & 0o077) throw Error('团队配置必须为私有文件');
-  let input;
-  try { input=JSON.parse(readFileSync(file,'utf8')); } catch { throw Error('团队配置损坏'); }
-  return config(input);
+  if (!s.isFile() || s.isSymbolicLink() || s.nlink!==1 || s.size>limit || s.uid!==process.getuid() || s.mode & 0o077) throw Error('团队配置必须为私有文件');
+  try { const text=readFileSync(file,'utf8'); return {text,value:JSON.parse(text)}; }
+  catch { throw Error('团队配置损坏'); }
 }
-// Bind explicitly from the CLI. Project files cannot set the sync origin or the credential.
-export function bindTeam({dir,project},input,agent=false) {
-  const c=config(input);
-  mkdirSync(dir,{recursive:true,mode:0o700});
-  const original=credentials(dir);
-  if (original && key(original)!==key(c)) throw Error('请先解除旧团队绑定，待同步记录将留在原目标');
-  if (agent) {
-    const file=join(project,'.testlab-team.json');
-    const content=JSON.stringify({team:{url:target(c),actor:c.actor}})+'\n';
-    if (!existsSync(file)) writeFileSync(file,content,{mode:0o600,flag:'wx'});
-    else if (!lstatSync(file).isFile()||readFileSync(file,'utf8')!==content) throw Error('已有团队目标文件，请先核对');
+export function writePrivate(dir,name,value) {
+  privateDirectory(dir);
+  const file=join(dir,name);
+  const existing=lstatSync(file,{throwIfNoEntry:false});
+  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink!==1 || existing.uid!==process.getuid() || existing.mode & 0o077)) {
+    throw Error('团队配置必须为私有文件');
   }
-  const tmp=join(dir,randomUUID()+'.local.json');
-  writeFileSync(tmp,JSON.stringify(c),{mode:0o600,flag:'wx'});
-  renameSync(tmp,join(dir,bindingFile));
-}
-
-async function post(c,action,args) {
-  let result, response;
+  const tmp=join(dir,randomUUID()+'.tmp');
   try {
-    response=await fetch(target(c)+'/'+action,{method:'POST',redirect:'error',
-      headers:{'content-type':'application/json',authorization:'Bearer '+c.token,'x-testlab-actor':c.actor},
-      body:JSON.stringify(args),signal:AbortSignal.timeout(15000)});
-    const chunks=[];
-    let size=0;
-    for await (const part of response.body) {
-      if ((size+=part.length)>8388608) throw Error();
-      chunks.push(part);
-    }
-    result=JSON.parse(Buffer.concat(chunks).toString());
-  } catch { throw Error('TEAM_OFFLINE'); }
-  if (!response.ok) throw Error(response.status>=500 ? 'TEAM_OFFLINE' :
-    (/^[A-Z_]{2,48}$/.test(result?.error) ? result.error : 'TEAM_REJECTED'));
-  return result;
+    writeFileSync(tmp,JSON.stringify(value)+'\n',{mode:0o600,flag:'wx'});
+    renameSync(tmp,file);
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+const post = (c,action,args) => mysqlRequest(c.paths,action,args,c);
+
+const empty = {files:[],flows:[]};
+const byPath = suite => new Map(suite.files.map(f=>[f.path,f.content]));
+// Line counts for the review list. Exact hunks are not needed, only an honest size.
+function lineDelta(before='',after='') {
+  const count=text=>{const m=new Map();for(const l of text.split('\n'))m.set(l,(m.get(l)??0)+1);return m;};
+  const a=count(before),b=count(after);
+  let add=0,del=0;
+  for(const [l,n] of b) add+=Math.max(0,n-(a.get(l)??0));
+  for(const [l,n] of a) del+=Math.max(0,n-(b.get(l)??0));
+  if(!before) del=0;
+  if(!after) add=0;
+  return {add,del};
+}
+export function suiteChanges(base,mine) {
+  const a=byPath(base),b=byPath(mine);
+  const files=[];
+  for(const path of new Set([...a.keys(),...b.keys()])) {
+    if(a.get(path)===b.get(path)) continue;
+    files.push({path,kind:!a.has(path)?'new':!b.has(path)?'deleted':'modified',...lineDelta(a.get(path),b.get(path))});
+  }
+  return files.sort((x,y)=>x.path<y.path?-1:1);
+}
+// A flow's Playwright tag is the anchored grep. Files carrying that tag belong to it.
+const tagOf = flow => typeof flow.grep==='string' ? flow.grep.replace(/^\^/,'').replace(/\$$/,'').replace(/\\(.)/g,'$1') : '';
+export function flowOwner(flow,path,content) {
+  if (flow.file) return flow.file===path;
+  const tag=tagOf(flow);
+  return !!tag && tag.length>2 && typeof content==='string' && content.includes(tag);
+}
+// What each case looks like compared with another version of the suite.
+export function flowStates(base,mine) {
+  const a=byPath(base),b=byPath(mine);
+  const changed=suiteChanges(base,mine).map(f=>f.path).filter(p=>p!==flowFile);
+  const before=new Map(base.flows.map(f=>[f.id,f]));
+  return new Map(mine.flows.map(flow=>{
+    const old=before.get(flow.id);
+    if(!old) return [flow.id,'draft'];
+    const edited=JSON.stringify(old)!==JSON.stringify(flow) ||
+      changed.some(p=>flowOwner(flow,p,b.get(p))||flowOwner(old,p,a.get(p)));
+    return [flow.id,edited?'edited':'published'];
+  }));
+}
+function mergeFlows(base,mine,theirs,conflicts) {
+  const parse=t=>{try{return t===undefined?[]:JSON.parse(t);}catch{return null;}};
+  const [b,m,t]=[base,mine,theirs].map(parse);
+  if(!b||!m||!t) { conflicts.push(flowFile); return mine; }
+  const ids=[...new Set([...t.map(f=>f.id),...m.map(f=>f.id)])];
+  const find=(list,id)=>list.find(f=>f.id===id);
+  const out=[];
+  for(const id of ids) {
+    const [x,y,z]=[find(b,id),find(m,id),find(t,id)].map(v=>v&&JSON.stringify(v));
+    let pick;
+    if(y===z) pick=y;
+    else if(y===x) pick=z;
+    else if(z===x) pick=y;
+    else { conflicts.push(flowFile+' · '+id); pick=y; }
+    if(pick) out.push(JSON.parse(pick));
+  }
+  return JSON.stringify(out,null,2)+'\n';
+}
+// Files that still carry conflict markers from an update.
+const marker=/^(<{7}|>{7}) /m;
+export function markedFiles(suite) {
+  return suite.files.filter(f=>marker.test(f.content)).map(f=>f.path);
+}
+function markConflict(mine='',theirs='',version) {
+  const end=t=>!t || t.endsWith('\n') ? t : t+'\n';
+  return `<<<<<<< 你的改动\n${end(mine)}=======\n${end(theirs)}>>>>>>> 团队 v${version}\n`;
+}
+// Three-way merge by file. Your unpublished edits win only where the team left the file alone.
+export function mergeSuites(base,mine,theirs) {
+  const b=byPath(base),m=byPath(mine),t=byPath(theirs);
+  const conflicts=[],files=[];
+  for(const path of new Set([...b.keys(),...m.keys(),...t.keys()])) {
+    const [x,y,z]=[b.get(path),m.get(path),t.get(path)];
+    let content;
+    if(y===z) content=y;
+    else if(y===x) content=z;
+    else if(z===x) content=y;
+    else if(path===flowFile) content=mergeFlows(x,y,z,conflicts);
+    else { conflicts.push(path); content=y; }
+    if(content!==undefined) files.push({path,content});
+  }
+  return {files,conflicts};
 }
 
+export function conflictText(paths) {
+  return paths.slice(0,3).join('、')+(paths.length>3?' 等 '+paths.length+' 个文件':'');
+}
 export function openTeam(paths) {
-  const c=credentials(paths.dir);
+  const c=mysqlIdentity(paths);
   return c ? new Team(paths,c) : null;
 }
 class Team {
   constructor(paths,c) {
     this.paths=paths;
+    this.post=post; // Tests replace the transport.
     this.scope=key(c);
     this.root=join(paths.dir,'teams',this.scope);
     mkdirSync(this.root,{mode:0o700,recursive:true});
@@ -82,9 +149,9 @@ class Team {
       CREATE TABLE IF NOT EXISTS snapshots(version INTEGER PRIMARY KEY,digest TEXT,body TEXT);`);
   }
   auth() {
-    const c=credentials(this.paths.dir);
+    const c=mysqlIdentity(this.paths);
     if (!c || key(c)!==this.scope) throw Error('团队绑定已更改，请重启项目服务');
-    return c;
+    return {...c,paths:this.paths};
   }
   get current() {return this.db.prepare('SELECT * FROM working').get();}
   get directory() {return join(this.root,this.current.folder);}
@@ -92,21 +159,19 @@ class Team {
     const {version,digest}=this.current;
     const pending=this.db.prepare('SELECT base,digest FROM pending').get();
     let local,issue;
-    try { local=readSuite(this.directory); } catch (e) {issue=e.message;}
-    const {team,project,actor}=this.auth();
-    return {team,project,actor,directory:this.directory,version,digest,localDigest:local && suiteDigest(local),
-      files:local?.files.map(f=>f.path),flows:local?.flows,issue,pending,pendingReports:this.dirty.size,lastSyncError:this.error};
-  }
-  verifyTarget(environment,approval) {
-    const c=this.auth();
-    const file=join(this.paths.project,'.testlab-team.json');
-    if (environment!=='team'||!approval||!lstatSync(file).isFile()) throw Error('缺少团队发布授权');
-    const data=readFileSync(file);
-    if (hash(data)!==approval || data.toString()!==JSON.stringify({team:{url:target(c),actor:c.actor}})+'\n') throw Error('团队目标与授权不符');
+    let draftState;
+    try { local=readSuite(this.directory); } catch (e) {
+      if(!version && (!existsSync(this.directory) || !readdirSync(this.directory).length))draftState='empty';
+      else if(!version && e.code==='NO_TEST_CASES')draftState='awaiting_first_case';
+      else issue=e.message;
+    }
+    const {url,team,project,actor}=this.auth();
+    return {url,team,project,actor,directory:this.directory,version,digest,localDigest:local && suiteDigest(local),
+      files:local?.files.map(f=>f.path),flows:local?.flows,draftState,issue,pending,pendingReports:this.dirty.size,lastSyncError:this.error};
   }
   async browse(action,args={}) {
     if (!['get','history','readReport','reports'].includes(action)) throw Error('无效的团队操作');
-    return post(this.auth(),action,args);
+    return this.post(this.auth(),action,args);
   }
   async get(version) {
     if (!validNum(version)||version===0) throw Error('请指定套件版本号');
@@ -153,26 +218,88 @@ class Team {
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
     return {version,digest,directory:this.directory,previous,dependenciesInstalled:false};
   }
-  async publish({base,digest}) {
+  // Synchronous view of the published base. Undefined when it was never cached here.
+  cachedBase() {
+    const {version}=this.current;
+    if (!version) return empty;
+    const row=this.db.prepare('SELECT body FROM snapshots WHERE version=?').get(version);
+    try { return row ? validateSuite(JSON.parse(row.body)) : undefined; } catch { return undefined; }
+  }
+  // The published snapshot this working copy is based on.
+  async baseSuite() {
+    const {version}=this.current;
+    return version ? (await this.get(version)).suite : empty;
+  }
+  localSuite() {
+    try { return readSuite(this.directory); }
+    catch(e) {
+      if (!existsSync(this.directory) || !readdirSync(this.directory).length || e.code==='NO_TEST_CASES') return empty;
+      throw e;
+    }
+  }
+  // Bring the latest team version in, keeping unpublished edits where the team did not touch them.
+  async update() {
+    const [head]=await this.browse('history');
+    const current=this.current;
+    if (!head || head.version<=current.version) return {version:current.version,updated:false};
+    const theirs=(await this.get(head.version)).suite;
+    const base=await this.baseSuite();
+    const mine=this.localSuite();
+    const merge=mergeSuites(base,mine,theirs);
+    // Like Git, a file both sides changed keeps both versions between markers.
+    // The base moves on, and publishing waits until the markers are merged away.
+    const theirsBy=byPath(theirs),mineBy=byPath(mine);
+    const marked=merge.conflicts.filter(path=>path!==flowFile && !path.startsWith(flowFile+' · '));
+    const files=merge.files.filter(f=>!marked.includes(f.path));
+    for (const path of marked) files.push({path,content:markConflict(mineBy.get(path),theirsBy.get(path),head.version)});
+    const merged={files,flows:[]};
+    const flows=files.find(f=>f.path===flowFile);
+    merged.flows=flows ? JSON.parse(flows.content) : [];
+    const suite=validateSuite(merged);
+    if (this.db.prepare('SELECT 1 FROM pending').get()) throw Error('上次发布还没完成，请稍后再试');
+    // Write into the existing copy so installed test dependencies stay usable.
+    const dir=this.directory;
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    const next=byPath(suite);
+    for (const path of byPath(mine).keys()) if (!next.has(path)) { try { unlinkSync(join(dir,path)); } catch {} }
+    for (const {path,content} of suite.files) {
+      const file=join(dir,path);
+      if (!file.startsWith(dir+'/')) throw Error('套件路径无效');
+      mkdirSync(dirname(file),{recursive:true,mode:0o700});
+      const tmp=file+'.'+randomUUID()+'.tmp';
+      writeFileSync(tmp,content,{mode:0o600,flag:'wx'});
+      renameSync(tmp,file);
+    }
+    this.db.prepare('UPDATE working SET version=?,digest=?').run(head.version,head.digest);
+    return {version:head.version,updated:true,kept:suiteChanges(theirs,suite).length,conflicts:marked,
+      keptFlows:merge.conflicts.filter(path=>!marked.includes(path))};
+  }
+  async publish({base,digest,note}) {
     const c=this.current;
     if (base!==c.version) throw Error('VERSION_CONFLICT');
     const suite=readSuite(this.directory);
+    const marks=markedFiles(suite);
+    if (marks.length) throw Error(conflictText(marks)+'还留着冲突标记，请让 Agent 合并后再发布');
     if (suiteDigest(suite)!==digest) throw Error('工作副本已变化，请重新核对');
     this.auth();
+    const body=JSON.stringify({suite,...(note && {note})});
     const result=this.db.prepare(`INSERT OR IGNORE INTO pending SELECT 1,?,?,?,? FROM working
-      WHERE version=? AND folder=?`).run(randomUUID(),base,digest,JSON.stringify(suite),base,c.folder);
+      WHERE version=? AND folder=?`).run(randomUUID(),base,digest,body,base,c.folder);
     if (!result.changes) throw Error('工作副本已变化或有待同步版本');
     try {return await this.flushSuite();}
     catch(e) {
-      if (e.message==='TEAM_OFFLINE') return {queued:true,base,digest};
+      // Nothing was published. Drop the attempt so the copy can be edited and retried.
+      this.db.prepare('DELETE FROM pending').run();
       throw e;
     }
   }
   async flushSuite() {
     const row=this.db.prepare('SELECT * FROM pending').get();
     if (!row) return null;
-    const {base,digest,request,body}=row;
-    const ack=await post(this.auth(),'publish',{requestId:request,base,digest,suite:JSON.parse(body)});
+    const {base,digest,request}=row;
+    const {suite,note}=JSON.parse(row.body);
+    const body=JSON.stringify(suite);
+    const ack=await this.post(this.auth(),'publish',{requestId:request,base,digest,suite,note});
     if (ack.digest!==digest||ack.version!==base+1) throw Error('发布回执与版本不匹配');
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -188,7 +315,7 @@ class Team {
     const row=this.db.prepare('SELECT * FROM pending WHERE digest=?').get(digest);
     if (!row) throw Error('没有匹配的待同步草稿');
     const saved=join(this.root,'saved-'+randomUUID());
-    materializeSuite(saved,JSON.parse(row.body));
+    materializeSuite(saved,JSON.parse(row.body).suite);
     this.db.prepare('DELETE FROM pending WHERE request=?').run(row.request);
     return {saved};
   }
@@ -219,7 +346,9 @@ class Team {
       this.scan=false;
     }
     const local=runs.db.prepare(`SELECT params,
+       -- One deletion drops the live count by one, so add two for a net revision of +1.
        1+(SELECT COUNT(*) FROM diagnoses WHERE run=r.id)
+        +2*coalesce((SELECT value FROM runtime_options WHERE name='diagnosisDeletes:'||r.id),0)
         +(SELECT COUNT(*) FROM artifacts WHERE run=r.id AND bytes IS NULL) AS revision
        FROM runs r WHERE r.id=? AND ended IS NOT NULL`);
     const seen=this.db.prepare('SELECT revision FROM sent WHERE run=?');
@@ -228,19 +357,20 @@ class Team {
       this.dirty.delete(id);
       const row=local.get(id);
       if (!row || seen.get(id)?.revision>=row.revision) continue;
-      const binding=JSON.parse(row.params).team;
+      const {team:binding,purpose}=JSON.parse(row.params);
+      if (purpose==='debug') continue;
       if (binding?.scope!==this.scope) continue;
       try {
         const report=sharedReport(runs.report(id),binding);
         const digest=hash(JSON.stringify(report));
         const revision=row.revision;
-        const ack=await post(this.auth(),'saveReport',{runId:id,revision,digest,report});
+        const ack=await this.post(this.auth(),'saveReport',{runId:id,revision,digest,report});
         if (ack.runId!==id||ack.revision!==revision||ack.digest!==digest) throw Error('报告回执不匹配');
         this.db.prepare(`INSERT INTO sent VALUES(?,?,?) ON CONFLICT(run)
           DO UPDATE SET revision=excluded.revision,digest=excluded.digest WHERE sent.revision<excluded.revision`).run(id,revision,digest);
       } catch(e) {
         this.dirty.add(id);
-        if (['TEAM_OFFLINE','UNAUTHORIZED','FORBIDDEN'].includes(e.message)) throw e;
+        if (e.mysqlCode || e.message==='请先登录 Test Lab') throw e;
         failure=e;
       }
     }

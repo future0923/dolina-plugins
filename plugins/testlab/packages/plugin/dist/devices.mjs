@@ -40,7 +40,31 @@ export async function doctor(service) {
 
 }
 
-export async function deviceList({simulatorPlatforms} = {}) {
+// CoreDevice can close its idle tunnel while the paired phone is still
+// available to Xcode. Pairing and a remembered device alone are not proof.
+export async function physicalPhones(entries, readXcode = async () =>
+  JSON.parse(await command('/usr/bin/xcrun', ['xcdevice', 'list', '--timeout', '1']))) {
+  const phones = entries.filter(({hardwareProperties: hw}) =>
+    hw?.reality === 'physical' && hw.platform === 'iOS' && hw.udid);
+  const pending = ({connectionProperties: c}) => c?.pairingState === 'paired' && c.tunnelState !== 'connected';
+  const available = new Set();
+  if (phones.some(pending)) {
+    try {
+      for (const item of await readXcode()) {
+        if (item.platform === 'com.apple.platform.iphoneos' && item.simulator === false &&
+            item.available === true && !item.error) available.add(item.identifier);
+      }
+    } catch { /* Keep the CoreDevice result if the secondary check fails. */ }
+  }
+  return phones.map(entry => {
+    const {hardwareProperties: hw, deviceProperties: os, connectionProperties: c} = entry;
+    const online = c?.tunnelState === 'connected' || (pending(entry) && available.has(hw.udid));
+    return {id:hw.udid, platform:'ios', kind:'device', name:os?.name || hw.marketingName,
+      runtime:'iOS '+(os?.osVersionNumber || ''), state:online ? 'device' : 'offline'};
+  });
+}
+
+export async function deviceList({simulatorPlatforms,includeTransport=false} = {}) {
   const devices = [], issues = [];
   async function ios() {
     const {devices: groups} = JSON.parse(await command('/usr/bin/xcrun', ['simctl', 'list', 'devices', 'available', '-j']));
@@ -54,20 +78,19 @@ export async function deviceList({simulatorPlatforms} = {}) {
     try {
       const file = join(dir,'devices.json');
       await command('/usr/bin/xcrun',['devicectl','list','devices','--timeout','5','--json-output',file]);
-      for (const entry of JSON.parse(await readFile(file,'utf8')).result.devices) {
-        const hw=entry.hardwareProperties, os=entry.deviceProperties, connection=entry.connectionProperties;
-        if(hw?.reality!=='physical' || hw.platform!=='iOS' || !hw.udid) continue;
-        devices.push({id:hw.udid,platform:'ios',kind:'device',name:os?.name||hw.marketingName,runtime:'iOS '+(os?.osVersionNumber||''),state:connection?.tunnelState==='connected'?'device':'offline'});
-      }
+      const inventory = JSON.parse(await readFile(file,'utf8'));
+      devices.push(...await physicalPhones(inventory.result.devices));
     } finally {await rm(dir,{recursive:true,force:true});}
   }
   async function android() {
     const result = await command(adb, ['devices', '-l']);
     for (const line of result.split('\n').slice(1).filter(Boolean)) {
       const [id, state, ...fields] = line.trim().split(/\s+/);
-      if (simulatorPlatforms && !id.startsWith('emulator-')) continue;
+      const emulator = /^emulator-\d+$/.test(id) && !fields.some(field=>field.startsWith('usb:'));
+      if (simulatorPlatforms && !emulator) continue;
       const model = fields.find(field => field.startsWith('model:'))?.slice(6);
-      devices.push({platform:'android', kind:id.startsWith('emulator-') ? 'emulator' : 'device', id, name:model || id, state});
+      const transport = includeTransport && emulator && fields.find(f=>/^transport_id:[1-9]\d*$/.test(f))?.split(':')[1];
+      devices.push({platform:'android', kind:emulator ? 'emulator' : 'device', id, name:model || id, state, ...(transport&&{transport})});
     }
   }
   const scans = [['ios',ios], ['ios',physicalIOS], ['android',android]].filter(

@@ -13,11 +13,16 @@
   "retry": "run_retry",
   "start": "run_start",
   "devices": "device_manage",
+  "networkConfigure": "network_configure",
+  "networkStatus": "network_status",
+  "deleteSimulator": "simulator_delete",
+  "deleteDiagnosis": "diagnosis_delete",
+  "clearExperience": "experience_clear",
   "runs": "run_list",
   "status": "run_status",
   "inspect": "project_inspect",
   "bind": "source_bind",
-  "writePrompt": "用 Test Lab 为当前项目补一条自动化用例。先确认业务规则和已有覆盖，再生成代码并运行验证。",
+  "writePrompt": "/test",
   "referenceScheme": "testlab",
   "platforms": [
     {

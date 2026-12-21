@@ -1,6 +1,8 @@
+import {checkScope} from './network.mjs';
 import { createServer } from 'node:net';
 import { mkdirSync, rmSync } from 'node:fs';
 import {hasExploration} from './explore.mjs';
+import {preparing} from './prepare.mjs';
 import { Runs } from './runs.mjs';
 import { serveClient } from './protocol.mjs';
 import { endpoint } from './location.mjs';
@@ -29,7 +31,7 @@ rmSync(socketPath, {force: true});
 const clients=new Set();
 let idleTimer, checking=0, closing=false, draining=false;
 function busy() {
-  return checking || runs.team?.busy || runs.active.size || runs.waiting.size || hasExploration(runs) ||
+  return (!draining && !!runs.network) || checking || preparing(runs) || runs.team?.busy || runs.active.size || runs.waiting.size || hasExploration(runs) ||
     ['running','cancelling'].includes(runs.repair?.state);
 }
 function close() {
@@ -65,7 +67,7 @@ const server=createServer(socket => {
   socket.once('close',()=>{clients.delete(socket);idle();});
   serveClient(socket,runs,admit);
 });
-const monitor=setInterval(()=>{checkState();if (draining && !busy()) close();},500);
+const monitor=setInterval(()=>{checkScope(runs);checkState();if (draining && !busy()) close();},500);
 monitor.unref();
 runs.changes.on('finished',idle);
 let retry,backoff=5000;
@@ -74,7 +76,8 @@ function syncTeam(id) {
   clearTimeout(retry);
   clearTimeout(idleTimer);
   runs.team.sync(runs,id).then(()=>{backoff=5000;},error=>{
-    if (error.message==='TEAM_OFFLINE' && !closing && !draining) {
+    // Network and server errors back off and retry. A lost login waits for the user.
+    if (error.message!=='请先登录 Test Lab' && !closing && !draining) {
       clearTimeout(retry);
       retry=setTimeout(syncTeam,backoff);
       retry.unref();
@@ -83,5 +86,5 @@ function syncTeam(id) {
   }).finally(idle);
 }
 runs.changes.on('team-sync',syncTeam);
-server.once('close',()=>{clearTimeout(retry);clearInterval(monitor);runs.team?.close();runs.db.close();lock?.close();});
+server.once('close',()=>{runs.network?.child.kill();clearTimeout(retry);clearInterval(monitor);runs.team?.close();runs.db.close();lock?.close();});
 server.listen(socketPath,()=>{idle();syncTeam();});

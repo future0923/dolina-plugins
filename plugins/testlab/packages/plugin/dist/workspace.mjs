@@ -1,3 +1,8 @@
+import {catalog,delivery} from './catalog.mjs';
+import {experience} from './project-lessons.mjs';
+import {guardTeam,teamOverview} from './mysql-team.mjs';
+import {writePrivate} from './team.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {ruleChanges} from './rules.mjs';
 import { fleet } from './fleet.mjs';
@@ -6,7 +11,7 @@ import { deviceVersion } from './agent-device.mjs';
 
 // Only the dashboard reads this projection. Evidence and attachments stay in the report.
 export function history(service) {
-  const runs = service.list();
+  const runs = service.list('regression').filter(run=>run.purpose!=='debug');
   const query = service.db.prepare(`SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind') IN ('case.begin','case.end','check') ORDER BY seq`);
   const ruleMap = new Map();
   for (const run of runs) {
@@ -47,9 +52,147 @@ export function history(service) {
   }
   return {runs,rules:Array.from(ruleMap.values(),r=>({...r,cases:r.cases.size,history:[...r.history.values()].reverse()}))};
 }
-export async function workspace(service, {refresh = false} = {}) {
-  const cached=service.workspaceInventory;
-  if (refresh || !cached || Date.now()-cached.at>30000) service.workspaceInventory={at:Date.now(),value:Promise.all([deviceList(),deviceVersion(service)])};
-  const [inventory,driver] = await service.workspaceInventory.value;
-  return {...history(service), ...await fleet(service,inventory), service:{label:'testlabd', ...(driver && {detail:`agent-device ${driver}`})}};
+
+// The service owns one project. A login, logout or checkout replacement must
+// never reuse projections from another working copy, even in the same process.
+const snapshots = new WeakMap();
+const ttl = 30_000;
+// A cached overview must not reintroduce a deleted or superseded practice.
+export function invalidateExperience(service) {
+  const cache=snapshots.get(service);
+  if(cache)delete cache.experience;
+}
+function snapshot(service) {
+  let cache=snapshots.get(service);
+  if (!cache || cache.team!==service.team || cache.directory!==service.tests) {
+    cache={team:service.team,directory:service.tests};
+    snapshots.set(service,cache);
+  }
+  return cache;
+}
+
+// The host serializes reads on one MCP transport. Never occupy that
+// transport while Xcode checks a paired phone or captures a simulator.
+function inventory(service,refresh) {
+  let scan=service.workspaceInventory;
+  if (!scan || (!scan.pending && (refresh || Date.now()-scan.at>ttl))) {
+    scan={at:Date.now(),value:deviceList()};
+    service.workspaceInventory=scan;
+  }
+  return scan;
+}
+
+function readFleet(service,scan) {
+  if (!scan.pending) {
+    scan.pending=scan.value.then(data=>fleet(service,data)).then(data=>{
+      scan.last=data;
+      return data;
+    }).finally(()=>{scan.pending=undefined;});
+  }
+  return scan.pending;
+}
+
+function deviceSection(service,refresh,poll) {
+  const scan=inventory(service,refresh);
+  if (poll && scan.error) {
+    service.workspaceInventory=undefined;
+    throw scan.error;
+  }
+  if (poll && !scan.pending && scan.last) return scan.last;
+  if (!scan.pending) {
+    scan.error=undefined;
+    readFleet(service,scan).catch(error=>{scan.error=error;});
+  }
+  return {pending:true};
+}
+
+const transient = new Set([
+  'PROTOCOL_CONNECTION_LOST','ECONNRESET','ECONNREFUSED','ETIMEDOUT','EPIPE',
+  'EHOSTUNREACH','ENETUNREACH','EAI_AGAIN','ER_CON_COUNT_ERROR',
+]);
+const sections = new Set(['open','overview','experience','cases','devices','deviceStatus']);
+
+// Keep one local diagnostic for a failed read. Never persist the driver message,
+// SQL, addresses, arguments or credentials, even if the original error contains them.
+function noteFailure(service,section,stage,error,attempt) {
+  if (!service.paths) return;
+  const code=transient.has(error.mysqlCode) ? error.mysqlCode :
+    error.message==='请先登录 Test Lab' ? 'LOGIN_REQUIRED' :
+    error.mysqlCode ? 'MYSQL_ERROR' : error.code==='ERR_SQLITE_ERROR' ? 'SQLITE_ERROR' : 'READ_ERROR';
+  try {
+    writePrivate(service.paths.dir,'workspace-read.json',{
+      at:new Date().toISOString(),section:sections.has(section)?section:'full',stage,code,attempt,
+    });
+  } catch { /* A diagnostic must not change the outcome of the read. */ }
+}
+
+export function readErrorCode(error) {
+  if (!transient.has(error.mysqlCode)) return;
+  return error.mysqlCode==='ER_CON_COUNT_ERROR' ? 'busy' : 'team_database';
+}
+
+// Only workspace reads can be replayed. Recheck authorization before each read,
+// even on a cache hit. Never continue a retry under a different team.
+export async function readWorkspace(service,args,managed=false) {
+  const team=service.team;
+  const start=performance.now();
+  // Dolina owns the page lifetime and retry schedule. Do not multiply
+  // attempts. Keep the short compatibility retry for older MCP clients.
+  const waits=managed ? [] : [150,450];
+  for (let attempt=0;;attempt++) {
+    let stage='verify';
+    try {
+      if (team!==service.team) throw Error('工作副本已切换');
+      await guardTeam(service);
+      if (team!==service.team || service.switching) throw Error('工作副本已切换');
+      stage='snapshot';
+      if (args.catalogKey!==undefined || args.runId!==undefined) return {delivery:delivery(service,args)};
+      return await workspace(service,args);
+    } catch (error) {
+      noteFailure(service,args.section,stage,error,attempt+1);
+      if (!transient.has(error.mysqlCode) || attempt>=waits.length ||
+          performance.now()-start>1500 || service.switching || team!==service.team) throw error;
+      await delay(waits[attempt]);
+    }
+  }
+}
+
+export async function workspace(service, {refresh=false,section}={}) {
+  const cache=snapshot(service);
+  const team=service.team;
+  if (section==='devices'||section==='deviceStatus') {
+    return deviceSection(service,refresh,section==='deviceStatus');
+  }
+  if (section==='experience') {
+    cache.experience=experience(service);
+    return {experience:cache.experience};
+  }
+  const auth=team?.auth();
+  const mysql=!!auth?.mysql,teamProject=auth?.project;
+  if (section==='cases') {
+    const teamCases=mysql ? await teamOverview(service) : undefined;
+    if (team!==service.team) throw Error('工作副本已切换');
+    return {teamCases};
+  }
+  const driver=deviceVersion(service);
+  const info={label:'testlabd', ...(driver && {detail:`agent-device ${driver}`})};
+  if (section==='open'||section==='overview') {
+    // Runs and the rule matrix are projections of the very same event scan.
+    // No subprocess or remote case query is on this path.
+    const cached=section==='open' && !!cache.history && Date.now()-cache.at<ttl;
+    if (!cached) {
+      cache.history=history(service);
+      cache.at=Date.now();
+    }
+    const inventory=service.workspaceInventory;
+    const recent=inventory && Date.now()-inventory.at<ttl ? inventory.last : undefined;
+    return {...cache.history,...catalog(service),...recent,experience:cache.experience,service:info,
+      split:true,cached,mysql,teamProject,hasDevices:!!recent,hasExperience:!!cache.experience};
+  }
+  if (section!==undefined) throw Error('未知的工作区分区');
+  // Keep the complete response for existing MCP callers.
+  const [data,teamCases]=await Promise.all([readFleet(service,inventory(service,refresh)),
+    mysql ? teamOverview(service) : undefined]);
+  if (team!==service.team) throw Error('工作副本已切换');
+  return {mysql,teamProject,experience:experience(service),teamCases,...catalog(service),...history(service),...data,service:info};
 }

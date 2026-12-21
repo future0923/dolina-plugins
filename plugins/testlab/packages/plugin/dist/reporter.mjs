@@ -48,7 +48,11 @@ export default class Reporter {
     this.root = config.rootDir;
     if (process.env.TESTLAB_SOURCE_RECEIPT) {
       const receipt=JSON.parse(process.env.TESTLAB_SOURCE_RECEIPT);
-      config.metadata['App source']=receipt.app+' · '+receipt.revision+' · '+receipt.commit;
+      const revisions = new Set(receipt.builds.map(build => build.commit).filter(Boolean));
+      config.metadata['App source'] = revisions.size > 1 ? receipt.app : receipt.app+' · '+receipt.revision+' · '+receipt.commit;
+      for (const build of receipt.builds) {
+        if (build.revision && build.commit) config.metadata[build.platform+' source'] = build.revision+' · '+build.commit;
+      }
       for (const build of receipt.builds) config.metadata[build.platform+' build']=build.appId+' '+build.version+' · '+build.sha256;
     }
     const tests=suite.allTests();
@@ -69,7 +73,7 @@ export default class Reporter {
     const phase=build ? 'building' : 'running';
     if (phase !== this.phase) {this.phase=phase;this.emit('run.phase',{phase,title:test.title});}
     if (build) return;
-    this.emit('case.begin', { caseId: test.id, project: test.parent.project()?.name,
+    this.emit('case.begin', { atMs:result.startTime.getTime(),caseId: test.id, project: test.parent.project()?.name,
       deviceLabel: test.parent.project()?.metadata?.testlab?.deviceLabel,
       title: test.title, file: relative(this.root, test.location.file), line: test.location.line,
       attempt: result.retry, tags: test.tags });
@@ -79,14 +83,31 @@ export default class Reporter {
     if(this.buildTests.has(test.id)) return;
     const stepId = String(++this.serial);
     this.steps.set(step, stepId);
-    this.emit('step.begin', { caseId: test.id, attempt: result.retry, stepId,
+    this.emit('step.begin', { atMs:step.startTime.getTime(),caseId: test.id, attempt: result.retry, stepId,
       parentId: this.steps.get(step.parent), title: step.title, category: step.category });
   }
 
   onStepEnd(test, result, step) {
     if(this.buildTests.has(test.id)) return;
     for (const attachment of step.attachments ?? []) this.capture(test,result,attachment,this.steps.get(step.category === 'test.attach' ? step.parent : step));
+    if (step.category==='test.attach') {
+      for (const attachment of step.attachments ?? []) {
+        if (attachment.name!=='user-wait' || attachment.contentType!=='application/vnd.dolina.user-wait+json'
+          || !attachment.body || attachment.body.length>2048) continue;
+        let data;
+        try { data=JSON.parse(attachment.body); } catch { continue; }
+        if (Number.isFinite(data?.testTimeout) && data.testTimeout>0) {
+          data.deadlineAt=Math.min(data.deadlineAt,result.startTime.getTime()+data.testTimeout);
+        }
+        this.emit('user.wait',{caseId:test.id,attempt:result.retry,stepId:this.steps.get(step.parent),data});
+      }
+    }
     const records = (step.attachments ?? []).map(evidence).filter(Boolean);
+    if (step.category==='test.attach') for (const {kind,data} of records) {
+      if (kind==='observe' && data.kind==='restore') this.emit('data.restore',{
+        caseId:test.id,attempt:result.retry,label:data.label,value:data.value
+      });
+    }
     this.emit('step.end', { caseId: test.id, attempt: result.retry, stepId: this.steps.get(step),
       evidence: records.length ? records : undefined, evidenceStepId: step.category === 'test.attach' ? this.steps.get(step.parent) : undefined,
       skipped: step.annotations?.some(annotation => annotation.type === 'skip') || undefined,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/testlab-storage"]
+members = ["crates/testlab-capture", "crates/testlab-storage"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

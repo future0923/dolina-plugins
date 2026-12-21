@@ -646,6 +646,8 @@ impl Render for Card {
                     "tap" => "点击",
                     "type" => "输入",
                     "clear" => "清除",
+                    "scroll" => "滚动",
+                    "back" => "返回",
                     v => v,
                 };
                 let result = if act.outcome == "unknown" {

@@ -21,14 +21,144 @@ fn model_name(d: &Device) -> String {
 fn os(d: &Device) -> String {
     d.os.clone().unwrap_or_else(|| d.platform.clone())
 }
-fn phone(d: &Device) -> AnyElement {
+type DeviceKey = (String, String);
+type Screenshot = Arc<gpui_kit::Image>;
+
+#[derive(Default)]
+pub(crate) struct DeviceShots {
+    pending: bool,
+    loading: HashMap<DeviceKey, Arc<()>>,
+    images: HashMap<DeviceKey, (u64, Option<Screenshot>)>,
+}
+
+impl DeviceShots {
+    #[cfg(all(test, feature = "ui-test"))]
+    pub(crate) fn has_image(&self) -> bool {
+        self.images.values().any(|(_, image)| image.is_some())
+    }
+
+    #[cfg(all(test, feature = "ui-test"))]
+    pub(crate) fn is_loading(&self) -> bool {
+        !self.loading.is_empty()
+    }
+
+    pub(crate) fn request_on_entry(&mut self) {
+        self.pending = true;
+    }
+
+    // Only an explicit visit arms a capture. Subsequent inventory polls
+    // can remove a stale image, never initiate a new physical screenshot.
+    pub(crate) fn refresh(&mut self, overview: &Overview) -> Vec<DeviceKey> {
+        let online = overview
+            .devices
+            .iter()
+            .filter(|d| d.can_capture())
+            .map(|d| (d.key(), d))
+            .collect::<HashMap<_, _>>();
+        // An inventory read started before the click may finish after the
+        // manual capture. Only a newer simulator thumbnail can supersede it.
+        self.images.retain(|key, (at, _)| {
+            online
+                .get(key)
+                .is_some_and(|d| d.live_phone() || d.captured.is_none_or(|t| t < *at))
+        });
+        self.loading.retain(|key, _| online.contains_key(key));
+        if std::mem::take(&mut self.pending) {
+            online
+                .into_iter()
+                .filter_map(|(key, d)| d.live_phone().then_some(key))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn finish(&mut self, key: DeviceKey, request: &Arc<()>, image: Option<Screenshot>) {
+        if self
+            .loading
+            .get(&key)
+            .is_some_and(|r| Arc::ptr_eq(r, request))
+        {
+            self.loading.remove(&key);
+            self.images.insert(key, (now_ms(), image));
+        }
+    }
+}
+
+impl Device {
+    fn key(&self) -> DeviceKey {
+        (self.platform.clone(), self.id.clone())
+    }
+    fn maintenance_allowed(&self, action: &str) -> bool {
+        self.kind == "simulator"
+            && self.platform == "ios"
+            && matches!(self.state.as_str(), "idle" | "offline")
+            && match action {
+                "reset" => self.can_reset,
+                "delete" => self.can_delete,
+                _ => false,
+            }
+    }
+    fn can_capture(&self) -> bool {
+        matches!(self.state.as_str(), "idle" | "busy")
+    }
+    fn live_phone(&self) -> bool {
+        self.kind == "device" && self.can_capture()
+    }
+    fn capturing(&self, shots: &DeviceShots) -> bool {
+        shots.loading.contains_key(&self.key()) || (shots.pending && self.live_phone())
+    }
+    fn shot<'a>(&'a self, shots: &'a DeviceShots) -> Option<&'a Screenshot> {
+        if self.capturing(shots) || !self.can_capture() {
+            return None;
+        }
+        match shots.images.get(&self.key()) {
+            Some((_, image)) => image.as_ref(),
+            None if self.kind == "device" => None,
+            None => self.preview.as_ref(),
+        }
+    }
+}
+
+fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+        .into_dimensions()
+        .ok()
+        .filter(|&(w, h)| w > 0 && h > 0 && w <= 1440 && h <= 1440)
+}
+
+fn decode_shot(reply: Value, physical: bool) -> Option<Screenshot> {
+    let data = run_card::payload(&reply.to_string())?;
+    let encoded = data["preview"].as_str().filter(|s| s.len() <= 960_000)?;
+    let bytes = STANDARD.decode(encoded).ok()?;
+    dimensions(&bytes)?;
+    // Some locked phones produce a valid, uniformly black JPEG. Decode on
+    // the background worker, before the thumbnail becomes clickable.
+    if physical {
+        let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+            .ok()?
+            .into_rgb8();
+        if pixels.as_raw().iter().all(|&v| v == 0) {
+            return None;
+        }
+    }
+    Some(Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Jpeg,
+        bytes,
+    )))
+}
+
+fn phone(d: &Device, shots: &DeviceShots, cx: &mut Context<Dashboard>) -> AnyElement {
+    let image = d.shot(shots);
+    let offline = d.state == "offline";
+    let loading = d.capturing(shots);
     let mut screen = div()
         .relative()
         .size_full()
         .rounded(px(10.))
         .overflow_hidden()
         .bg(gpui_kit::rgb(0x111114));
-    if d.state == "booting" {
+    if matches!(d.state.as_str(), "creating" | "booting") {
         screen = screen.child(
             v_flex()
                 .size_full()
@@ -37,9 +167,37 @@ fn phone(d: &Device) -> AnyElement {
                 .gap(px(2.5))
                 .text_color(gpui_kit::rgb(0x8d8d95))
                 .child(Spinner::new().with_size(px(5.)).color(color(theme::FAINT)))
-                .child(div().text_size(px(3.2)).child("正在启动")),
+                .child(div().text_size(px(3.2)).child(if d.state == "creating" {
+                    "正在创建"
+                } else {
+                    "正在启动"
+                })),
         );
-    } else if let Some(image) = &d.preview {
+    } else if offline || image.is_none() {
+        let ink = gpui_kit::rgb(0xbdbdc5);
+        let (icon, label) = if offline {
+            (Lucide::Monitor, "离线")
+        } else if loading {
+            (Lucide::RefreshCw, "截图中…")
+        } else {
+            (Lucide::RefreshCw, "重试截图")
+        };
+        screen = screen.child(
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .bg(gpui_kit::rgb(0x202024))
+                .text_color(ink)
+                .text_size(px(11.))
+                .when(loading, |v| {
+                    v.child(Spinner::new().with_size(px(14.)).color(ink.into()))
+                })
+                .when(!loading, |v| v.child(Icon::new(icon).size(px(14.))))
+                .child(label),
+        );
+    } else if let Some(image) = image {
         screen = screen.child(
             gpui_kit::img(image.clone())
                 .size_full()
@@ -47,10 +205,7 @@ fn phone(d: &Device) -> AnyElement {
                 .object_fit(gpui_kit::ObjectFit::Cover),
         );
     }
-    if d.state == "offline" {
-        screen = screen.child(div().absolute().inset_0().bg(gpui_kit::rgba(0x20202299)));
-    }
-    if d.state != "booting" && d.frame.as_deref() == Some("island") {
+    if !offline && image.is_some() && d.frame.as_deref() == Some("island") {
         screen = screen.child(
             h_flex()
                 .absolute()
@@ -66,7 +221,7 @@ fn phone(d: &Device) -> AnyElement {
                 ),
         );
     }
-    div()
+    let frame = div()
         .flex_none()
         .w(px(72.))
         .h(px(156.))
@@ -93,25 +248,41 @@ fn phone(d: &Device) -> AnyElement {
                 inset: false,
             },
         ])
-        .child(screen)
+        .child(screen);
+    if offline || loading || matches!(d.state.as_str(), "creating" | "booting") {
+        return frame.into_any_element();
+    }
+    let label = if image.is_some() {
+        "放大截图"
+    } else {
+        "重试截图"
+    };
+    let outline = || BoxShadow {
+        color: color(theme::ACCENT_TEXT),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(5.),
+        inset: false,
+    };
+    let choice = Select::DeviceAction("shot".into(), d.platform.clone(), d.id.clone());
+    let key = choice.clone();
+    frame
+        .id(format!("tl-shot-{}-{}", d.platform, d.id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{label} · {}", model_name(d)))
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(move |v| v.shadow(vec![outline()]))
+        .focus_visible(move |v| v.shadow(vec![outline()]))
+        .on_click(cx.listener(move |ws, _, w, cx| ws.test_report_select(choice.clone(), w, cx)))
+        .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
+            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                ws.test_report_select(key.clone(), w, cx);
+            }
+        }))
         .into_any_element()
-}
-fn device_button(
-    d: &Device,
-    verb: &'static str,
-    label: &'static str,
-    icon: Lucide,
-    cx: &mut Context<Dashboard>,
-) -> AnyElement {
-    button(
-        format!("tl-{verb}-{}", d.id),
-        label,
-        icon,
-        false,
-        true,
-        Select::DeviceAction(verb.into(), d.platform.clone(), d.id.clone()),
-        cx,
-    )
 }
 fn release_hint(at: Option<u64>, now: u64) -> String {
     match at {
@@ -124,7 +295,7 @@ fn release_hint(at: Option<u64>, now: u64) -> String {
 
 fn card(
     d: &Device,
-    reset: &ResetText,
+    shots: &DeviceShots,
     width: f32,
     is_resetting: bool,
     cx: &mut Context<Dashboard>,
@@ -132,78 +303,53 @@ fn card(
     let (label, tone) = match d.state.as_str() {
         "idle" => ("空闲", theme::GREEN),
         "busy" => ("使用中", theme::ACCENT_TEXT),
+        "creating" => ("创建中", theme::ACCENT_TEXT),
         "booting" if is_resetting => ("正在重置", theme::ACCENT_TEXT),
         "booting" => ("启动中", theme::ACCENT_TEXT),
         _ => ("离线", theme::MUTED),
     };
     let mut acts = h_flex().flex_wrap().gap(px(6.)).pt(px(12.));
-    match d.state.as_str() {
-        "idle" => {
-            acts = acts.child(device_button(
-                d,
-                "install",
-                "安装构建…",
-                Lucide::Download,
-                cx,
-            ));
-            if d.can_reset {
-                acts = acts.child(device_button(d, "reset", "重置", Lucide::RefreshCw, cx));
-            } else {
-                acts = acts.child(
-                    action(
-                        format!("tl-reset-{}", d.id),
-                        Some(Lucide::RefreshCw),
-                        "重置",
-                        false,
-                    )
-                    .aria_label("重置，当前设备不支持")
-                    .tab_stop(false)
-                    .h(px(26.))
-                    .rounded(px(7.))
-                    .opacity(0.4)
-                    .tooltip({
-                        let note = reset.unavailable.clone();
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(note.clone())
-                                .build(window, cx)
-                        }
-                    }),
-                );
-            }
-        }
-        "busy" => {
-            if d.holder_kind.as_deref() == Some("exploration") {
-                if let Some(id) = d.source_conversation.filter(|_| d.source_title.is_some()) {
-                    acts = acts.child(button(
-                        format!("tl-explore-holder-{}", d.id),
-                        "看探索",
-                        Lucide::Eye,
-                        false,
-                        true,
-                        Select::Source(id),
-                        cx,
-                    ));
-                }
-            } else if let Some(run) = &d.holder {
+    if d.state == "busy" {
+        if d.holder_kind.as_deref() == Some("exploration") {
+            if let Some(id) = d.source_conversation.filter(|_| d.source_title.is_some()) {
                 acts = acts.child(button(
-                    format!("tl-holder-{}", d.id),
-                    "看运行",
+                    format!("tl-explore-holder-{}", d.id),
+                    "看探索",
                     Lucide::Eye,
                     false,
                     true,
-                    Select::Run(run.clone()),
+                    Select::Source(id),
                     cx,
                 ));
             }
+        } else if let Some(run) = &d.holder {
+            acts = acts.child(button(
+                format!("tl-holder-{}", d.id),
+                "看运行",
+                Lucide::Eye,
+                false,
+                true,
+                Select::Run(run.clone()),
+                cx,
+            ));
         }
-        "offline" => {
-            acts = acts.child(device_button(d, "probe", "重新检测", Lucide::RefreshCw, cx));
-            if d.kind == "simulator" {
-                acts = acts.child(device_button(d, "start", "启动", Lucide::Play, cx));
-            }
-        }
-        _ => {}
     }
+    let device = d.clone();
+    let key = d.clone();
+    let mouse = d.clone();
+    acts = acts.child(
+        action(format!("tl-more-{}", d.id), None, "•••", false)
+            .h(px(26.))
+            .rounded(px(7.))
+            .aria_label(format!("{} 更多操作", d.name))
+            .on_click(cx.listener(move |ws, _, w, cx| ws.device_menu(&device, w, cx)))
+            .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    ws.device_menu(&key, w, cx);
+                }
+            })),
+    );
     let muted = d.state == "offline";
     let model = model_name(d);
     let nickname = d.name.clone();
@@ -227,6 +373,7 @@ fn card(
     } else {
         dot.into_any_element()
     };
+    let shot_failed = d.can_capture() && !d.capturing(shots) && d.shot(shots).is_none();
     let body = v_flex()
         .flex_1()
         .min_w_0()
@@ -262,27 +409,49 @@ fn card(
         )
         .child(
             h_flex()
+                .gap(px(6.))
                 .mt(px(8.))
-                .gap(px(5.))
-                .h(px(20.))
-                .px(px(8.))
-                .rounded_full()
-                .bg(if d.state == "idle" {
-                    gpui_kit::rgba(0x57c78b1c).into()
-                } else if matches!(d.state.as_str(), "busy" | "booting") {
-                    theme::alpha(theme::ACCENT, 0.12)
-                } else {
-                    theme::alpha(tone, 0.11)
-                })
-                .child(dot)
+                .whitespace_nowrap()
                 .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(color(tone))
-                        .child(label),
-                ),
+                    h_flex()
+                        .gap(px(5.))
+                        .h(px(20.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .bg(if d.state == "idle" {
+                            gpui_kit::rgba(0x57c78b1c).into()
+                        } else if matches!(d.state.as_str(), "busy" | "creating" | "booting") {
+                            theme::alpha(theme::ACCENT, 0.12)
+                        } else {
+                            theme::alpha(tone, 0.11)
+                        })
+                        .child(dot)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(tone))
+                                .child(label),
+                        ),
+                )
+                .when_some(d.proxy.as_deref(), |row, state| {
+                    let (text, tone) = match state {
+                        "connected" => ("代理已连接", theme::GREEN),
+                        "waiting" => ("代理待连接", theme::ACCENT_TEXT),
+                        _ => ("代理已关闭", theme::MUTED),
+                    };
+                    row.child(
+                        h_flex()
+                            .h(px(20.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .bg(theme::alpha(tone, 0.11))
+                            .text_size(px(11.5))
+                            .text_color(color(tone))
+                            .child(text),
+                    )
+                }),
         )
-        .when(d.state == "booting", |body| {
+        .when(matches!(d.state.as_str(), "creating" | "booting"), |body| {
             let fill = div().h_full().rounded_full().bg(color(theme::ACCENT));
             let fill = if let Some(percent) = d.progress {
                 fill.w(relative(percent.clamp(0., 100.) / 100.))
@@ -317,7 +486,13 @@ fn card(
                 .min_w_0()
                 .max_w_full()
                 .child(
-                    if let Some(run) = d.holder.as_ref().filter(|_| d.state == "busy") {
+                    if shot_failed {
+                        detail(if d.live_phone() {
+                            "请解锁设备后重试"
+                        } else {
+                            "截图失败，请重试"
+                        })
+                    } else if let Some(run) = d.holder.as_ref().filter(|_| d.state == "busy") {
                         let short = run.chars().take(8).collect::<String>();
                         let holder = format!(
                             "{} {short}",
@@ -348,7 +523,7 @@ fn card(
                     }
                     .line_height(px(18.)),
                 )
-                .when(d.state == "busy", |body| {
+                .when(d.state == "busy" && !shot_failed, |body| {
                     if let (Some(id), Some(title)) =
                         (d.source_conversation, d.source_title.as_ref())
                     {
@@ -383,6 +558,14 @@ fn card(
         .child(acts);
     h_flex()
         .id(format!("tl-device-{}", d.id))
+        .on_mouse_down(
+            gpui_kit::MouseButton::Right,
+            cx.listener(move |ws, _, w, cx| {
+                cx.stop_propagation();
+                ws.device_menu(&mouse, w, cx)
+            }),
+        )
+        .test_support()
         .w(px(width))
         .min_h(px(190.))
         .items_stretch()
@@ -406,16 +589,87 @@ fn card(
                 linear_color_stop(color(theme::LANE), 0.6),
             ))
         })
-        .child(phone(d))
+        .child(phone(d, shots, cx))
         .child(body)
         .into_any_element()
 }
+impl Page {
+    pub(crate) fn creating_simulator(&self) -> bool {
+        self.pending_simulator
+            .as_ref()
+            .is_some_and(|d| d.state == "creating")
+    }
+
+    fn begin_simulator(&mut self, args: &Value) -> bool {
+        let Some(mut d) = self
+            .overview
+            .candidates
+            .iter()
+            .find(|d| {
+                args["platform"] == d.platform
+                    && args["id"] == d.id
+                    && matches!(d.kind.as_str(), "image" | "simulator")
+            })
+            .cloned()
+        else {
+            self.device_message = Some("机型已变更，请重新选择".into());
+            return false;
+        };
+        // The selected template can itself be a registered, running device.
+        d.id = "pending-simulator".into();
+        d.state = "creating".into();
+        d.note = "正在创建模拟器".into();
+        d.progress = None;
+        d.preview = None;
+        self.pending_simulator = Some(d);
+        self.device_message = None;
+        true
+    }
+
+    fn simulator_created(&mut self, reply: &Value) {
+        let Some(d) = self.pending_simulator.as_mut() else {
+            return;
+        };
+        let payload = run_card::payload(&reply.to_string());
+        let Some(id) = payload
+            .as_ref()
+            .and_then(|v| v["id"].as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            self.pending_simulator = None;
+            self.device_message = Some("未收到模拟器编号，正在重新检测".into());
+            return;
+        };
+        d.id = id.to_owned();
+        d.state = "booting".into();
+        d.note = "正在启动系统".into();
+        self.last_created = Some(d.key());
+    }
+
+    pub(crate) fn reconcile_simulator(&mut self) {
+        if let Some(d) = self.pending_simulator.take()
+            && !self
+                .overview
+                .devices
+                .iter()
+                .any(|live| live.id == d.id && live.platform == d.platform)
+        {
+            self.device_message = Some("新模拟器尚未出现在设备列表，请重新检测".into());
+        }
+    }
+}
+
 pub(super) fn grid(page: &Page, width: f32, cx: &mut Context<Dashboard>) -> AnyElement {
     let data = &page.overview;
     let cols = ((width + 12.) / 280.).floor().max(1.);
     let tile = (width - 12. * (cols - 1.)) / cols;
     let mut grid = h_flex().w_full().items_stretch().flex_wrap().gap(px(12.));
-    for (index, d) in data.devices.iter().enumerate() {
+    for (index, d) in data
+        .devices
+        .iter()
+        .chain(&page.pending_simulator)
+        .enumerate()
+    {
         let mut resetting;
         let is_resetting = page
             .resetting_device
@@ -430,9 +684,16 @@ pub(super) fn grid(page: &Page, width: f32, cx: &mut Context<Dashboard>) -> AnyE
         } else {
             d
         };
-        let item = card(d, &data.reset, tile, is_resetting, cx);
+        let item = card(d, &page.shots, tile, is_resetting, cx);
         let wrap = div().w(px(tile)).min_w_0().child(item);
-        grid = grid.child(if cx.reduce_motion() {
+        // The new card replaces the add tile immediately, without the
+        // staggered entrance used when opening the entire device page.
+        let new_card = index == data.devices.len()
+            || page
+                .last_created
+                .as_ref()
+                .is_some_and(|(platform, id)| platform == &d.platform && id == &d.id);
+        grid = grid.child(if new_card || cx.reduce_motion() {
             wrap.into_any_element()
         } else {
             let delay = index.min(8) as f32 * 40.;
@@ -497,6 +758,67 @@ pub(super) fn grid(page: &Page, width: f32, cx: &mut Context<Dashboard>) -> AnyE
         .into_any_element()
 }
 impl Dashboard {
+    fn device_menu(&mut self, d: &Device, w: &mut Window, cx: &mut Context<Self>) {
+        let mut lines = vec![Line::Caption(model_name(d).into())];
+        let mut add = |label: &'static str, icon, op: &'static str| {
+            let d = d.clone();
+            if op == "reset" {
+                lines.push(Line::Rule);
+            }
+            lines.push(Line::Item(Item::new(label, icon, move |ws, w, cx| {
+                if op == "network" {
+                    let title = format!(
+                        "{} · {} · {}",
+                        model_name(&d),
+                        os(&d),
+                        if d.kind == "device" {
+                            "真机"
+                        } else {
+                            "模拟器"
+                        }
+                    );
+                    crate::network::open(
+                        ws,
+                        title,
+                        json!({"id":d.id,"platform":d.platform}),
+                        w,
+                        cx,
+                    );
+                } else if op == "refresh" {
+                    ws.capture_device((d.platform.clone(), d.id.clone()), w, cx);
+                } else {
+                    ws.fleet_select(op.into(), d.platform.clone(), d.id.clone(), w, cx);
+                }
+            })));
+        };
+        if d.state == "idle" {
+            add("安装应用…", Lucide::Download, "install");
+        }
+        if matches!(d.state.as_str(), "idle" | "busy") {
+            add("刷新截图", Lucide::RefreshCw, "refresh");
+        }
+        if d.state == "offline" {
+            add("重新检测", Lucide::RefreshCw, "probe");
+            if d.kind == "simulator" {
+                add("启动", Lucide::Play, "start");
+            }
+        }
+        add("网络采集…", Lucide::Server, "network");
+        if d.maintenance_allowed("reset") {
+            add("重置", Lucide::RefreshCw, "reset");
+        }
+        if d.maintenance_allowed("delete") {
+            add("删除模拟器", Lucide::Trash, "delete");
+        }
+        self.host.menu.open(
+            lines,
+            "设备操作",
+            None,
+            MenuPlace::Pointer(w.mouse_position()),
+            w,
+            cx,
+        );
+    }
     pub(crate) fn fleet_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = self
             .plugin_surface
@@ -620,6 +942,28 @@ impl Dashboard {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == "shot" {
+            let Some(page) = self
+                .plugin_surface
+                .open
+                .as_ref()
+                .and_then(|p| p.reports.as_ref())
+                .filter(|p| p.tab == 2)
+            else {
+                return;
+            };
+            let Some(d) = page.overview.devices.iter().find(|d| {
+                d.id == id && d.platform == platform && matches!(d.state.as_str(), "idle" | "busy")
+            }) else {
+                return;
+            };
+            if let Some(image) = d.shot(&page.shots) {
+                zoom_phone(model_name(d), image.clone(), w, cx);
+            } else {
+                self.capture_device((platform, id), w, cx);
+            }
+            return;
+        }
         if action == "probe" {
             self.refresh_fleet(w, cx);
             return;
@@ -630,21 +974,23 @@ impl Dashboard {
         let target = &page.target;
         let target = target.clone();
         let args = json!({"action":action,"platform":platform,"id":id});
-        if action == "reset" {
+        if matches!(action.as_str(), "reset" | "delete") {
             let Some(device) = page.reports.as_ref().and_then(|s| {
-                s.overview
-                    .devices
-                    .iter()
-                    .find(|d| d.platform == platform && d.id == id && d.can_reset)
+                s.overview.devices.iter().find(|d| {
+                    d.platform == platform && d.id == id && d.maintenance_allowed(&action)
+                })
             }) else {
                 return;
             };
-            let warning = page
-                .reports
-                .as_ref()
-                .map(|s| s.overview.reset.warning.clone())
-                .unwrap_or_default();
-            self.confirm_device_reset(target, args, device.name.clone(), warning, w, cx);
+            let warning = if action == "delete" {
+                "从本机删除这台模拟器及其所有应用、数据和登录状态。所有项目都会移除这台设备，无法撤销。".into()
+            } else {
+                page.reports
+                    .as_ref()
+                    .map(|s| s.overview.reset.warning.clone())
+                    .unwrap_or_default()
+            };
+            self.confirm_maintenance(target, args, model_name(device), warning, w, cx);
             return;
         }
         if action == "install" {
@@ -656,7 +1002,7 @@ impl Dashboard {
                     .iter()
                     .any(|p| p.id == platform && p.install_folders),
                 multiple: false,
-                prompt: Some("选择测试构建".into()),
+                prompt: Some("选择应用".into()),
             });
             cx.spawn_in(w, async move |ws, cx| {
                 if let Ok(Ok(Some(paths))) = pick.await
@@ -672,7 +1018,7 @@ impl Dashboard {
         }
         self.fleet_write(&target, args, w, cx);
     }
-    fn confirm_device_reset(
+    fn confirm_maintenance(
         &self,
         target: Target,
         args: Value,
@@ -681,39 +1027,19 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gpui_kit::component::{button::Button, dialog::DialogEntrance};
-        let focus = cx.focus_handle();
-        let panel = focus.clone();
-        let cancel = cx.focus_handle().tab_index(0);
-        let confirm = cx.focus_handle().tab_index(0);
         let owner = cx.entity().downgrade();
-        let reset = Rc::new(move |window: &mut Window, cx: &mut App| {
+        let (title, icon, label) = if args["action"] == "delete" {
+            (format!("删除 {name} 模拟器？"), Lucide::Trash, "删除模拟器")
+        } else {
+            (format!("重置 {name}？"), Lucide::RefreshCw, "重置")
+        };
+        let apply = Rc::new(move |window: &mut Window, cx: &mut App| {
             window.close_dialog(cx);
             let _ = owner.update(cx, |ws, cx| {
                 ws.fleet_write(&target, args.clone(), window, cx)
             });
         });
-        window.open_dialog(cx, move |dialog, window, _| {
-            let click = reset.clone();
-            let submit = reset.clone();
-            let (ok, back) = (confirm.clone(), cancel.clone());
-            dialog.centered().width(px(580.).min(window.viewport_size().width - px(24.)))
-                .entrance(DialogEntrance::Fade).close_button(false).rounded(px(16.)).p_0().bg(color(theme::DIALOG))
-                .on_ok(move |_, w, cx| {
-                    if ok.is_focused(w) { submit(w, cx); } else if back.is_focused(w) { w.close_dialog(cx); }
-                    false
-                }).child(v_flex().id("tl-reset-dialog").track_focus(&panel).on_key_down(dismiss_panel).gap(px(10.))
-                    .child(h_flex().gap(px(8.)).px(px(18.)).pt(px(18.)).font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::new(Lucide::RefreshCw).size(px(16.))).child(format!("重置 {name}？")))
-                    .child(detail(warning.clone()).mx(px(18.)).line_height(px(20.)))
-                    .child(h_flex().mx(px(18.)).items_start().px(px(11.)).py(px(9.)).gap(px(8.)).rounded(px(10.)).border_1().border_color(alpha(theme::ORANGE,0.25)).bg(alpha(theme::ORANGE,0.08))
-                        .child(Icon::new(Lucide::TriangleAlert).size(px(14.)).text_color(color(theme::ORANGE)))
-                        .child(detail("重置期间设备不能租用，排队的运行会等重置完成，通常 30 秒左右。")))
-                    .child(h_flex().justify_end().px(px(18.)).py(px(14.)).gap(px(8.)).border_t_1().border_color(color(theme::LINE_SOFT))
-                        .child(Button::new("tl-reset-cancel").outline().track_focus(&cancel).label("取消").on_click(|_, w,cx|w.close_dialog(cx)))
-                        .child(Button::new("tl-reset-confirm").outline().bg(alpha(theme::RED,0.14)).border_color(alpha(theme::RED,0.4)).text_color(color(theme::RED)).track_focus(&confirm).label("重置").on_click(move |_,w,cx|click(w,cx)))))
-        });
-        window.focus(&focus, cx);
+        confirmation(title, icon, label, warning, apply, window, cx);
     }
     fn fleet_write(
         &mut self,
@@ -732,11 +1058,31 @@ impl Dashboard {
         let Some(page) = open.reports.as_mut() else {
             return;
         };
-        if page.device_busy {
+        if page.device_busy || page.pending_simulator.is_some() {
+            w.push_notification("正在处理设备，请稍后再试", cx);
             return;
         }
-        page.device_busy = true;
-        if args["action"] == "reset" {
+        let creating = args["action"] == "create";
+        let deleting = args["action"] == "delete";
+        let resetting = args["action"] == "reset";
+        if deleting || resetting {
+            let Some(device) = page.overview.devices.iter().find(|d| {
+                args["platform"] == d.platform
+                    && args["id"] == d.id
+                    && d.maintenance_allowed(if deleting { "delete" } else { "reset" })
+            }) else {
+                return;
+            };
+            let key = device.key();
+            page.shots.loading.remove(&key);
+            page.shots.images.remove(&key);
+        }
+        if creating {
+            if !page.begin_simulator(&args) {
+                cx.notify();
+                return;
+            }
+        } else if resetting {
             page.resetting_device = args["platform"]
                 .as_str()
                 .zip(args["id"].as_str())
@@ -745,22 +1091,31 @@ impl Dashboard {
         } else {
             page.device_message = Some("正在处理设备…".into());
         }
+        page.device_busy = true;
         let slot = open.slot.clone();
         let target = target.clone();
         cx.notify();
         cx.spawn_in(w, async move |ws, cx| {
             let result = cx
                 .background_spawn(async move {
-                    target
-                        .call(
+                    if deleting {
+                        return target.call(
                             target
                                 .source
-                                .devices
+                                .delete_simulator
                                 .as_deref()
-                                .ok_or("插件未声明设备操作")?,
-                            args,
-                        )
-                        .map(|_| ())
+                                .ok_or("插件未声明删除模拟器")?,
+                            json!({"id":args["id"]}),
+                        );
+                    }
+                    target.call(
+                        target
+                            .source
+                            .devices
+                            .as_deref()
+                            .ok_or("插件未声明设备操作")?,
+                        args,
+                    )
                 })
                 .await;
             let _ = ws.update_in(cx, |ws, w, cx| {
@@ -776,17 +1131,235 @@ impl Dashboard {
                 page.device_busy = false;
                 page.resetting_device = None;
                 match result {
-                    Ok(()) => {
+                    Ok(reply) => {
                         page.device_message = None;
-                        ws.refresh_fleet(w, cx)
+                        if creating {
+                            page.simulator_created(&reply);
+                        } else if deleting {
+                            w.push_notification("已删除模拟器", cx);
+                        } else if resetting {
+                            w.push_notification("数据已清空，正在重新启动模拟器", cx);
+                        }
                     }
                     Err(e) => {
-                        page.device_message = Some(e);
-                        cx.notify()
+                        page.pending_simulator = None;
+                        page.device_message = Some(if creating {
+                            format!("新建模拟器未完成：{e}")
+                        } else {
+                            e
+                        });
                     }
+                }
+                // Boot can fail after registration. Reload even on a failed
+                // create so the user can start that device instead of duplicating it.
+                if page.report.is_none() && page.requested.is_none() {
+                    ws.refresh_fleet(w, cx);
+                } else {
+                    cx.notify();
                 }
             });
         })
         .detach();
     }
+}
+
+impl Dashboard {
+    pub(crate) fn capture_device(
+        &mut self,
+        key: DeviceKey,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.plugin_surface.open.as_mut() else {
+            return;
+        };
+        let Some(page) = open
+            .reports
+            .as_mut()
+            .filter(|p| p.tab == 2 && p.report.is_none())
+        else {
+            return;
+        };
+        let Some(device) = page
+            .overview
+            .devices
+            .iter()
+            .find(|d| d.can_capture() && d.key() == key)
+        else {
+            return;
+        };
+        if device.capturing(&page.shots) || page.resetting_device.as_ref() == Some(&key) {
+            return;
+        }
+        let physical = device.live_phone();
+        let Some(tool) = open.target.source.devices.clone() else {
+            return;
+        };
+        let target = open.target.clone();
+        let request = Arc::new(());
+        page.shots.loading.insert(key.clone(), request.clone());
+        let args = json!({"action":"preview","platform":key.0,"id":key.1});
+        cx.notify();
+        cx.spawn_in(w, async move |ws, cx| {
+            let image = cx
+                .background_spawn(async move {
+                    target
+                        .call(&tool, args)
+                        .ok()
+                        .and_then(|reply| decode_shot(reply, physical))
+                })
+                .await;
+            let _ = ws.update_in(cx, |ws, _, cx| {
+                ws.recheck_plugin_page(cx);
+                if let Some(page) = ws
+                    .plugin_surface
+                    .open
+                    .as_mut()
+                    .and_then(|o| o.reports.as_mut())
+                    .filter(|p| p.tab == 2 && p.report.is_none())
+                {
+                    page.shots.finish(key, &request, image);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn zoom_phone(name: String, image: Screenshot, w: &mut Window, cx: &mut Context<Dashboard>) {
+    use gpui_kit::component::{button::Button, dialog::DialogEntrance};
+    let Some((width, height)) = dimensions(&image.bytes) else {
+        return;
+    };
+    let focus = cx.focus_handle();
+    let panel = focus.clone();
+    let close = cx.focus_handle().tab_index(0);
+    w.open_dialog(cx, move |dialog, w, _| {
+        let size = w.viewport_size();
+        let scale = ((size.width - px(68.)) / px(width as f32))
+            .min((size.height - px(120.)) / px(height as f32))
+            .clamp(0.01, 1.);
+        let close_key = close.clone();
+        dialog
+            .centered()
+            .width(px(width as f32 * scale + 34.))
+            .close_button(false)
+            .entrance(DialogEntrance::FadeSlide)
+            .rounded(px(18.))
+            .p(px(16.))
+            .bg(color(theme::RAISED))
+            .on_ok(move |_, w, cx| {
+                if close_key.is_focused(w) {
+                    w.close_dialog(cx);
+                }
+                false
+            })
+            .child(
+                v_flex()
+                    .id("tl-shot-dialog")
+                    .test_support()
+                    .track_focus(&panel)
+                    .on_key_down(dismiss_panel)
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                Button::new("tl-shot-close")
+                                    .outline()
+                                    .small()
+                                    .track_focus(&close)
+                                    .label("关闭")
+                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                            ),
+                    )
+                    .child(
+                        gpui_kit::img(image.clone())
+                            .w_full()
+                            .h(px(height as f32 * scale))
+                            .rounded(px(9.))
+                            .object_fit(gpui_kit::ObjectFit::Contain),
+                    ),
+            )
+    });
+    w.focus(&focus, cx);
+}
+
+#[test]
+fn polling_never_captures_or_restores_a_disconnected_phone() {
+    let mut overview: Overview = serde_json::from_value(json!({"devices":[
+        {"platform":"ios","id":"phone","kind":"device","state":"idle","name":"A"},
+        {"platform":"ios","id":"sim","kind":"simulator","state":"idle","name":"B"},
+        {"platform":"android","id":"usb","kind":"device","state":"offline","name":"C"}
+    ]}))
+    .unwrap();
+    let mut shots = DeviceShots::default();
+    assert!(shots.refresh(&overview).is_empty());
+    shots.request_on_entry();
+    let key = overview.devices[0].key();
+    assert_eq!(shots.refresh(&overview), std::slice::from_ref(&key));
+    assert!(shots.refresh(&overview).is_empty());
+    let stale = Arc::new(());
+    shots.loading.insert(key.clone(), stale.clone());
+    overview.devices[0].state = "offline".into();
+    assert!(shots.refresh(&overview).is_empty());
+    assert!(shots.loading.is_empty());
+    let current = Arc::new(());
+    shots.loading.insert(key.clone(), current.clone());
+    shots.finish(key.clone(), &stale, None);
+    assert!(shots.loading.contains_key(&key));
+    shots.finish(key, &current, None);
+    assert!(shots.loading.is_empty());
+    assert!(decode_shot(json!({"preview":"bad-image"}), true).is_none());
+}
+
+#[test]
+fn black_phone_frame_offers_retry_and_dark_content_can_recover() {
+    let jpeg = |level: u8| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(80, 160, image::Rgb([level; 3]))
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        json!({"preview":STANDARD.encode(bytes.into_inner())})
+    };
+    assert!(decode_shot(jpeg(0), true).is_none());
+    assert!(decode_shot(jpeg(0), false).is_some());
+    assert!(decode_shot(jpeg(4), true).is_some());
+}
+
+#[test]
+fn manual_refresh_overrides_a_stale_simulator_snapshot_until_a_newer_capture() {
+    let mut overview: Overview = serde_json::from_value(json!({"devices":[
+        {"platform":"ios","id":"sim","kind":"simulator","state":"idle","name":"A","captured":10}
+    ]}))
+    .unwrap();
+    let mut shots = DeviceShots::default();
+    let key = overview.devices[0].key();
+    let frame = Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Jpeg,
+        vec![0xff, 0xd8],
+    ));
+    shots.images.insert(key.clone(), (20, Some(frame)));
+    shots.request_on_entry();
+    assert!(shots.refresh(&overview).is_empty());
+    assert!(overview.devices[0].shot(&shots).is_some());
+    let request = Arc::new(());
+    shots.loading.insert(key.clone(), request.clone());
+    assert!(overview.devices[0].shot(&shots).is_none());
+    shots.finish(key.clone(), &request, None);
+    assert!(overview.devices[0].shot(&shots).is_none());
+    overview.devices[0].captured = Some(u64::MAX);
+    shots.refresh(&overview);
+    assert!(!shots.images.contains_key(&key));
 }

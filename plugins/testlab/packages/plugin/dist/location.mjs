@@ -3,6 +3,10 @@ import { homedir } from 'node:os';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+// Dolina installs into immutable release directories. A development update
+// can keep the same manifest version, so compare the actual installation.
+export const installation = createHash('sha256').update(realpathSync(new URL('../',import.meta.url))).digest('hex');
+
 // Do not share project databases, team grants or a live socket across host
 // profiles. Explicit Test Lab roots remain authoritative for existing installs.
 function storageRoot() {
@@ -14,8 +18,9 @@ function storageRoot() {
 export function location(project = process.cwd(), data = storageRoot()) {
   const canonical = realpathSync(project);
   const hash = value => createHash('sha256').update(value).digest('hex');
-  const dir = join(resolve(data), hash(canonical));
-  return { project: canonical, dir, key: hash(dir) };
+  const root = resolve(data);
+  const dir = join(root, hash(canonical));
+  return { project: canonical, dir, shared: join(root, 'team-services'), key: hash(dir) };
 }
 export function endpoint(project, data) {
   const paths = location(project, data);
