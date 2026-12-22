@@ -1,5 +1,10 @@
 import { writeSync, readFileSync,statSync, realpathSync } from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { relative, isAbsolute } from 'node:path';
+
+const codeIndex=process.env.PW_TEST_SOURCE_TRANSFORM===fileURLToPath(new URL('./coverage.cjs',import.meta.url))
+  ?await import('./code-index.mjs').catch(()=>undefined):undefined;
 
 function evidence(attachment) {
   if (attachment.contentType !== 'application/vnd.dolina.testlab+json' ||
@@ -45,6 +50,9 @@ export default class Reporter {
   }
 
   onBegin(config, suite) {
+    if(codeIndex) {
+      try {this.hits=codeIndex.indexSuite(process.cwd()).hits;} catch {}
+    }
     this.root = config.rootDir;
     if (process.env.TESTLAB_SOURCE_RECEIPT) {
       const receipt=JSON.parse(process.env.TESTLAB_SOURCE_RECEIPT);
@@ -73,7 +81,9 @@ export default class Reporter {
     const phase=build ? 'building' : 'running';
     if (phase !== this.phase) {this.phase=phase;this.emit('run.phase',{phase,title:test.title});}
     if (build) return;
+    const count=test.annotations?.find(a=>a.type==='testlab.steps')?.description;
     this.emit('case.begin', { atMs:result.startTime.getTime(),caseId: test.id, project: test.parent.project()?.name,
+      ...(/^[1-9]\d{0,4}$/.test(count)&&Number(count)<=10000&&{plannedSteps:Number(count)}),
       deviceLabel: test.parent.project()?.metadata?.testlab?.deviceLabel,
       title: test.title, file: relative(this.root, test.location.file), line: test.location.line,
       attempt: result.retry, tags: test.tags });
@@ -124,7 +134,19 @@ export default class Reporter {
       const record = evidence(attachment);
       if (record) this.emit(record.kind, { caseId: test.id, attempt: result.retry, data: record.data });
     }
-    this.emit('case.end', { caseId: test.id, attempt: result.retry, result: result.status,
+    const keys=result.annotations?.find(a=>a.type==='_testlab.helpers')?.description?.split(',')??[];
+    const helpers=keys.slice(0,256).map(k=>this.hits?.get(k)).filter(Boolean);
+    const records=result.attachments.map(evidence).filter(Boolean);
+    const checks=records.filter(e=>e.kind==='check');
+    const restores=records.filter(e=>e.kind==='observe'&&e.data.kind==='restore');
+    const pending=new Map();
+    for(const {data:{label,value}} of restores){
+      const count=pending.get(label)??0;
+      pending.set(label,value==='pending'?count+1:value==='verified'&&count>0?count-1:NaN);
+    }
+    const proven=[...pending.values()].every(n=>n===0)&&!!checks.length&&checks.every(({data})=>Object.hasOwn(data,'actual')&&
+      Object.hasOwn(data,'expected')&&isDeepStrictEqual(data.actual,data.expected));
+    this.emit('case.end', { ...(helpers.length&&{helpers,proven,project:test.parent.project()?.name}), caseId: test.id, attempt: result.retry, result: result.status,
       outcome: test.outcome(), durationMs: result.duration, error: result.error?.message?.slice(0, 2048) });
   }
 

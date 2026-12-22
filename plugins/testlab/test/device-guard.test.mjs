@@ -64,6 +64,23 @@ test('iOS launch allows for a cold first snapshot and honors explicit deadlines'
   assert.ok(durations.at(-1)>40000);
 });
 
+test('iOS recovers a transient viewport after navigation without replaying actions',async t=>{
+  const viewport=()=>{throw Error('regular iOS snapshot presentation requires a valid viewport');};
+  const {device,calls,replace}=await phone(t,{nodes:[button]});
+  await device.tap('target');
+  replace(n=>n===1?viewport():{nodes:[button]});
+  assert.equal((await device.state('target')).status,'ready');
+  assert.equal(calls.filter(c=>c.kind==='tap').length,1);
+  const reads=calls.filter(c=>c.kind==='snapshot');
+  assert.equal(reads.length,3);
+  assert.equal(reads[1].signal,reads[2].signal);
+  replace(viewport);
+  await assert.rejects(device.waitFor('target',{timeoutMs:60}),/WAIT_TIMEOUT/);
+  replace(()=>{throw Error('driver unavailable');});
+  await assert.rejects(device.page(),/driver unavailable/);
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,5);
+});
+
 test('disabled iOS controls remain visible even when not hittable, with explicit occlusion taking precedence',async t=>{
   const disabled={...button,enabled:false,hittable:false};
   const {device,calls,replace}=await phone(t,{nodes:[disabled]});
@@ -266,8 +283,9 @@ const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>(
 })};
 test('write',async({lab},info)=>{
   const device=await openDevice({sdk,platform:'ios',app:'sample.app'});
-  let value=5, writes=0;
-  const plan={device,account:async()=>'sample-account',label:'fixture',capture:async()=>value,
+  let value=5, writes=0, reads=0, visits=0;
+  const plan={device,currentAccount:async()=>++reads===1?undefined:'sample-account',
+    account:async()=>{visits++;return 'sample-account';},label:'fixture',capture:async()=>value,
     restore:async baseline=>{value=baseline;}, verify:async baseline=>value===baseline};
   try{
     await lab.state('ready',device,'target');
@@ -277,6 +295,8 @@ test('write',async({lab},info)=>{
     assert.equal(value,5);
     await assert.rejects(lab.withTestData(plan,async()=>{writes++;}),/WRITE_NOT_AUTHORIZED/);
     assert.equal(writes,1);
+    assert.equal(reads,6);
+    assert.equal(visits,1);
     const evidence=info.attachments.map(item=>item.body?.toString()).join('');
     assert.match(evidence,/verified/);
     assert.match(evidence,/ready/);
@@ -431,4 +451,176 @@ test('only orphaned Test Lab sessions are reclaimed when a device is held',async
   assert.equal(calls[0][1],session);
   assert.equal(dir.endsWith('tl-held'),true);
   await assert.rejects(real(state));
+});
+
+test('authorized recovery only cleans original Android test data and unlocks after a fresh read', {timeout:45000}, async t=>{
+  const {dir,guard,params}=await guardFor(t);
+  setRun(t,guard.path);
+  const android=await phone(t,{nodes:[button]},{platform:'android',serial:'tablet'});
+  const initial=await claimTestData(android.device,accountTag,0);
+  await initial.begin();
+  await initial.finish(false);
+  await guard.close();
+  const scope={projects:['android'],accountTag,recoverRunId:runId};
+  const nextId='aa28576c-90fb-4657-840c-42d63d642ec0';
+  const reserve=(input=scope,changes={})=>createWriteGuard({...params,runId:nextId,
+    writeScope:validateWriteScope(input,input.projects),...changes});
+  for(const invalid of [{...scope,verifyRunId:runId},{...scope,projects},{...scope,recoverRunId:'bad'}])
+    assert.throws(()=>validateWriteScope(invalid,projects),/WRITE_SCOPE_INVALID/);
+  for(const wrong of [{...scope,recoverRunId:nextId},{...scope,projects:['ios']},{...scope,accountTag:testAccountTag('other')}])
+    await assert.rejects(reserve(wrong),/RECOVERY_MISMATCH/);
+  await assert.rejects(reserve(scope,{environment:'other'}),/RECOVERY_MISMATCH/);
+  await assert.rejects(reserve(scope,{targets:{...targets,TESTLAB_ANDROID_APP_ID:'other'}}),/RECOVERY_MISMATCH/);
+  await cp(join(plugin,'templates/project/kit'),join(dir,'kit'),{recursive:true});
+  await symlink(resolve('node_modules'),join(dir,'node_modules'));
+  await writeFile(join(dir,'playwright.config.ts'),"export default {workers:1,timeout:10000}");
+  await writeFile(join(dir,'recover.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    import assert from 'node:assert/strict';
+    test('cleanup',async({lab},info)=>{
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}}})};
+      const device=await openDevice({sdk,platform:'android',app:'sample.app'});
+      let deletes=0,reads=0,identity='sample-account';
+      const mode=process.env.SCENARIO;
+      let remaining=mode==='clean'?0:1;
+      const plan={device,account:async()=>identity,label:'fixture',
+        verify:async()=>{
+          reads++;
+          if(mode==='unreadable')throw Error('offline');
+          return remaining===0;
+        },
+        owns:async()=>{if(mode==='switched')identity='other';return mode!=='unrelated';},
+        restore:async()=>{
+          deletes++;
+          if(mode!=='stale')remaining=0;
+          if(mode==='timeout')throw Error('reply lost');
+        }};
+      try {
+        await assert.rejects(lab.verifyTestData(plan),/NOT_AUTHORIZED/);
+        await assert.rejects(lab.withTestData({...plan,capture:async()=>1},async()=>assert.fail()),/NOT_AUTHORIZED/);
+        if(['clean','timeout','ok'].includes(mode))await lab.recoverTestData(plan);
+        else await assert.rejects(lab.recoverTestData(plan),/恢复未确认|offline|WRITE_ACCOUNT/);
+        assert.equal(deletes,['stale','timeout','ok'].includes(mode)?1:0);
+        assert.equal(reads,1+deletes);
+        await assert.rejects(lab.recoverTestData(plan),/NOT_AUTHORIZED/);
+        assert.doesNotMatch(info.attachments.map(a=>a.body?.toString()).join(''),/sample-account/);
+      }finally{await device.close();}
+    });`);
+  const ordinary={projects:['android'],accountTag};
+  for(const scenario of ['unrelated','unreadable','switched','stale','ok','clean','timeout']){
+    const recovery=await reserve();
+    try {
+      const result=await promisify(execFile)(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--reporter=line'],{
+        cwd:dir,env:{...process.env,TESTLAB_RUN_ID:nextId,TESTLAB_WRITE_SOCKET:recovery.path,SCENARIO:scenario}
+      }).catch(error=>{throw Error(error.stdout+' '+error.stderr);});
+      assert.match(result.stdout,/1 passed/);
+      assert.equal(recovery.blocked(),!['clean','timeout','ok'].includes(scenario));
+    }finally{await recovery.close();}
+    if(!['clean','timeout','ok'].includes(scenario)){
+      await assert.rejects(reserve(ordinary),/RECOVERY_REQUIRED/);
+      continue;
+    }
+    await assert.rejects(reserve(),/RECOVERY_MISMATCH/);
+    const fresh=await reserve(ordinary,{runId});
+    try{
+      if(scenario!=='timeout'){
+        const active=await claimTestData(android.device,accountTag,0);
+        await active.begin();
+        await active.finish(false);
+      }
+    } finally {await fresh.close();}
+  }
+});
+
+test('account and data locks survive an interrupted peer without freezing independent writes',async t=>{
+  const {assignAccounts,independentWrites,reserveApi}=await import(pathToFileURL(plugin+'/dist/write-guard.mjs'));
+  const dir=await mkdtemp(join(tmpdir(),'tl-multiple-'));
+  const accountTags={ios:accountTag,android:testAccountTag('other')};
+  const dataTags={ios:testAccountTag('one'),android:testAccountTag('two')};
+  const shared={ios:dataTags.ios,android:dataTags.ios};
+  const reserve=(scope,id=runId)=>createWriteGuard({runId:id,dir,storageRoot:dir,environment,targets,
+    writeScope:validateWriteScope(scope,scope.projects)});
+  const pair={projects,accountTags,dataTags};
+  for(const invalid of [{...pair,accountTag},{...pair,accountTags:{ios:accountTag}},
+    {...pair,dataTags:{android:'bad'}},{...pair,verifyRunId:runId}])
+    assert.throws(()=>validateWriteScope(invalid,projects),/WRITE_SCOPE_INVALID/);
+  assert.equal(independentWrites(validateWriteScope(pair,projects)),true);
+  assert.equal(independentWrites(validateWriteScope({...pair,dataTags:shared},projects)),false);
+  const guard=await reserve(pair);
+  assert.throws(()=>reserveApi(dir,{accountTag}),/WRITE_ACCOUNT_BUSY/);
+  assert.throws(()=>reserveApi(dir,{dataTag:dataTags.android}),/WRITE_ACCOUNT_BUSY/);
+  const release=reserveApi(dir,{accountTag:testAccountTag('third')});
+  release();
+  t.after(async()=>{await guard.close();await rm(dir,{recursive:true,force:true});});
+  setRun(t,guard.path);
+  const ios=await phone(t,{nodes:[button]});
+  const android=await phone(t,{nodes:[button]},{platform:'android',serial:'tablet'});
+  await assert.rejects(claimTestData(ios.device,accountTags.android,0),/NOT_AUTHORIZED/);
+  const a=await claimTestData(ios.device,accountTags.ios,0);
+  const b=await claimTestData(android.device,accountTags.android,0);
+  await Promise.all([a.begin(),b.begin()]);
+  await a.finish(false);
+  await b.finish(true);
+  assert.deepEqual(guard.failures(),[{platform:'ios',pending:runId}]);
+  await guard.close();
+  const pool=projects.map(name=>({name,accountTag:accountTags[name],dataTag:dataTags[name]}));
+  const selected=assignAccounts(dir,{projects,accountPool:projects},pool);
+  assert.deepEqual(selected.aliases,{ios:'android',android:'android'});
+  const next=await reserve(pair);
+  assert.deepEqual(next.unavailable,['ios']);
+  await next.close();
+  const one={projects:['android'],accountTag:accountTags.android,dataTags:{android:dataTags.ios}};
+  await assert.rejects(reserve(one),/WRITE_RECOVERY_REQUIRED/);
+  const recover={projects:['ios'],accountTag,dataTags:{ios:dataTags.ios},recoverRunId:runId};
+  await assert.rejects(reserve({...recover,dataTags:{ios:dataTags.android}}),/WRITE_RECOVERY_MISMATCH/);
+  const verify=await reserve(recover);
+  try {
+    process.env.TESTLAB_WRITE_SOCKET=verify.path;
+    const claim=await claimTestData(ios.device,accountTag,0,'recover');
+    await claim.begin();await claim.finish(true);
+    assert.deepEqual(verify.failures(),[]);
+  } finally {await verify.close();}
+  const clean=await reserve(one);
+  await clean.close();
+});
+
+test('reuse a settled page, navigate only once and stop on a known alternate state',async t=>{
+  const {stateIn}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
+  const loaded={nodes:[button,{...button,index:9,identifier:'action',ref:'action'},
+    {...button,index:10,identifier:'action',ref:'other',rect:{...button.rect,y:250}}]};
+  const {device,calls,replace}=await phone(t,loaded);
+  const ready=tree=>stateIn(tree,'target').status==='ready';
+  const from=tree=>stateIn(tree,'initial').status==='ready';
+  const initial={nodes:[{...button,identifier:'initial'}]};
+  let actions=0;
+  const route={from,navigate:async()=>{actions++;replace(loaded);},timeoutMs:500,intervalMs:10};
+  assert.equal(await device.ensurePage(ready,route),loaded);
+  assert.equal(actions,0);
+  assert.equal(calls.filter(v=>v.kind==='snapshot').length,1);
+  await device.tap({strategy:'id',value:'action',sameRowAs:'target'});
+  assert.equal(calls.filter(c=>c.kind==='tap').at(-1).ref,'@action');
+  replace(i=>i===1?{...initial,postGestureOutcome:'loading'}:initial);
+  assert.equal(await device.ensurePage(ready,route),loaded);
+  assert.equal(actions,1);
+  replace({...initial,nodes:[...initial.nodes,{...button,identifier:'blocked'}]});
+  await assert.rejects(device.ensurePage(ready,{...route,stopWhen:t=>stateIn(t,'blocked').status==='ready'}),/WAIT_BLOCKED/);
+  assert.equal(actions,1);
+  replace({...loaded,nodes:[...loaded.nodes,{...button,index:11}]});
+  await assert.rejects(device.tap({strategy:'id',value:'action',sameRowAs:'target'}),/AMBIGUOUS/);
+});
+
+test('write preflight does not consume the lease and distinguishes mode, identity and expiration',async t=>{
+  const {preflightTestData}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
+  const {guard}=await guardFor(t);
+  setRun(t,guard.path);
+  const {device}=await phone(t,{nodes:[button]});
+  await assert.rejects(preflightTestData(device,0,'recover'),/WRITE_TARGET/);
+  await preflightTestData(device,0);
+  await assert.rejects(claimTestData(device,testAccountTag('different'),0),/WRITE_ACCOUNT/);
+  const claim=await claimTestData(device,accountTag,0);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  t.mock.timers.tick(301000);
+  await assert.rejects(claim.begin(),/WRITE_SCOPE_EXPIRED/);
+  assert.equal(guard.pendingRun(),undefined);
 });

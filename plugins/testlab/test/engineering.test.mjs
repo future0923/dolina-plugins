@@ -229,7 +229,8 @@ test('failed preparation offers diagnostic evidence before any installation prob
   assert.equal(result.installationProbe.name,'app_check');
   assert.match(result.recommendation,/锁文件一致/);
   assert.match(result.recommendation,/签名身份/);
-  assert.match(result.recommendation,/询问/);
+  assert.match(result.recommendation,/切换设备、构建和安装沿用已有授权，缺少授权才问/);
+  assert.doesNotMatch(result.recommendation,/安装依赖须确认|构建安装另需授权/);
   await assert.rejects(preparationStatus(service,{id:'qa'},'b'),/当前对话/);
 });
 
@@ -311,6 +312,6 @@ test('next probe separates unregistered, disconnected, unknown, missing and inst
   assert.match(probeNext([]),/尚无已登记/);
   assert.match(probeNext([{state:'offline'}]),/解锁/);
   assert.match(probeNext([{state:'unknown'}]),/不能假定/);
-  assert.match(probeNext([{state:'missing'}]),/另行同意/);
+  assert.match(probeNext([{state:'missing'}]),/真机安装沿用已有授权，未授权才问/);
   assert.match(probeNext([{state:'missing'},{state:'installed'}]),/snapshot/);
 });

@@ -108,20 +108,20 @@ export async function appCheck(service,{platform,app,device},owner) {
 }
 
 export function probeNext(devices) {
-  if(!devices.length)return '尚无已登记设备。先用 device_list 核实在线目标，真机须经用户选择。';
-  if(devices.some(d=>d.state==='installed'))return '指定版本先核对构建回执。真机需用户选定。用 explore_start 启动已装应用，再用 explore_act 的 snapshot 验证页面。';
+  if(!devices.length)return '尚无已登记设备。先用 device_list 核实在线目标，沿用用户已选真机，未选定才问。';
+  if(devices.some(d=>d.state==='installed'))return '指定版本先核对构建回执。沿用用户已选真机，未选定才问。用 explore_start 启动已装应用，再用 explore_act 的 snapshot 验证页面。';
   if(devices.some(d=>d.state==='busy'))return '设备正被占用。先结束自己的探索或等待当前运行释放，不要重复启动。';
   if(devices.some(d=>d.state==='unauthorized'))return '设备尚未授权。请在设备上核对并允许本机连接后再检查。';
   if(devices.every(d=>d.state==='offline'))return '先用 device_list 核实设备连接、解锁和模拟器启动状态，恢复后再查安装情况。';
   if(devices.some(d=>d.state==='unknown'))return '安装状态未知，先检查设备授权、工具和错误证据，不能假定应用缺失。';
-  return '未找到目标应用。核对应用标识、构建诊断和可用替代设备。真机安装需另行同意，暂不运行依赖该应用的用例。';
+  return '未找到目标应用。核对应用标识、构建诊断和可用替代设备。真机安装沿用已有授权，未授权才问。验证安装后再运行依赖该应用的用例。';
 }
 export async function requireInstalled(found,app,probe=probeApp) {
   const observed=await probe(found,app);
   const state=observed?.state??observed;
   if(state==='installed')return observed;
   if(state==='unauthorized')throw Error('DEVICE_UNAUTHORIZED · 设备尚未授权，请在设备上允许本机连接');
-  if(state==='missing')throw Error('APP_NOT_INSTALLED · 目标应用未安装，请核对应用标识和设备，检查构建诊断或选择已装应用的设备。真机安装需另行确认');
+  if(state==='missing')throw Error('APP_NOT_INSTALLED · 目标应用未安装，请核对应用标识和设备，检查构建诊断或选择已装应用的设备。真机安装沿用已有授权，未授权才问');
   if(state==='offline')throw Error('DEVICE_OFFLINE · 请检查设备连接、启动及解锁状态');
   throw Error('APP_CHECK_FAILED · 无法确认安装状态，请核对设备授权与平台工具');
 }
@@ -146,8 +146,8 @@ export function readiness(service,{environments,agentDevice,runner,knownIssues,v
     return {gaps,routes,registered:{physical,virtual},live:'unchecked',
       ...(ios&&{mac:{buildCandidate:buildNotes.some(n=>n.evidence?.targets?.designedForMobile===true),
         mobileRunnerSupported:false}}),
-      next:conflict?'先验证历史架构冲突是否仍存在。可优先询问是否用已装应用的真机，安装另需同意。':
-        '先查在线状态和安装情况。真机须经选择，启动后用 explore_act 的 snapshot 核实目标页面。'};
+      next:conflict?'先验证历史架构冲突是否仍存在。核对已获授权的真机和已装应用，只问尚未授权的切换或安装。':
+        '先查在线状态和安装情况。沿用用户已选真机，启动后用 explore_act 的 snapshot 核实目标页面。'};
   };
   const accounts=environments.accounts??[];
   return {

@@ -30,7 +30,12 @@ try {
       throw Error('Invalid plugin file: '+name);
     const to = join(dest,name);
     mkdirSync(dirname(to),{recursive:true});
-    if (name === 'dist/mysql-driver.mjs') {
+    if (name === 'dist/code-index.mjs') {
+      const bundle=execFileSync(process.execPath,[join(workspace,'script/bundle-driver.mjs'),'index'],{maxBuffer:8*1024*1024});
+      writeFileSync(to,bundle,{flag:'wx'});
+      const index=await import(pathToFileURL(to));
+      if(typeof index.lookup!=='function'||typeof index.extract!=='function')throw Error('Test Lab 缺少代码索引');
+    } else if (name === 'dist/mysql-driver.mjs') {
       const bundle = execFileSync(process.execPath, [join(workspace,'script/bundle-driver.mjs')], {maxBuffer:8*1024*1024});
       writeFileSync(to,bundle,{flag:'wx'});
       const driver = await import(pathToFileURL(to));

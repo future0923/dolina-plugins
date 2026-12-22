@@ -100,6 +100,8 @@ export async function dispatchJob(service,operation,params) {
   }
   if (operation==='result') {
     const report=service.report(handle);
+    if(report.run.archived)return {handle,state:row.state,report:handle,counts:report.counts,
+      summary:report.summary.passed+' 通过 · '+report.summary.failed+' 失败 · 详细记录已清理'};
     const results=report.run.projects.map(platform=>{
       const cases=report.cases.filter(item=>item.project===platform);
       return platform+' '+cases.filter(item=>item.result==='passed').length+'/'+cases.length;

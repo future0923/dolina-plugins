@@ -26,7 +26,8 @@ type Screenshot = Arc<gpui_kit::Image>;
 
 #[derive(Default)]
 pub(crate) struct DeviceShots {
-    pending: bool,
+    on_entry: bool,
+    registered: HashSet<DeviceKey>,
     loading: HashMap<DeviceKey, Arc<()>>,
     images: HashMap<DeviceKey, (u64, Option<Screenshot>)>,
 }
@@ -43,11 +44,11 @@ impl DeviceShots {
     }
 
     pub(crate) fn request_on_entry(&mut self) {
-        self.pending = true;
+        self.on_entry = true;
     }
 
-    // Only an explicit visit arms a capture. Subsequent inventory polls
-    // can remove a stale image, never initiate a new physical screenshot.
+    // Consume explicit visits and successful registrations once. Inventory
+    // polling alone must never initiate a physical screenshot.
     pub(crate) fn refresh(&mut self, overview: &Overview) -> Vec<DeviceKey> {
         let online = overview
             .devices
@@ -63,14 +64,14 @@ impl DeviceShots {
                 .is_some_and(|d| d.live_phone() || d.captured.is_none_or(|t| t < *at))
         });
         self.loading.retain(|key, _| online.contains_key(key));
-        if std::mem::take(&mut self.pending) {
-            online
-                .into_iter()
-                .filter_map(|(key, d)| d.live_phone().then_some(key))
-                .collect()
-        } else {
-            Vec::new()
-        }
+        let on_entry = std::mem::take(&mut self.on_entry);
+        let registered = std::mem::take(&mut self.registered);
+        online
+            .into_iter()
+            .filter_map(|(key, d)| {
+                (d.live_phone() && (on_entry || registered.contains(&key))).then_some(key)
+            })
+            .collect()
     }
 
     fn finish(&mut self, key: DeviceKey, request: &Arc<()>, image: Option<Screenshot>) {
@@ -90,14 +91,15 @@ impl Device {
         (self.platform.clone(), self.id.clone())
     }
     fn maintenance_allowed(&self, action: &str) -> bool {
-        self.kind == "simulator"
-            && self.platform == "ios"
-            && matches!(self.state.as_str(), "idle" | "offline")
-            && match action {
-                "reset" => self.can_reset,
-                "delete" => self.can_delete,
-                _ => false,
-            }
+        if !matches!(self.state.as_str(), "idle" | "offline") {
+            return false;
+        }
+        match (self.kind.as_str(), self.platform.as_str(), action) {
+            ("device", "android" | "ios", "unregister") => true,
+            ("simulator", "ios", "reset") => self.can_reset,
+            ("simulator", "ios", "delete") => self.can_delete,
+            _ => false,
+        }
     }
     fn can_capture(&self) -> bool {
         matches!(self.state.as_str(), "idle" | "busy")
@@ -106,7 +108,9 @@ impl Device {
         self.kind == "device" && self.can_capture()
     }
     fn capturing(&self, shots: &DeviceShots) -> bool {
-        shots.loading.contains_key(&self.key()) || (shots.pending && self.live_phone())
+        let key = self.key();
+        shots.loading.contains_key(&key)
+            || (self.live_phone() && (shots.on_entry || shots.registered.contains(&key)))
     }
     fn shot<'a>(&'a self, shots: &'a DeviceShots) -> Option<&'a Screenshot> {
         if self.capturing(shots) || !self.can_capture() {
@@ -762,7 +766,7 @@ impl Dashboard {
         let mut lines = vec![Line::Caption(model_name(d).into())];
         let mut add = |label: &'static str, icon, op: &'static str| {
             let d = d.clone();
-            if op == "reset" {
+            if matches!(op, "reset" | "unregister") {
                 lines.push(Line::Rule);
             }
             lines.push(Line::Item(Item::new(label, icon, move |ws, w, cx| {
@@ -804,6 +808,9 @@ impl Dashboard {
             }
         }
         add("网络采集…", Lucide::Server, "network");
+        if d.maintenance_allowed("unregister") {
+            add("移除真机", Lucide::Trash, "unregister");
+        }
         if d.maintenance_allowed("reset") {
             add("重置", Lucide::RefreshCw, "reset");
         }
@@ -974,7 +981,7 @@ impl Dashboard {
         let target = &page.target;
         let target = target.clone();
         let args = json!({"action":action,"platform":platform,"id":id});
-        if matches!(action.as_str(), "reset" | "delete") {
+        if matches!(action.as_str(), "reset" | "delete" | "unregister") {
             let Some(device) = page.reports.as_ref().and_then(|s| {
                 s.overview.devices.iter().find(|d| {
                     d.platform == platform && d.id == id && d.maintenance_allowed(&action)
@@ -982,7 +989,9 @@ impl Dashboard {
             }) else {
                 return;
             };
-            let warning = if action == "delete" {
+            let warning = if action == "unregister" {
+                "仅从当前项目移除这台真机，保留手机上的应用、数据和历史测试报告。其他项目不受影响，之后可重新登记。".into()
+            } else if action == "delete" {
                 "从本机删除这台模拟器及其所有应用、数据和登录状态。所有项目都会移除这台设备，无法撤销。".into()
             } else {
                 page.reports
@@ -1028,7 +1037,9 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) {
         let owner = cx.entity().downgrade();
-        let (title, icon, label) = if args["action"] == "delete" {
+        let (title, icon, label) = if args["action"] == "unregister" {
+            (format!("移除真机 {name}？"), Lucide::Trash, "移除真机")
+        } else if args["action"] == "delete" {
             (format!("删除 {name} 模拟器？"), Lucide::Trash, "删除模拟器")
         } else {
             (format!("重置 {name}？"), Lucide::RefreshCw, "重置")
@@ -1063,17 +1074,27 @@ impl Dashboard {
             return;
         }
         let creating = args["action"] == "create";
+        let registering = if args["action"] == "register" {
+            args["platform"]
+                .as_str()
+                .zip(args["id"].as_str())
+                .map(|(platform, id)| (platform.to_owned(), id.to_owned()))
+        } else {
+            None
+        };
         let deleting = args["action"] == "delete";
         let resetting = args["action"] == "reset";
-        if deleting || resetting {
+        let removing = args["action"] == "unregister";
+        if deleting || resetting || removing {
             let Some(device) = page.overview.devices.iter().find(|d| {
                 args["platform"] == d.platform
                     && args["id"] == d.id
-                    && d.maintenance_allowed(if deleting { "delete" } else { "reset" })
+                    && d.maintenance_allowed(args["action"].as_str().unwrap_or_default())
             }) else {
                 return;
             };
             let key = device.key();
+            page.shots.registered.remove(&key);
             page.shots.loading.remove(&key);
             page.shots.images.remove(&key);
         }
@@ -1098,6 +1119,12 @@ impl Dashboard {
         cx.spawn_in(w, async move |ws, cx| {
             let result = cx
                 .background_spawn(async move {
+                    if removing {
+                        return target.call(
+                            target.source.unregister_phone.as_deref().ok_or("插件未声明移除真机")?,
+                            json!({"platform":args["platform"],"id":args["id"]}),
+                        );
+                    }
                     if deleting {
                         return target.call(
                             target
@@ -1135,6 +1162,12 @@ impl Dashboard {
                         page.device_message = None;
                         if creating {
                             page.simulator_created(&reply);
+                        } else if let Some(key) = registering
+                            && page.tab == 2 && page.report.is_none() && page.requested.is_none()
+                        {
+                            page.shots.registered.insert(key);
+                        } else if removing {
+                            w.push_notification("已从当前项目移除真机", cx);
                         } else if deleting {
                             w.push_notification("已删除模拟器", cx);
                         } else if resetting {

@@ -1,11 +1,12 @@
-import {beginCapture,endCapture,correlate} from './network.mjs';
+import {opened,policy,kept,archived} from './storage.mjs';
+import {preflight as networkPreflight,beginCapture,endCapture,correlate} from './network.mjs';
 import {selectCase} from './catalog.mjs';
 import {assessRun,runTitle,workflow} from './workflow.mjs';
 import {mkdtempSync, renameSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {rememberBuild,toolchain} from './build-history.mjs';
 import {mysqlStatus} from './mysql-team.mjs';
-import {accountFor} from './http.mjs';
+import {accountFor,accountPool} from './http.mjs';
 import {openTeam} from './team.mjs';
 import {mutation, lockLegacy, openLegacy} from './writer.mjs';
 import {configNames, targetRef, platformRepository, inspectProject, platformLabels, selectedRepository, resolveSource, testsDirectory} from './source-config.mjs';
@@ -22,7 +23,7 @@ import {lockDevice,syncSimulators} from './device-lock.mjs';
 import {outcome} from './outcomes.mjs';
 import {deviceEnv,targetOptions,catalogTargets,bindTargets,clearTargetEnv,preflightTargets,prepareScreen,targetReport,retryScope} from './run-targets.mjs';
 import {probeSnapshot} from './ios-driver.mjs';
-import {validateWriteScope,createWriteGuard} from './write-guard.mjs';
+import {validateWriteScope,createWriteGuard,independentWrites,assignAccounts,reserveApi} from './write-guard.mjs';
 import {exploring} from './explore.mjs';
 import { location } from './location.mjs';
 import { basename, dirname, join, sep } from 'node:path';
@@ -34,13 +35,36 @@ import { fileURLToPath } from 'node:url';
 
 const reporter = fileURLToPath(new URL('./reporter.mjs', import.meta.url));
 const terminal = new Set(['passed', 'failed', 'cancelled', 'interrupted', 'error']);
-function startReceipt(runId, state, deduplicated, purpose) {
+function startReceipt(runId, state, deduplicated, purpose, series) {
   const nextForResult = terminal.has(state)
     ? {name:'run_report', arguments:{runId}}
     : {name:'run_status', arguments:{runId, waitFor:'completion'}};
-  return {runId, state, deduplicated, purpose, nextForResult};
+  return {runId, state, deduplicated, purpose, ...(series&&{series}), nextForResult};
 }
 const format = value => JSON.stringify(value);
+// A custom project may omit workers or enable fullyParallel. Apply the cap
+// in Playwright itself, without modifying the user's config or test directory.
+function cappedConfig(cwd,config,output,selectedProjects) {
+  mkdirSync(output,{recursive:true,mode:0o700});
+  const file=join(output,'mobile.config.mjs');
+  writeFileSync(file,`
+    import exported from ${JSON.stringify(pathToFileURL(join(cwd,config)).href)};
+    import {resolve} from 'node:path';
+    const root=${JSON.stringify(cwd)};
+    const base=exported.default??exported;
+    const paths=entry=>Object.fromEntries(['testDir','snapshotDir','tsconfig']
+      .filter(key=>entry[key]).map(key=>[key,resolve(root,entry[key])]));
+    const projects=base.projects.map(project=>({...project,...paths(project),workers:1}));
+    for(const name of ${JSON.stringify(selectedProjects)}) {
+      const selected=projects.filter(p=>p.name===name);
+      if(selected.length!==1||selected[0].dependencies?.length||selected[0].teardown)
+        throw Error('并行需要独立的项目，存在依赖时请传 independentDevices:false');
+    }
+    export default {...base,testDir:root,...paths(base),projects};
+  `,{flag:'wx',mode:0o600});
+  return file;
+}
+
 function signalGroup(pid, signal) {
   try { process.kill(-pid,signal); }
   catch (error) { if (error.code !== 'ESRCH') throw error; }
@@ -50,13 +74,14 @@ function alive(pid) {
 }
 
 // Keep the live projection small. A report contains the complete trace and evidence;
-// the running card only needs the current business step and its rule, if known.
+// keep one status per step independently of the bounded title and image buffers.
 function projectLiveCase(snapshot, event) {
   const {kind, caseId, attempt=0, stepId} = event;
   if (kind === 'case.begin') {
     const {title, project, deviceLabel, file='', line=0} = event;
-    snapshot.cases.set(caseId, {caseId,title,project,deviceLabel,file,line,attempts:[]});
-    snapshot.active.set(caseId, {attempt, steps:new Map()});
+    snapshot.cases.set(caseId, {caseId,title,project,deviceLabel,file,line,attempts:[],stepStates:[],
+      ...(Number.isSafeInteger(event.plannedSteps)&&event.plannedSteps>0&&{plannedSteps:event.plannedSteps})});
+    snapshot.active.set(caseId, {attempt, steps:new Map(), attachments:new Set()});
     return;
   }
   const active = snapshot.active.get(caseId);
@@ -68,11 +93,47 @@ function projectLiveCase(snapshot, event) {
     snapshot.active.delete(caseId);
     return;
   }
+  if(kind==='artifact'&&['image/jpeg','image/png'].includes(event.contentType)){
+    const owner=active.steps.get(stepId);
+    const frames=item.frames??=[];
+    frames.push({stepId,id:event.artifactId,name:event.name,contentType:event.contentType,bytes:event.bytes,purged:false,
+      title:owner?.title??item.lastStep??item.title});
+    if(frames.length>100)frames.shift();
+    return;
+  }
   if (kind === 'step.begin') {
     const {category,semantic,title} = event;
-    if (!(semantic ? ['business','assertion'].includes(semantic) : category==='test.step')) return;
-    active.steps.set(stepId, {stepId,title,category,semantic});
+    if (!(semantic ? ['business','assertion'].includes(semantic) : category==='test.step')) {
+      if(category==='test.attach')active.attachments.add(stepId);
+      return;
+    }
+    const stepIndex=item.stepStates.push('running')-1;
+    item.stepCount=item.stepStates.length;
+    item.lastStep=title;
+    const trace=item.trace??=[];
+    trace.push({stepId,title,semantic,category});
+    if(trace.length>128)trace.shift();
+    active.steps.set(stepId, {stepId,title,category,semantic,stepIndex});
   } else if (kind === 'step.end') {
+    // Standalone evidence is its own report row. Evidence already linked to
+    // a parent belongs to that step and must not shift the following indices.
+    const state=event.skipped?'skipped':event.error?'failed':'passed';
+    if(active.attachments.delete(stepId) && event.evidenceStepId==null && event.evidence?.length){
+      item.stepCount=item.stepStates.push(state);
+      const trace=item.trace??=[];
+      const label=event.evidence[0]?.data?.label;
+      trace.push({stepId,title:typeof label==='string'?label:'test.attach',category:'test.attach'});
+      if(trace.length>128)trace.shift();
+    }
+    const ended=active.steps.get(stepId);
+    if(ended){
+      item.stepStates[ended.stepIndex]=state;
+      if(snapshot.history && state==='failed' && (!item.failure || item.failure.step>ended.stepIndex+1)){
+        item.failure={step:ended.stepIndex+1,title:ended.title};
+      }
+    }
+    const completed=item.trace?.find(s=>s.stepId===stepId);
+    if(completed)Object.assign(completed,{durationMs:event.durationMs,skipped:event.skipped,...(event.error&&{error:'失败'})});
     const step = active.steps.get(event.evidenceStepId);
     const rule = step && Array.isArray(event.evidence)
       && event.evidence.find(record=>record?.kind==='check' && typeof record.data?.rule==='string')?.data.rule;
@@ -81,6 +142,30 @@ function projectLiveCase(snapshot, event) {
   } else return;
   const current = [...active.steps.values()].at(-1);
   item.attempts = current ? [{steps:[current],checks:[],observations:[]}] : [];
+}
+
+// Only the open history sheet asks for these rows. Do not materialize sibling
+// reports, images, observations or request bodies on the conversation path.
+function historyLanes(db,runId) {
+  const snapshot={history:true,cases:new Map(),active:new Map()};
+  const events=db.prepare(`SELECT body FROM events WHERE run=? AND
+    json_extract(body,'$.kind') IN ('case.begin','step.begin','step.end','case.end') ORDER BY seq`);
+  for(const {body} of events.iterate(runId))projectLiveCase(snapshot,JSON.parse(body));
+  const lanes=new Map();
+  for(const item of snapshot.cases.values()){
+    const {project,result,stepStates}=item;
+    if(!project)continue;
+    const lane=lanes.get(project)??{project,steps:0,state:'passed'};
+    lane.steps+=stepStates.length;
+    if(result==='failed'){
+      lane.state='failed';
+      if(item.failure&&!lane.failure)lane.failure=item.failure;
+    }else if(lane.state!=='failed' && !['passed','flaky'].includes(result)){
+      lane.state=result??'not_run';
+    }
+    lanes.set(project,lane);
+  }
+  return [...lanes.values()];
 }
 
 export class Runs {
@@ -166,7 +251,7 @@ export class Runs {
         run TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL,
         PRIMARY KEY(run,seq)
       );`);
-    this.expireArtifacts();
+    opened(this);
     for (const row of this.db.prepare('SELECT id,owner FROM runs WHERE ended IS NULL').all()) {
       if (!alive(row.owner)) this.finish(row.id, 'interrupted');
     }
@@ -340,10 +425,11 @@ export class Runs {
       FROM runs LEFT JOIN plan_origins ON plan_origins.run=runs.id
       WHERE json_extract(params,'$.team.scope') IS ?
       AND (? IS NULL OR coalesce(json_extract(params,'$.purpose'),'regression')=?)
+      AND NOT EXISTS (SELECT 1 FROM runtime_options WHERE name='archived:'||runs.id)
       ORDER BY runs.rowid DESC LIMIT 100`).all(this.team?.scope ?? null,filter??null,filter??null)
       .map(({params, ...row}) => {
         const {projects, environment, grep, planTitle, purpose='regression'} = JSON.parse(params);
-        return {...row,outcome:outcome(this.db,row.runId,row.state), projects, environment, planTitle, purpose, title:runTitle({projects,grep,planTitle,purpose})};
+        return {...row,...(kept(this.db,row.runId)&&{kept:true}),outcome:outcome(this.db,row.runId,row.state), projects, environment, planTitle, purpose, title:runTitle({projects,grep,planTitle,purpose})};
       });
     const latest = rows[0];
     if (latest?.state === 'failed' && latest.outcome!=='blocked') {
@@ -365,12 +451,15 @@ export class Runs {
     if(typeof background!=='boolean')throw Error('后台运行设置无效');
     mutation(this.db, 'background').run(Number(background));return {background};
   }
-  retry({runId, requestId,writeScope}, sourceConversation,host) {
+  retry({runId, requestId,writeScope,skipCapture}, sourceConversation,host,userGesture=false) {
     if(writeScope!==undefined)throw Error('WRITE_SCOPE_INVALID · 重跑不能沿用或追加写入授权');
     const row = this.row(runId);
+    if (archived(this.db,runId)) throw Error('详细记录已清理，请重新运行用例');
     if (!terminal.has(row.state) || row.state === 'passed') throw Error('只有失败、中断或取消的运行可以重跑');
     const params=JSON.parse(row.params);
     if(params.team?.scope!==this.team?.scope)throw Error('RUN_NOT_FOUND');
+    if(params.debugStep&&params.writeBinding)throw Error('WRITE_SCOPE_INVALID · 写入单步请先核对结果和恢复状态，再用本次 writeScope 重新启动');
+    if(params.apiBinding)throw Error('ACCOUNT_REQUIRED · 请用新的 run_start 重新绑定接口账号，避免切换到默认身份');
     const {purpose,requiredChecks,environment,grep,repeat,retries,planTitle,file}=params;
     const report=this.report(runId);
     const failed=row.state==='failed'?report.cases.filter(c=>c.result==='failed'):[];
@@ -379,8 +468,8 @@ export class Runs {
     const failedTests=failed.length?failed.map(c=>c.caseId):params.failedTests??[];
     const targets=report.run.targets;
     const scope=retryScope(params,failed,targets);
-    return this.start({requestId,purpose,requiredChecks,environment,select:grep?{grep}:{},repeat,retries,...scope},
-      {runId,failedTests,source:scope.source,targets,file,planTitle},sourceConversation,host);
+    return this.start({requestId,skipCapture,purpose,requiredChecks,environment,select:params.debugStep?{step:params.debugStep}:params.caseTag?{caseTag:params.caseTag}:grep?{grep}:{},repeat,retries,...scope},
+      {runId,failedTests,source:scope.source,targets,file,planTitle},sourceConversation,host,undefined,undefined,undefined,undefined,userGesture);
   }
 
   // Platforms of a project with several directories build from the checkout project_inspect chose for them.
@@ -393,13 +482,23 @@ export class Runs {
     return Object.fromEntries(Object.entries(found.platforms).map(([platform, entry]) => [platform, entry.directory]));
   }
 
-  start({ requestId, purpose='regression', requiredChecks=[], requiredChecksByProject, projects, environment, select = {}, repeat = 1, retries = 0, source, flow, catalogKey, iosDevice, androidDevice, appId, appIds, writeScope }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam,userGesture=false) {
+  start({ requestId, purpose='regression', requiredChecks=[], requiredChecksByProject, projects, environment, select = {}, repeat = 1, retries = 0, source, flow, catalogKey, iosDevice, androidDevice, appId, appIds, writeScope, apiAccount, independentDevices:explicitIsolation, skipCapture=false }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam,userGesture=false) {
     if (!Array.isArray(projects) || !projects.length || projects.length > 16 ||
         projects.some(p => typeof p !== 'string' || !/^[\w.-]{1,64}$/.test(p))) throw Error('Invalid projects');
     if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 160 ||
         typeof environment !== 'string' || !environment.trim() || environment.length > 128) throw Error('Invalid requestId or environment');
-    if (select === null || typeof select !== 'object' || Object.keys(select).some(k => k !== 'grep') ||
+    if (select === null || typeof select !== 'object' || Array.isArray(select) || Object.keys(select).length>1 ||
+        Object.keys(select).some(k => !['grep','step','caseTag'].includes(k)) ||
         (select.grep !== undefined && (typeof select.grep !== 'string' || select.grep.length > 512))) throw Error('Invalid selection');
+    const debugStep=select.step, caseTag=select.caseTag;
+    if (debugStep!==undefined || select.caseTag!==undefined) {
+      const id=debugStep!==undefined?debugStep:select.caseTag;
+      if(typeof id!=='string'||!/^[A-Za-z][\w-]{0,63}$/.test(id))throw Error('INVALID_SELECTION · 需要字母开头的标识，限 64 位字母、数字、下划线或短横线');
+      if(debugStep!==undefined && (purpose!=='debug'||source!==undefined||planId||
+          repeat!==1||retries||flow!==undefined||catalogKey!==undefined||!sourceConversation))
+        throw Error('DEBUG_STEP_SCOPE · 单步仅用于当前会话的独立 debug，不自动重试或沿用完整流程');
+      select={grep:debugStep ? '(?:^|\\s)@tl-step-'+id+'$' : '(?:^|\\s)@'+id+'(?:\\s|$)'};
+    }
     if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100 || !Number.isInteger(retries) || retries < 0 || retries > 10) throw Error('Invalid run limits');
     const mobile=[...new Set(projects.filter(p=>deviceEnv.has(p)))];
     const options=targetOptions({mobile,appId,appIds,iosDevice,androidDevice,planId,source});
@@ -426,7 +525,7 @@ export class Runs {
         binding.digest!==approvedTeam.digest || this.tests!==approvedTeam.directory)) {
       throw Error('团队套件已变化，请重新确认计划');
     }
-    let file=previous?.file,partialSelection=false,independentDevices=false;
+    let file=previous?.file,partialSelection=caseTag!==undefined,independentDevices=false;
     if (saved && saved.catalogKey!==catalogKey) throw Error('REQUEST_CONFLICT');
     if (catalogKey!==undefined) {
       if (typeof catalogKey!=='string') throw Error('catalogKey 必须是 workspace_snapshot 返回的字符串');
@@ -468,20 +567,47 @@ export class Runs {
       repeat=saved?.repeat ?? entry.repeat ?? 1;
       retries=saved?.retries ?? entry.retries ?? 0;
     } else if (binding?.flow) throw Error('REQUEST_CONFLICT');
-    let grant;
-    if(writeScope!==undefined) {
-      grant=validateWriteScope(writeScope,projects);
-      if(!sourceConversation||planId||plan||previous||repeat!==1||retries||
-         grant.projects.some(p=>!options[p+'Device']||!(appId||options.appIds?.[p])))
-        throw Error('WRITE_SCOPE_INVALID · 只能在原会话为明确的设备和应用授权一次，不能自动重试、重复或定时执行');
+    if(explicitIsolation!==undefined&&typeof explicitIsolation!=='boolean')throw Error('independentDevices 应为布尔值');
+    if(explicitIsolation!==undefined&&!planId&&!previous)independentDevices=explicitIsolation;
+    let grant,aliases,writeBinding,api,apiBinding;
+    if(apiAccount!==undefined) {
+      if(!projects.includes('api')||planId||plan||previous||!sourceConversation)
+        throw Error('ACCOUNT_INVALID · 请在本次接口运行中指定账号别名');
+      apiBinding=createHash('sha256').update(format([requestId,apiAccount])).digest('hex');
+      if(!saved)[api]=accountPool(this,environment,[apiAccount],true);
     }
-    const params = format({ ...workflow(purpose,requiredChecks,requiredChecksByProject,projects), ...options, ...(catalogKey && {catalogKey}), ...(partialSelection && {partialSelection}), ...(file && {file}), ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}), ...(previous?.failedTests.length && {failedTests:previous.failedTests}) });
+    if(writeScope!==undefined) {
+      if(!sourceConversation||planId||plan||previous||repeat!==1||retries)throw Error('WRITE_SCOPE_INVALID · 写入需要当前会话和单次运行');
+      writeBinding=createHash('sha256').update(format([requestId,writeScope])).digest('hex');
+      if(!saved&&writeScope?.accountPool!==undefined) {
+        const occupied=[...this.active.values(),...this.waiting.values()].map(job=>job.grant).filter(Boolean);
+        if(api)occupied.push({accountTags:{api:api.accountTag},dataTags:{api:api.dataTag}});
+        const assigned=assignAccounts(dirname(this.dir),writeScope,accountPool(this,environment,writeScope.accountPool),occupied);
+        aliases=assigned.aliases;
+        writeScope=assigned.scope;
+      }
+      if(!saved) {
+        grant=validateWriteScope(writeScope,projects);
+        if(grant.projects.some(p=>!options[p+'Device']||!(appId||options.appIds?.[p])))
+          throw Error('WRITE_SCOPE_INVALID · 请明确本次授权的设备和应用');
+      }
+    }
+    if(api&&grant&&(Object.values(grant.accountTags).includes(api.accountTag)||
+      api.dataTag&&Object.values(grant.dataTags).includes(api.dataTag)))
+      throw Error('WRITE_SCOPE_INVALID · 接口和移动写入共享资源，请分开运行或换用独立账号');
+    // A complete set of distinct account AND data bindings is sufficient
+    // evidence for an ad-hoc run. Never override a saved flow or explicit false.
+    if(explicitIsolation===undefined && !catalogKey && !flow && independentWrites(grant) &&
+       grant.dataTags.ios && grant.dataTags.android && (!api||api.dataTag))independentDevices=true;
+    const params = format({ ...(debugStep&&{debugStep}), ...(caseTag&&{caseTag}), ...(apiBinding&&{apiBinding}), ...(writeBinding&&{writeBinding}), ...(explicitIsolation!==undefined&&{explicitIsolation}), ...workflow(purpose,requiredChecks,requiredChecksByProject,projects), ...options, ...(skipCapture===true&&{skipCapture:true}), ...(catalogKey && {catalogKey}), ...(partialSelection && {partialSelection}), ...(file && {file}), ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}), ...(previous?.failedTests.length && {failedTests:previous.failedTests}) });
     const runId = randomUUID();
+    const series=purpose==='debug'&&(select.grep||file)
+      ? createHash('sha256').update(format([environment,file,select.grep,plan,binding?.scope])).digest('hex') : undefined;
     const prior = () => {
       const existing = this.db.prepare('SELECT * FROM runs WHERE request=?').get(requestId);
       if (!existing) return null;
       if (existing.params !== params) throw Error('REQUEST_CONFLICT');
-      return startReceipt(existing.id, existing.state, true, purpose);
+      return startReceipt(existing.id, existing.state, true, purpose,series);
     };
     const existing = prior();
     if (existing) return existing;
@@ -491,6 +617,7 @@ export class Runs {
     const output = join(this.dir, runId);
     const args = [cli, 'test', '--config', info.config, '--output', join(output, 'artifacts'), '--reporter', reporter + ',html',
       '--workers=1', '--retries=' + retries, '--repeat-each=' + repeat, ...projects.map(p => '--project=' + p)];
+    if (debugStep) args.push('--no-deps');
     if (file) args.push('(?:^|/)'+file.replace(/[.*+?^$\{\}()|[\]\\]/g,'\\$&')+'$');
     if (select.grep) args.push('--grep=' + select.grep);
     // Estimate a lease only from completed runs with the same suite and options.
@@ -504,6 +631,10 @@ export class Runs {
     const reuse=fromCatalog&&userGesture===true&&purpose==='regression'&&!previous&&!writeScope&&!Object.keys(options).length;
     const resolved=reuse?catalogTargets(this,mobile,catalogKey,environment):options;
     const {targets,deviceIds,pending}=this.runTargets(projects,planId,resolved.iosDevice,resolved.androidDevice,fromCatalog);
+    if(userGesture&&!planId&&skipCapture!==true){
+      const networkCheck=networkPreflight(this,deviceIds,binding?.scope);
+      if(networkCheck)return {networkCheck};
+    }
     const bindings=bindTargets(this,{mobile,options:resolved,owner:sourceConversation,plan,planId,targets,pending,previous});
     const rules = projectRules(info.tests);
     this.db.exec('BEGIN IMMEDIATE');
@@ -531,22 +662,50 @@ export class Runs {
       }
       const runnerEnv = {...process.env, ...targets};
       clearTargetEnv(runnerEnv,targets);
+      // Respect an existing project transformer. No hit is better than
+      // claiming a method ran based on a static reference alone.
+      if(!runnerEnv.PW_TEST_SOURCE_TRANSFORM && !runnerEnv.PW_TEST_SOURCE_TRANSFORM_SCOPE) {
+        runnerEnv.PW_TEST_SOURCE_TRANSFORM=fileURLToPath(new URL('./coverage.cjs',import.meta.url));
+        runnerEnv.PW_TEST_SOURCE_TRANSFORM_SCOPE=realpathSync(cwd)+sep;
+      }
+      delete runnerEnv.TESTLAB_DEBUG_STEP;
+      if(debugStep)runnerEnv.TESTLAB_DEBUG_STEP=debugStep;
       delete runnerEnv.TESTLAB_INPUT_DIR;
       delete runnerEnv.TESTLAB_FIXTURES;
+      delete runnerEnv.TESTLAB_API_ACCOUNT;
+      if(api) {
+        releases.push(reserveApi(dirname(this.dir),api));
+        runnerEnv.TESTLAB_API_ACCOUNT=api.name;
+      }
+      for(const p of ['ios','android']) {
+        const key='TESTLAB_'+p.toUpperCase()+'_ACCOUNT';
+        delete runnerEnv[key];
+        if(aliases?.[p])runnerEnv[key]=aliases[p];
+      }
       let localOnly=false;
       try {
         const entries=JSON.parse(readFileSync(join(cwd,'testlab.environments.json'),'utf8'));
         const url=entries[environment]?.baseURL;
         localOnly=!!entries && typeof entries==='object' && !Array.isArray(entries) && !Object.hasOwn(entries,environment);
-        const account=url && accountFor(this,environment,url);
+        const account=url && !api && accountFor(this,environment,url);
         if(account?.fixtures)runnerEnv.TESTLAB_FIXTURES=JSON.stringify(account.fixtures);
       } catch { /* Suites can use their own environment provider. */ }
-      // Only a declared, local pair on the stock, one-worker-per-project
-      // configuration may overlap. Never infer independence from platform names.
-      if (localOnly && independentDevices && mobile.length===2 && projects.length===2 && environment==='local' &&
-          !plan && !previous && !writeScope && !runnerEnv.TESTLAB_FIXTURES && !planId &&
-          readFileSync(join(cwd,info.config),'utf8')===readFileSync(new URL('../templates/project/playwright.config.ts',import.meta.url),'utf8')) {
-        args[args.indexOf('--workers=1')]='--workers=2';
+      // Device independence is a statement about business data as well.
+      // A shared account, overlapping data or implicit fixtures override it.
+      const count=mobile.length+Number(!!api);
+      const candidates=independentDevices && count>=2 && projects.length===count &&
+        !plan && !previous && !planId && !runnerEnv.TESTLAB_FIXTURES && repeat===1 && retries===0;
+      const verified=grant
+        ? independentWrites(grant)||!!api&&mobile.length===1&&grant.mode==='write'
+        : explicitIsolation===true;
+      let isolated=false;
+      if(candidates && (verified||!api&&!grant&&localOnly&&environment==='local')) {
+        const stock=readFileSync(join(cwd,info.config),'utf8')===readFileSync(new URL('../templates/project/playwright.config.ts',import.meta.url),'utf8');
+        if(stock||verified) {
+          if(!stock||api)args[args.indexOf('--config')+1]=cappedConfig(cwd,info.config,output,projects);
+          args[args.indexOf('--workers=1')]='--workers='+count;
+          isolated=true;
+        }
       }
       delete runnerEnv.TESTLAB_DEVICE_SDK;
       delete runnerEnv.TESTLAB_DEVICE_STATE_DIR;
@@ -559,22 +718,31 @@ export class Runs {
         args.unshift(fileURLToPath(new URL('./source-run.mjs',import.meta.url)),manifest);
       }
       mutation(this.db, 'running').run(runId);
-      const slot = { child:null, deviceIds, timer: null, cancelling: false, sourceConversation, controller:new AbortController(),
+      const slot = { child:null, deviceIds, grant, timer: null, cancelling: false, sourceConversation, controller:new AbortController(),
         estimatedReleaseAt: estimatedMs === null ? null : Math.round(Date.now() + estimatedMs) };
       this.active.set(runId, slot);
       const watch = Number.isSafeInteger(host) && host>1 ? setInterval(()=>{
         if (!alive(host) && !this.background()) this.cancel(runId);
       },1000) : null;
+      const excluded=new Set();
+      const block=(platform,error)=>{
+        if(!isolated||slot.controller.signal.aborted)throw error;
+        excluded.add(platform);
+        this.append(runId,{kind:'runner.error',phase:'preflight',message:platform+' · '+error.message});
+      };
       let runtime, ended, phase='running', attempted=false, diagnostic = '';
       const finish = async (code, signal) => {
         clearInterval(watch);clearTimeout(slot.timer);
         endCapture(this,runId);
         slot.child = null;
         if(slot.guard) {
-          const blocked=slot.guard.blocked();
+          const failures=slot.guard.failures();
           await slot.guard.close();
-          if(blocked) {
-            this.append(runId,{kind:'runner.error',phase:'preflight',message:'RESTORE_UNVERIFIED · 测试数据恢复未确认，请核实后再运行'});
+          for(const {platform,pending,error} of failures) {
+            const reason=error??(pending
+              ? `RESTORE_UNVERIFIED · 测试数据恢复未确认。已授权清理时用 writeScope.recoverRunId=${pending} 和 lab.recoverTestData 清理并复核，勿重放原操作。`
+              : 'WRITE_NOT_STARTED · 本次授权未进入变更阶段，请核对账号、设备和初始状态。');
+            this.append(runId,{kind:'runner.error',phase:'preflight',message:platform+' · '+reason});
             ended='blocked';
           }
         }
@@ -591,7 +759,7 @@ export class Runs {
           diagnostic = diagnostic ? reason + '\n' + diagnostic : reason;
         }
         if (!ended && diagnostic) this.append(runId, {kind:'runner.error', message:diagnostic});
-        let passed = code === 0 && ended === 'passed';
+        let passed = code === 0 && ended === 'passed' && !excluded.size;
         // A successful Playwright exit can still have skipped a whole platform
         // or swallowed a failed assertion. Keep the runner result and evidence,
         // but don't publish a green formal run when its contract wasn't met.
@@ -654,29 +822,56 @@ export class Runs {
         try {
           const record=target=>this.append(runId,{kind:'device.target',...target});
           const signal=slot.controller.signal;
-          const {phone,android}=bindings.length?await preflightTargets(this,{bindings,env:runnerEnv,plan,record,signal}):{};
+          const ready={};
+          const inspectGroup=async group=>{
+            if(!group.length)return;
+            try {
+              const checked=await preflightTargets(this,{bindings:group,env:runnerEnv,plan,record,signal});
+              if(checked.phone)ready.phone=checked.phone;
+              if(checked.android)ready.android=checked.android;
+            } catch(error){block(group[0].platform,error);}
+          };
+          if(isolated)await Promise.all(bindings.map(binding=>inspectGroup([binding])));
+          else if(bindings.length)await inspectGroup(bindings);
+          const {phone,android}=ready;
+          if(excluded.size===projects.length){ended='blocked';return finish(1);}
           if(slot.cancelling)return finish();
+          if (sourceConversation) {
+            slot.inputDir=mkdtempSync(join(tmpdir(),'testlab-wait-'));
+            runnerEnv.TESTLAB_INPUT_DIR=slot.inputDir;
+            if(grant) {
+              slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant,excluded});
+              for(const platform of slot.guard.unavailable)excluded.add(platform);
+              runnerEnv.TESTLAB_WRITE_SOCKET=slot.guard.path;
+              if(slot.cancelling)return finish();
+            }
+          }
+          if(slot.cancelling)return finish();
+          if(excluded.size===projects.length){ended='blocked';return finish(1);}
           if (deviceIds.length) {
             runnerEnv.TESTLAB_DEVICE_SDK = deviceModule(this);
             const sdk=await import(runnerEnv.TESTLAB_DEVICE_SDK);
             runtime = await startRuntime(sdk);
             runnerEnv.TESTLAB_DEVICE_STATE_DIR = runtime.stateDir;
             signal.throwIfAborted();
-            await probeSnapshot(this,{sdk,runtime,phone,env:runnerEnv,record,signal});
-          }
-          if (slot.cancelling) return finish();
-          if (sourceConversation) {
-            slot.inputDir=mkdtempSync(join(tmpdir(),'testlab-wait-'));
-            runnerEnv.TESTLAB_INPUT_DIR=slot.inputDir;
-            if(grant) {
-              slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant});
-              runnerEnv.TESTLAB_WRITE_SOCKET=slot.guard.path;
-              if(slot.cancelling)return finish();
+            if(!excluded.has('ios')) {
+              try {await probeSnapshot(this,{sdk,runtime,phone,env:runnerEnv,record,signal});}
+              catch(error){block('ios',error);}
             }
           }
-          if(android)await prepareScreen(this,{android,record,signal});
-          if(slot.cancelling)return finish();
-          if(!planId)beginCapture(this,runId,deviceIds,binding?.scope);
+          if (slot.cancelling) return finish();
+          if(android&&!excluded.has('android')) {
+            try {await prepareScreen(this,{android,record,signal});}
+            catch(error){block('android',error);}
+          }
+          if(excluded.size===projects.length){ended='blocked';return finish(1);}
+          for(const platform of excluded) {
+            args.splice(args.indexOf('--project='+platform),1);
+            delete runnerEnv[deviceEnv.get(platform)];
+            delete runnerEnv['TESTLAB_'+platform.toUpperCase()+'_APP_ID'];
+            delete runnerEnv['TESTLAB_'+platform.toUpperCase()+'_ACCOUNT'];
+          }
+          if(!planId&&skipCapture!==true)beginCapture(this,runId,deviceIds.filter(id=>!excluded.has(id.split(':')[0])),binding?.scope);
           launchRunner();
         } catch (error) {
           if(!slot.cancelling)this.append(runId,{kind:'runner.error',phase:'preflight',message:error.message});
@@ -686,7 +881,7 @@ export class Runs {
       };
       void begin();
     };
-    const job = {deviceIds, host, launch, resolving:pending.length > 0};
+    const job = {deviceIds, grant, host, launch, resolving:pending.length > 0};
     this.waiting.set(runId, job);
     if (job.resolving) {
       this.onlineSimulators(pending.map(d=>d.platform)).then(live => {
@@ -712,7 +907,7 @@ export class Runs {
       });
     }
     this.dispatch();
-    return startReceipt(runId, this.row(runId).state, false, purpose);
+    return startReceipt(runId, this.row(runId).state, false, purpose,series);
   }
 
   dispatch() {
@@ -754,12 +949,10 @@ export class Runs {
     if (this.waiting.size) this.queueTimer=setTimeout(()=>this.dispatch(),500);
   }
 
-  expireArtifacts() {
-    mutation(this.db, 'expire').run(Date.now());
-  }
-
   purge(runId) {
     const row = this.row(runId);
+    if (archived(this.db,runId)) throw Error('详细记录已清理');
+    if (kept(this.db,runId)) throw Error('请先取消保留');
     if (!terminal.has(row.state)) throw Error('运行结束后可以删除附件');
     const output = join(realpathSync(this.dir),row.id);
     if (existsSync(output)) {
@@ -793,6 +986,7 @@ export class Runs {
 
   saveDiagnosis({runId, caseId, category, verified, inferred = [], missing = []}, sourceConversation) {
     this.row(runId);
+    if (archived(this.db,runId)) throw Error("详细记录已清理");
     if (!['product','test','environment','data','flaky','unknown'].includes(category)) throw Error('无效的诊断分类');
     const sections = [verified, inferred, missing];
     if (sections.some(items => !Array.isArray(items) || items.length > 12 ||
@@ -807,7 +1001,8 @@ export class Runs {
   }
 
   artifact(runId, id) {
-    this.expireArtifacts();
+    // Exploration images require the owning trace and team check in explore_status.
+    if(typeof runId!=='string'||runId.startsWith('explore:'))throw Error('ARTIFACT_NOT_FOUND');
     const row = this.db.prepare(`SELECT mime,bytes FROM artifacts WHERE run=:run AND id=COALESCE(
       (SELECT json_extract(body,'$.blobId') FROM events WHERE run=:run AND json_extract(body,'$.kind')='artifact'
        AND json_extract(body,'$.artifactId')=:id LIMIT 1),:id)`).get({run:runId,id});
@@ -846,7 +1041,9 @@ export class Runs {
   }
 
   finish(id, state) {
-    mutation(this.db, 'finish').run(state, new Date().toISOString(), id);
+    const now=Date.now();
+    if(mutation(this.db, 'finish').run(state, new Date(now).toISOString(), id).changes)
+      mutation(this.db,'expiryForRun').run(now+policy(this).files*86400000,id);
     this.changes.emit(id);
     this.active.get(id)?.inputs?.clear();
     this.changes.emit('complete:' + id);
@@ -1003,7 +1200,11 @@ export class Runs {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw Error('Invalid cursor or wait');
     if (!['events','completion'].includes(waitFor)) throw Error('Invalid wait mode');
     const read = () => this.db.prepare('SELECT seq,at,body FROM events WHERE run=? AND seq>? ORDER BY seq LIMIT 100')
-      .all(runId, afterSeq).map(({seq, at, body}) => ({ ...JSON.parse(body), seq, at }));
+      .all(runId, afterSeq).map(({seq, at, body}) => {
+        const event=JSON.parse(body);
+        if(event.kind==='case.end')delete event.helpers;
+        return {...event,seq,at};
+      });
     const row = this.row(runId);
     const completion = waitFor === 'completion';
     if (waitMs && !terminal.has(row.state) && (completion || !read().length) && !question?.()) {
@@ -1029,8 +1230,28 @@ export class Runs {
     return { state: this.row(runId).state, events, nextSeq: events.at(-1)?.seq ?? afterSeq };
   }
 
+  // Old receipts predate the series key. Recover siblings from the recorded
+  // selector and origin rather than grouping similar-looking case names.
+  debugHistory(runId,details=false) {
+    const current=this.row(runId);
+    const match=JSON.parse(current.params);
+    if(match.purpose!=='debug'||match.team?.scope!==this.team?.scope)return [];
+    const origin=this.db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(runId);
+    if(!origin||(!match.grep&&!match.file))return [];
+    const history=[];
+    for(const row of this.db.prepare(`SELECT r.id,r.started,r.ended,r.state,r.params FROM runs r
+      JOIN run_origins o ON r.id=o.run WHERE o.conversation=? AND r.started<=? ORDER BY r.started DESC,r.rowid DESC`).iterate(origin.conversation,current.started)){
+      const p=JSON.parse(row.params);
+      if(p.purpose!=='debug'||p.team?.scope!==match.team?.scope||p.environment!==match.environment||
+        p.file!==match.file||p.grep!==match.grep||format(p.source)!==format(match.source))continue;
+      const gone=!!archived(this.db,row.id);
+      history.push({runId:row.id,state:row.state,projects:p.projects,startedAt:row.started,endedAt:row.ended,
+        archived:gone,kept:!!kept(this.db,row.id),...(details&&!gone&&{lanes:historyLanes(this.db,row.id)})});
+    }
+    return history;
+  }
+
   report(runId) {
-    this.expireArtifacts();
     return readReport(this.db,this.dir,runId,this.waiting,id=>this.queueReason(id));
   }
 
@@ -1068,6 +1289,13 @@ const screenshotReasons=new Set(['disabled','unavailable','limit','sensitive','o
 export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,checkingCompletion=false) {
   const row=db.prepare('SELECT * FROM runs WHERE id=?').get(runId);
   if (!row) throw Error('RUN_NOT_FOUND');
+  if(archived(db,runId)) {
+    const result=JSON.parse(db.prepare('SELECT body FROM events WHERE run=? ORDER BY seq LIMIT 1').get(runId).body);
+    const params=JSON.parse(row.params);
+    return {run:{runId,state:row.state,startedAt:row.started,endedAt:row.ended,projects:params.projects,
+      title:runTitle(params),purpose:params.purpose??'regression',outcome:result.outcome,archived:true},
+      summary:result.summary,counts:result.counts,cases:[],verification:[],errors:[],acceptance:{fullRegression:false,detailsExpired:true}};
+  }
   const purged = new Map(db.prepare('SELECT id,expires FROM artifacts WHERE run=? AND bytes IS NULL').all(runId).map(row=>[row.id,row.expires]));
   const changes = ruleChanges(db,runId);
   const mark = check => changes.has(check?.rule) ? {...check,ruleChange:changes.get(check.rule)} : check;
@@ -1091,7 +1319,11 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
     if (!e.caseId) continue;
     if (!cases.has(e.caseId)) cases.set(e.caseId, { caseId: e.caseId, logicalCaseId:e.logicalCaseId || (e.file && e.title ? JSON.stringify([e.file,e.title]) : undefined), title: e.title, project: e.project, deviceLabel:e.deviceLabel, file: e.file, line: e.line, attempts: [] });
     const item = cases.get(e.caseId);
-    if (e.kind === 'case.begin') item.attempts.push({ atMs:e.atMs,steps: [], checks: [], observations: [] });
+    if (e.kind === 'case.begin') {
+      item.attempts.push({ atMs:e.atMs,steps: [], checks: [], observations: [] });
+      if(Number.isSafeInteger(e.plannedSteps)&&e.plannedSteps>0)item.plannedSteps=e.plannedSteps;
+      else delete item.plannedSteps;
+    }
     const attempt = item.attempts.at(-1);
     if (e.kind === 'step.begin') attempt.steps.push({ atMs:e.atMs,stepId: e.stepId, parentId: e.parentId, semantic:e.semantic ?? (e.category==='test.step' ? 'business' : e.category==='pw:api' && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(e.title) ? 'http' : undefined), category: e.category, title: e.title });
     if (e.kind === 'step.end') Object.assign(attempt.steps.find(s => s.stepId === e.stepId) ?? {}, { durationMs: e.durationMs, error: e.error, skipped:e.skipped });
@@ -1145,6 +1377,6 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
     platforms:Object.fromEntries(Object.entries(params.source.platforms ?? {}).map(([key,{revision,commit}])=>[key,{revision,commit}])),builds,...(diagnostics.length&&{diagnostics})};
   const sourcePlan=db.prepare('SELECT plan FROM plan_origins WHERE run=?').get(runId)?.plan;
   const team=params.team && {version:params.team.version,digest:params.team.digest,flow:params.team.flow};
-  return { ...(network&&{network}), ...(team && {team}), diagnoses, sourcePlan, sourceConversation:origin?.conversation, htmlReport, buildLog, planned, plannedByProject, phaseTitle, queuePosition:queueIndex < 0 ? null : queueIndex+1, run: { outcome:outcome(db,runId,row.state), ...(source && {source}), ...targetInfo, sourcePlan, planTitle:params.planTitle, purpose:params.purpose??'regression',requiredChecks:params.requiredChecks??[],requiredChecksByProject:params.requiredChecksByProject,title:runTitle(params), projects:params.projects, runId, state: row.state, startedAt: row.started, endedAt: row.ended, environment: JSON.parse(row.params).environment },
+  return { ...(network&&{network}), ...(team && {team}), diagnoses, sourcePlan, sourceConversation:origin?.conversation, htmlReport, buildLog, planned, plannedByProject, phaseTitle, queuePosition:queueIndex < 0 ? null : queueIndex+1, run: { ...(kept(db,runId)&&{kept:true}), outcome:outcome(db,runId,row.state), ...(source && {source}), ...targetInfo, sourcePlan, planTitle:params.planTitle, purpose:params.purpose??'regression',requiredChecks:params.requiredChecks??[],requiredChecksByProject:params.requiredChecksByProject,title:runTitle(params), projects:params.projects, runId, state: row.state, startedAt: row.started, endedAt: row.ended, environment: JSON.parse(row.params).environment },
     summary, screenshots, verification, acceptance, cases: [...cases.values()], errors };
 }

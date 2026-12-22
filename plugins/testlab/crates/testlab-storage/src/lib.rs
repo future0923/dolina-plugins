@@ -183,6 +183,7 @@ pub struct ReportReader {
     snapshot: SnapshotIdentity,
     window: OnceCell<Arc<Window>>,
     run_query: String,
+    retention: bool,
 }
 
 const HISTORY_LIMIT: usize = 100;
@@ -262,6 +263,7 @@ impl ReportReader {
         Ok(Self {
             window: OnceCell::new(),
             run_query,
+            retention: table("runtime_options")?,
             db,
             snapshot: identity,
         })
@@ -333,9 +335,13 @@ impl ReportReader {
         let mut failed = Vec::new();
         let mut running = Vec::new();
         let mut recent = BTreeMap::new();
-        let mut stmt = self
-            .db
-            .prepare("SELECT rowid,state FROM runs ORDER BY rowid DESC LIMIT ?1")?;
+        let mut stmt = self.db.prepare(if self.retention {
+            "SELECT rowid,state FROM runs WHERE NOT EXISTS
+             (SELECT 1 FROM runtime_options WHERE name='archived:'||runs.id)
+             ORDER BY rowid DESC LIMIT ?1"
+        } else {
+            "SELECT rowid,state FROM runs ORDER BY rowid DESC LIMIT ?1"
+        })?;
         let mut rows = stmt.query([HISTORY_LIMIT])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;

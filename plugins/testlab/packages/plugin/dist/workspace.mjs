@@ -64,8 +64,8 @@ export function invalidateExperience(service) {
 }
 function snapshot(service) {
   let cache=snapshots.get(service);
-  if (!cache || cache.team!==service.team || cache.directory!==service.tests) {
-    cache={team:service.team,directory:service.tests};
+  if (!cache || cache.storageRevision!==service.storageRevision || cache.team!==service.team || cache.directory!==service.tests) {
+    cache={storageRevision:service.storageRevision,team:service.team,directory:service.tests};
     snapshots.set(service,cache);
   }
   return cache;

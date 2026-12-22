@@ -1,4 +1,4 @@
-import {reportImage, claimTestData, testAccountTag, type Device, type DeviceState, type Locator} from './device.mjs';
+import {reportImage, preflightTestData, claimTestData, testAccountTag, type Device, type DeviceState, type Locator} from './device.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -79,16 +79,19 @@ async function withRestore<T,R>(info:TestInfo, plan:RestorePlan<T>, work:()=>Pro
   try { result=await work(); } catch(error) { failures.push(error); }
   try {
     await base.step('恢复并回读 · '+label,async ()=>{
-      if (await verify(before)!==true) {
-        await restore(before);
-        if (await verify(before)!==true) throw Error('恢复后回读不一致');
+      const matches=await verify(before);
+      if (matches!==true && matches!==false) throw Error('未取得明确的回读结果');
+      if (matches===false) {
+        let failure:unknown;
+        try {await restore(before);} catch(error) {failure=error;}
+        if (await verify(before)!==true) throw failure??Error('恢复后回读不一致');
       }
     });
     await record('verified');
   } catch(error) {
     failures.push(error);
     await record('unverified');
-    throw new AggregateError(failures,'数据恢复未确认 · '+label+'，停止后续操作并人工核实');
+    throw new AggregateError(failures,'数据恢复未确认 · '+label+'，请先核对原状态并清理本次测试残留');
   }
   if (failures.length) throw failures[0];
   return result!;
@@ -98,6 +101,8 @@ interface TestAccount {
   device:Device;
   /** Read the active test account's stable identifier afresh on every call. */
   account:()=>Promise<string>;
+  /** Fresh session-bound identifier. Return undefined to use the normal reader. */
+  currentAccount?:()=>Promise<string|undefined>;
 }
 export interface TestDataPlan<T> extends RestorePlan<T>, TestAccount {}
 export interface RecoveryCheck extends TestAccount {
@@ -105,31 +110,62 @@ export interface RecoveryCheck extends TestAccount {
   /** Compare a fresh read with a known, independently established baseline. */
   verify:()=>Promise<boolean>;
 }
-async function reserveAccount(info:TestInfo,{device,account}:TestAccount,mode:'write'|'verify') {
+export interface RecoveryPlan extends RecoveryCheck {
+  /** Freshly identify only data attributable to the original run. */
+  owns:()=>Promise<boolean>;
+  /** Recheck the exact target before changing it. Never replay the original operation. */
+  restore:()=>Promise<void>;
+}
+async function reserveAccount(info:TestInfo,{device,account,currentAccount}:TestAccount,mode:'write'|'verify'|'recover') {
   const identity=async()=>{
-    try{return testAccountTag(await account());}
+    try{return testAccountTag((await currentAccount?.())??await account());}
     catch{throw Error('WRITE_ACCOUNT · 无法核对测试账号');}
   };
+  await preflightTestData(device,info.retry,mode);
   const tag=await identity();
   const grant=await claimTestData(device,tag,info.retry,mode);
   const verifyIdentity=async()=>{
-    if(await identity()!==tag || !grant.active())throw Error('WRITE_ACCOUNT · 设备或账号已变化，请核实数据');
+    if(!grant.active() || await identity()!==tag || !grant.active())throw Error('WRITE_ACCOUNT · 设备或账号已变化，请核实数据');
   };
   return {grant,verifyIdentity};
 }
 
-async function verifyTestData(info:TestInfo,plan:RecoveryCheck) {
+// A separate recovery attempt has no work callback. It must compare against
+// the original baseline, not capture the dirty state as a new baseline.
+async function checkRecovery(info:TestInfo,plan:RecoveryCheck,cleanup?:RecoveryPlan) {
   if(!plan.label?.trim()||plan.label.length>180||typeof plan.verify!=='function')throw Error('需要明确的数据恢复核验条件');
-  const {grant,verifyIdentity}=await reserveAccount(info,plan,'verify');
+  if(cleanup && (typeof cleanup.owns!=='function'||typeof cleanup.restore!=='function'))
+    throw Error('需提供测试数据归属核对和恢复操作');
+  const {grant,verifyIdentity}=await reserveAccount(info,plan,cleanup?'recover':'verify');
+  const record=(value:string)=>evidence(info,'observe',{label:plan.label,kind:'restore',value});
   let restored=false;
   try {
+    await record('pending');
+    let verified=await base.step('核验初始状态 · '+plan.label,()=>plan.verify());
     await verifyIdentity();
-    await grant.begin();
-    const verified=await base.step('核验初始状态 · '+plan.label,()=>plan.verify());
-    await verifyIdentity();
-    if(verified!==true)throw Error('数据恢复未确认 · 该账号仍暂停写入');
-    await evidence(info,'observe',{label:plan.label,kind:'restore',value:'verified'});
+    if(verified===false && cleanup) {
+      const owned=await base.step('核对原运行的测试数据 · '+plan.label,()=>cleanup.owns());
+      if(owned!==true)throw Error('数据恢复未确认 · 无法确认残留归属，未执行清理');
+      await verifyIdentity();
+      await grant.begin();
+      // A timeout after dispatch does not imply failure. Read back once,
+      // never issue a second deletion just because the reply was lost.
+      let failure:unknown;
+      try {await base.step('清理原运行的测试数据 · '+plan.label,()=>cleanup.restore());}
+      catch(error){failure=error;}
+      await verifyIdentity();
+      verified=await base.step('恢复后回读 · '+plan.label,()=>plan.verify());
+      await verifyIdentity();
+      if(verified!==true && failure)throw failure;
+    } else if(verified===true) {
+      await grant.begin();
+    }
+    if(verified!==true)throw Error('数据恢复未确认 · 请核对原始基线和残留归属，已授权清理可使用 lab.recoverTestData');
+    await record('verified');
     restored=true;
+  } catch(error) {
+    await record('unverified');
+    throw error;
   } finally {await grant.finish(restored);}
 }
 
@@ -141,8 +177,10 @@ async function withTestData<T,R>(info:TestInfo, plan:TestDataPlan<T>, work:()=>P
   try {
     return await withRestore(info,{
       label:plan.label,
-      capture:async()=>{await verifyIdentity();return plan.capture();},
-      restore:async before=>{await verifyIdentity();await plan.restore(before);},
+      // reserveAccount just read the identity. verify() below rechecks it
+      // immediately before restore. Never cache across project callbacks.
+      capture:()=>plan.capture(),
+      restore:before=>plan.restore(before),
       verify:async before=>{
         await verifyIdentity();
         const ok=await plan.verify(before);
@@ -215,14 +253,14 @@ async function waitForUser(info: TestInfo, question: string, check: () => Promis
 // assertions normally share the enclosing action's image. Full capture is
 // an explicit option on the test device and never changes text logging.
 const sinkKey=Symbol.for('testlab.mobile.evidence');
-type Camera = {take:()=>Promise<Buffer>, mode:boolean|'all'};
+type Camera = {take:()=>Promise<Buffer>, mode:boolean|'all'|'failures'};
 type ShotReason = 'sensitive'|'unavailable'|'disabled'|'limit'|'oversize';
 function recorder(info:TestInfo) {
-  const context=new AsyncLocalStorage<{private:boolean, blocked:boolean, failureCaptured:boolean, step?:TestStepInfo}>();
+  const context=new AsyncLocalStorage<{private:boolean, blocked:boolean, privateTail?:boolean, hiddenTail?:boolean, failureCaptured:boolean, step?:TestStepInfo}>();
   const cameras=new Set<Camera>();
   let count=0,bytes=0,logs=0,live=true,hadCamera=false;
   const note=async(label:string,durationMs:number,failed:boolean)=>{
-    if(!live||context.getStore()?.private||logs++>=150)return;
+    if(!live||context.getStore()?.private||context.getStore()?.hiddenTail||logs++>=150)return;
     await evidence(info,'observe',{kind:'device',label,durationMs,failed}).catch(()=>{});
   };
   const skipped=(reason:ShotReason)=>evidence(info,'observe',{kind:'screenshot',label:'截图未保存',reason}).catch(()=>{});
@@ -231,9 +269,10 @@ function recorder(info:TestInfo) {
     if(!live||!hadCamera||scope?.failureCaptured)return;
     if(cameras.size!==1)return skipped('unavailable');
     const [camera]=cameras;
+    if(camera.mode==='failures'&&!failed)return;
     if(phase&&camera.mode!=='all')return;
     if(!camera.mode)return skipped('disabled');
-    if(scope?.blocked||(scope?.private&&camera.mode!=='all'))return skipped('sensitive');
+    if(scope?.blocked||scope?.privateTail||((scope?.private||scope?.hiddenTail)&&camera.mode!=='all'&&camera.mode!=='failures'))return skipped('sensitive');
     // A late failure must still be recorded after the normal step budget.
     if(!failed&&(camera.mode==='all'?bytes>=96*1024*1024:count>=20))return skipped('limit');
     try {
@@ -253,9 +292,10 @@ function recorder(info:TestInfo) {
   };
   // Explicitly private work stays private even on a full-capture device.
   // A sensitive child can leave its screen visible to its enclosing action.
+  // Protect that tail, but never inherit it as an explicit ban in a new step.
   const hideParent=(blocked:boolean)=>{
     const parent=context.getStore();
-    if(parent){parent.private=true;parent.blocked||=blocked;}
+    if(parent){parent.hiddenTail=true;parent.privateTail||=blocked;}
   };
   const sensitive=<T>(work:()=>Promise<T>,blocked=true)=>{
     blocked||=!!context.getStore()?.blocked;
@@ -263,7 +303,7 @@ function recorder(info:TestInfo) {
     return context.run({private:true,blocked,failureCaptured:false,step:context.getStore()?.step},work);
   };
   const sink={note,
-    hidden:()=>context.getStore()?.private,blocked:()=>context.getStore()?.blocked,
+    hidden:()=>context.getStore()?.private||context.getStore()?.hiddenTail,blocked:()=>context.getStore()?.blocked||context.getStore()?.privateTail,
     dialog:()=>shoot(context.getStore()?.step??info,false,'弹窗处理前'),
     register(take:Camera['take'],mode:Camera['mode']=true){
       const camera={take,mode};
@@ -287,8 +327,8 @@ function recorder(info:TestInfo) {
         finally{
           const child=context.getStore();
           if(parent&&child) {
-            parent.private||=child.private;
-            parent.blocked||=child.blocked;
+            parent.hiddenTail||=child.hiddenTail;
+            parent.privateTail||=child.privateTail;
             parent.failureCaptured||=child.failureCaptured;
           }
         }
@@ -298,9 +338,14 @@ function recorder(info:TestInfo) {
   };
 }
 
+// Playwright serializes cases within each worker. Only the active fixture
+// collects opaque method IDs, with a fresh set on every attempt.
+const globals=globalThis as typeof globalThis & {__dolinaTestLabHelperHit?:(key:string)=>void};
+
 export const test = base.extend<{ lab: {
   withTestData<T,R>(plan:TestDataPlan<T>, work:()=>Promise<R>):Promise<R>;
   verifyTestData(plan:RecoveryCheck):Promise<void>;
+  recoverTestData(plan:RecoveryPlan):Promise<void>;
   state(label:string,device:Device,locator:Locator):Promise<DeviceState>;
   withRestore<T,R>(plan:RestorePlan<T>, work:()=>Promise<R>):Promise<R>;
   precondition(condition:Precondition):Promise<void>;
@@ -313,10 +358,16 @@ export const test = base.extend<{ lab: {
 } }>({
   lab: async ({}, use, info) => {
     const record=recorder(info);
+    const hits=new Set<string>();
+    const collect=(key:string)=>{
+      if(hits.size<256 && /^[a-f0-9]{64}$/.test(key))hits.add(key);
+    };
+    if(process.env.TESTLAB_RUN_ID && !globals.__dolinaTestLabHelperHit)globals.__dolinaTestLabHelperHit=collect;
     try {await use({
       sensitive:record.sensitive,
       withTestData: (plan,work) => record.sensitive(()=>withTestData(info,plan,work),false),
-      verifyTestData: plan => record.sensitive(()=>verifyTestData(info,plan),false),
+      verifyTestData: plan => record.sensitive(()=>checkRecovery(info,plan),false),
+      recoverTestData: plan => record.sensitive(()=>checkRecovery(info,plan,plan),false),
       async state(label,device,locator) {
         if(!label.trim()||label.length>80)throw Error('需要简短的状态名称');
         const value=await device.state(locator);
@@ -348,10 +399,24 @@ export const test = base.extend<{ lab: {
         });
       },
       observe: (label, value, source) => evidence(info, 'observe', { label, value, source }),
-    });}finally{record.stop();}
+    });}finally{
+      if(globals.__dolinaTestLabHelperHit===collect)delete globals.__dolinaTestLabHelperHit;
+      record.stop();
+      if(hits.size)info.annotations.push({type:'_testlab.helpers',description:[...hits].join(',')});
+    }
   },
 });
 export { expect };
+
+// Opt-in entry points don't register a test in discovery or normal suites.
+// Use the same helper and assertions as the full case, with a fresh fixture.
+const debugIds=new Set<string>();
+export function debugStep(id:string, title:string, body:Parameters<typeof test>[2]) {
+  if(process.env.TESTLAB_DEBUG_STEP!==id || !process.env.TESTLAB_RUN_ID)return;
+  if(!/^[A-Za-z][\w-]{0,63}$/.test(id)||debugIds.has(id))throw Error('DEBUG_STEP_ID · 调试步骤标识无效或重复');
+  debugIds.add(id);
+  test(title+' @tl-step-'+id, body);
+}
 
 // Local emulator only. Re-check the mapping on every attempt, including retries
 // after a cold boot. Do not replace or remove another process's forwarding rule.
@@ -391,4 +456,4 @@ export async function withAndroidBackend<T>(
     }
   }
 }
-export { openDevice, permissionPrompt, testAccountTag, type DeviceWait, type DeviceNode, type DeviceState, type PermissionPrompt, type Device, type Locator, type DialogRule, type DeviceTree } from './device.mjs';
+export { openDevice, stateIn, type PageWait, permissionPrompt, testAccountTag, type DeviceWait, type DeviceNode, type DeviceState, type PermissionPrompt, type Device, type Locator, type DialogRule, type DeviceTree } from './device.mjs';

@@ -38,12 +38,15 @@
     "dist/reporter.mjs",
     "dist/rules.mjs",
     "dist/catalog.mjs",
+    "dist/code-index.mjs",
+    "dist/coverage.cjs",
     "dist/discovery.mjs",
     "dist/ios-driver.mjs",
     "dist/run-targets.mjs",
     "dist/write-guard.mjs",
     "dist/workflow.mjs",
     "dist/runs.mjs",
+    "dist/storage.mjs",
     "dist/server.mjs",
     "dist/source-config.mjs",
     "dist/source-run.mjs",
@@ -55,6 +58,17 @@
     "dist/writer.mjs",
     "dist/writes.json",
     "skills/testlab/SKILL.md",
+    "skills/testlab/references/accounts.md",
+    "skills/testlab/references/android.md",
+    "skills/testlab/references/authoring.md",
+    "skills/testlab/references/concurrency.md",
+    "skills/testlab/references/data.md",
+    "skills/testlab/references/devices.md",
+    "skills/testlab/references/ios.md",
+    "skills/testlab/references/network.md",
+    "skills/testlab/references/project.md",
+    "skills/testlab/references/reports.md",
+    "skills/testlab/references/team.md",
     "templates/project/kit/device.d.mts",
     "templates/project/kit/device.mjs",
     "templates/project/kit/index.ts",
@@ -150,7 +164,10 @@
         },
         "app_check": {"category":"read"},
         "diagnosis_delete": {"category":"destructive","uiOnly":true,"userAction":true},
+        "storage_status": {"category":"read","uiOnly":true},
+        "storage_manage": {"category":"destructive","uiOnly":true,"userAction":true},
         "experience_clear": {"category":"destructive","uiOnly":true,"userAction":true},
+        "device_unregister": {"category":"destructive","uiOnly":true,"userAction":true},
         "simulator_delete": {
           "category": "destructive",
           "uiOnly": true,
@@ -223,6 +240,10 @@
             "title": "准备测试工程和依赖",
             "preview": {"allow":["digest"],"parts":["内容摘要 {digest}"]}
           }
+        },
+        "helper_extract": {
+          "category":"execute",
+          "approval":{"title":"提取测试工程内的重复方法","preview":{"allow":["helper"],"parts":["{helper}"]}}
         },
         "project_inspect": {
           "category": "read"
@@ -435,7 +456,7 @@
         "name": "test",
         "description": "让 Agent 设计、运行和诊断测试",
         "session": {"skill":"testlab","server":"testlab","scope":"tests","placeholder":"想测试哪个功能？"},
-        "prompt": "按用户目标开展 UI 或接口自动化测试。纯抽象能力问答且没有项目上下文时简短回答。关联项目中询问当前能否写、跑或支持测试时，直接调用 project_inspect({draft:true,readiness:true})，一次完成项目、工具、环境、设备和团队的只读检查，不要求用户确认，不安装、不启动设备、不写文件。检测时只核实与目标有关的异常，不改动，追问只答变化和下一步。用户提到 Android、iOS、App、真机、模拟器、UI 测试或移动用例时，先调用 project_inspect 扫描项目根目录和所有已关联目录，按 platformStatus、platforms、directories 分别报告 iOS、Android 与后端，不能只在当前工作目录运行 shell 后下结论。platformStatus 为 missing 时说明缺口，ambiguous 时让用户在项目卡片选择目录。只有完成平台核对后才能继续移动准备、探索、运行或写用例。用户说“安装分支是 X”“测试分支用 X”“按 X 分支测试”或等价说法时，视为明确保存决定，不再追问是否适用。先用 project_inspect 查看所有关联目录的 branches，对实际存在该分支或远端跟踪分支的平台分别调用 source_target 保存，再用 project_inspect 核实 targets。分支只存在一个平台时只保存该平台，其余平台沿用各自本地分支并说明。找不到分支时报告缺口，禁止静默回退到 master。按各平台目标提交查询和构建。编写目标不明先询问。自动化用例先做只读预检。目标明确且当前权限足够时直接初始化、编写和调试。只有目标、范围、验收或数据影响需要用户决定时，才调用 dolina_ask_user 提一次方案。编写期间的所有试跑用 debug，仅明确正式运行时用 regression。只查能否开写或只要草稿时用 project_inspect({draft:true})，不查设备或运行工具。默认给简短步骤和预期，按需给代码。明确任务后用 project_inspect 核对现状和公共方法，首次检查就带当前测试目标 lessons.query 或已知 lessons.caseId，草稿也适用。核对适用条件后直接复用，recheck 先复验。正式复验通过后主动用 project_lesson_save 更新可复用做法。首次通过的项目特有做法须有正式回归和命名断言。自主使用已授权的原生工具、技能和其他服务，在临时副本里诊断并验证方案。业务工程不能修改，TypeScript 用例仅写入已确认的 tests 目录。区分草稿、环境阻塞和实际验证结果。探索返回登录前置条件时，用户给过测试账号就直接在设备上输入并登录，没给就提问要账号和验证码，也支持按要求切换账号。用户完成后重新读取设备状态，未验证成功就停在阻塞状态，不写依赖账号数据的用例，不改成另一条人工流程。"
+        "prompt": "按用户目标开展 UI 或接口自动化测试，遵循随包 testlab 技能。目标明确且权限足够时直接推进。只有用户要求先审或仍需用户决定时才询问，沿用有效授权。咨询按需回答，编写前用 project_inspect 按目标检索 reuse，优先复用已验证的方法，提取重复操作后复测受影响用例。编写和试跑用 debug，优先局部验证并复用已有操作，按交付范围完整复验。正式回归用 regression。"
       }
     ]
   }

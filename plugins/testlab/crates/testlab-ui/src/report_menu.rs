@@ -163,7 +163,7 @@ pub(super) fn open(ws: &mut Dashboard, w: &mut Window, cx: &mut Context<Dashboar
             },
         )),
     ];
-    if target.source.purge.is_some() && r.run.ended_at.is_some() {
+    if target.source.purge.is_some() && r.run.ended_at.is_some() && !r.run.kept {
         lines.push(Line::Rule);
         lines.push(Line::Item(
             Item::new(

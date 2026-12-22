@@ -88,3 +88,123 @@ test('a queued card names a local occupying run but does not leak serials or inv
   service.waiting.clear();
   assert.equal(read().phaseTitle,undefined);
 });
+
+test('two lanes advance independently, expose only image references and rebuild after a cold open',async t=>{
+  const {service,emit,read}=await session(t,{projects:['android','ios']});
+  for(const project of ['android','ios']){
+    const action={caseId:project,project,title:'example'};
+    emit({...action,kind:'case.begin'});
+    for(let i=0;i<(project==='ios'?3:2);i++){
+      const stepId=project+i;
+      emit({...action,kind:'step.begin',category:'test.step',stepId,title:stepId});
+      if(i===0)emit({...action,kind:'artifact',stepId,name:'picture.png',contentType:'image/png',body:Buffer.from('frame').toString('base64')});
+      emit({...action,kind:'step.end',stepId});
+    }
+  }
+  for(let i=0;i<2;i++){
+    const p=read();
+    assert.deepEqual(p.cases.map(c=>[c.stepCount,c.lastStep,c.frames[0].title]),[[2,'android1','android0'],[3,'ios2','ios0']]);
+    assert.doesNotMatch(JSON.stringify(p),/ZnJhbWU=/);
+    service.progressCache.clear();
+  }
+});
+
+test('history respects case, purpose, team, time, origin and environment',async t=>{
+  const params={projects:['ios'],grep:'@demo',environment:'local',purpose:'debug'};
+  const {service,id}=await session(t,params);
+  const origin=randomUUID();
+  const tag=(run,conversation)=>service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(run,conversation);
+  tag(id,origin);
+  const add=(patch,conversation=origin,at=0)=>{
+    const run=randomUUID();
+    service.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?,?)').run(run,run,JSON.stringify({...params,...patch}),'failed',1,new Date(at).toISOString(),new Date(at+1).toISOString());
+    tag(run,conversation);
+    return run;
+  };
+  const previous=add({projects:['android'],catalogKey:'old'});
+  add({purpose:'regression'});add({team:{scope:'x'}});add({grep:'@other'});add({environment:'different'});
+  add({},randomUUID());add({},origin,Date.now()+3600000);
+  assert.deepEqual(service.debugHistory(id).map(r=>r.runId),[id,previous]);
+});
+
+test('step colours survive title eviction, nested steps, retries and cold reads',async t=>{
+  const {service,emit,read}=await session(t,{projects:['android']});
+  const send=(kind,stepId,extra={})=>emit({kind,stepId,caseId:'a',title:'Step',project:'android',category:'test.step',...extra});
+  send('case.begin',undefined,{plannedSteps:140});
+  send('step.begin','outer');
+  for(let i=1;i<=130;i++){
+    send('step.begin',String(i));
+    send('step.end',String(i),{skipped:i===3,error:i===4?'failed':undefined});
+  }
+  assert.equal(read().cases[0].stepStates[0],'running');
+  send('step.end','outer',{durationMs:0});
+  for(let i=0;i<2;i++){
+    const item=read().cases[0];
+    assert.equal(item.trace.length,128);
+    assert.equal(item.stepStates.length,131);
+    assert.equal(item.plannedSteps,140);
+    assert.deepEqual(item.stepStates.slice(0,5),['passed','passed','passed','skipped','failed']);
+    service.progressCache.clear();
+  }
+  send('case.end',undefined,{outcome:'unexpected'});
+  send('case.begin',undefined,{attempt:1});
+  send('step.begin','again',{attempt:1});
+  assert.deepEqual(read().cases[0].stepStates,['running']);
+  assert.equal(read().cases[0].plannedSteps,undefined);
+});
+
+test('a declared step count reaches the live card and the stored report without using case totals',async t=>{
+  const {default:Reporter}=await import('../packages/plugin/dist/reporter.mjs');
+  const {service,id,emit,read}=await session(t,{projects:['ios']});
+  const reporter=new Reporter();
+  reporter.root='/fixture';
+  reporter.emit=(kind,data)=>emit({kind,...data});
+  const project=()=>({name:'ios'});
+  for(const [name,count] of [['fixed','24'],['dynamic','unknown']]){
+    reporter.onTestBegin({id:name,title:name,parent:{project},location:{file:'/fixture/tests.ts',line:1},
+      annotations:[{type:'testlab.steps',description:count}]},{retry:0,startTime:new Date()});
+  }
+  assert.deepEqual(read().cases.map(c=>c.plannedSteps),[24,undefined]);
+  assert.deepEqual(service.report(id).cases.map(c=>c.plannedSteps),[24,undefined]);
+});
+
+test('standalone evidence contributes one cell while attached evidence shares its owner',async t=>{
+  const {emit,read}=await session(t,{projects:['ios']});
+  const send=(kind,stepId,extra={})=>emit({kind,caseId:'a',stepId,project:'ios',title:'flow',...extra});
+  const evidence=[{kind:'observe',data:{label:'state',value:'private body'}}];
+  send('case.begin');
+  send('step.begin','1',{category:'test.attach'});
+  send('step.end','1',{evidence,durationMs:0});
+  send('step.begin','2',{category:'test.step'});
+  send('step.begin','3',{category:'test.attach'});
+  send('step.end','3',{evidence,evidenceStepId:'2'});
+  assert.deepEqual(read().cases[0].stepStates,['passed','running']);
+  assert.doesNotMatch(JSON.stringify(read()),/private body/);
+});
+
+test('opening history projects each platform separately, drops old attempts and excludes private evidence',async t=>{
+  const {id,service,emit}=await session(t,{purpose:'debug',grep:'checkout',projects:['android','ios']});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(id,randomUUID());
+  for(const project of ['ios','android']){
+    const send=(kind,props={})=>emit({kind,caseId:project,project,title:'Example',...props});
+    send('case.begin');
+    send('step.begin',{category:'test.step',title:'Open',stepId:'1'});
+    send('step.end',{stepId:'1',durationMs:1});
+    if(project==='ios'){
+      send('step.begin',{category:'test.step',title:'Confirm',stepId:'2'});
+      send('step.end',{stepId:'2',error:'private error'});
+      send('case.end',{outcome:'unexpected'});
+    }else send('case.end',{outcome:'expected'});
+  }
+  assert.equal(service.debugHistory(id)[0].lanes,undefined);
+  const [entry]=service.debugHistory(id,true);
+  assert.deepEqual(entry.lanes,[{project:'ios',steps:2,state:'failed',failure:{step:2,title:'Confirm'}},
+    {project:'android',steps:1,state:'passed'}]);
+  assert.doesNotMatch(JSON.stringify(entry),/private error/);
+  const retry={caseId:'ios',attempt:1,project:'ios',title:'Retry'};
+  emit({...retry,kind:'case.begin'});
+  emit({...retry,kind:'step.begin',category:'test.step',stepId:'3'});
+  emit({...retry,kind:'step.end',stepId:'3',durationMs:0});
+  emit({...retry,kind:'case.end',outcome:'expected'});
+  assert.deepEqual(service.debugHistory(id,true)[0].lanes[0],{project:'ios',steps:1,state:'passed'});
+});

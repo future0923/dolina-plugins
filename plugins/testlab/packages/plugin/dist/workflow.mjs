@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {lstatSync,readFileSync,realpathSync,readdirSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
 // Read only the conventional kit and file names, never load project code
 // during preflight. A custom kit needs review; it is never silently replaced.
@@ -35,8 +36,14 @@ export function authoring(tests) {
     }
   }
   scan('',0);
+  // Expose only the shipped template directory, never run or rewrite a project.
+  if(Object.values(result.kit).some(value=>value!=='current'))
+    result.kitTemplate=fileURLToPath(new URL('../templates/project/kit/',import.meta.url));
   return result;
 }
+
+export const authoringPolicy='新建或修改自动化用例先做只读预检。传 lessons.query 查 preflight.reuse，按用途和适用条件复用。共享前核实依赖，修改后复测受影响用例。沿用已有授权，不重复问。编写期一律 debug，先用 debugStep 和 select.step 单独验证不稳定步骤，独立场景用 select.caseTag，复用已有页面和公共方法。修复后按完整范围复验，明确正式运行才用 regression。';
+const startWriting='只有用户要求先审，或目标、范围、验收、数据影响需要用户决定时才提一次方案。目标明确且权限足够时直接';
 
 // Report the next safe authoring step without initializing, opening a
 // device, or treating missing execution dependencies as a writing block.
@@ -55,14 +62,14 @@ export function gettingStarted(info, files) {
   if (team?.pending || (team?.version && team.issue))
     return hint('review_team','先核实团队副本和待同步变更，保留已有文件。');
   if (!entries.length && !team?.version)
-    return hint('new','目标明确且要写入时，先完成只读预检，再直接准备测试工程并安装依赖，经当前会话授权调用 project_init。只有范围、验收或数据影响需要用户决定时才提一次方案。');
+    return hint('new',startWriting+'用 project_init 准备测试工程并安装依赖。');
   if (!config) return hint('review','核对现有目录和测试配置，不在非空目录初始化。');
   if (!runner && team?.version)
     return hint('team_dependencies','复核团队套件和 digest 后，用 project_init 只安装依赖，不覆盖套件。');
   if (!runner) return hint('dependencies','复用现有工程。先核对包管理器和缺失依赖，运行前按授权补齐，不重新初始化。');
   if (files.truncated || files.specFiles.length)
-    return hint('existing','查看已有用例和公共方法，按目标补充或修改，避免重复。');
-  return hint('first_case','可开始设计第一条用例。先展示步骤和预期，获同意再写入。');
+    return hint('existing',startWriting+'复用已有用例和公共方法，按目标补充或修改，避免重复。');
+  return hint('first_case',startWriting+'按已确定的步骤和预期编写第一条用例。');
 }
 
 // The execution purpose is part of the idempotent run, not inferred from a

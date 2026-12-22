@@ -166,3 +166,21 @@ test('offline target blocks a known app before loading the SDK or spawning Playw
   assert.equal(f.service.start(args).runId,runId);
   assert.throws(()=>f.service.start({...args,appId:'other.app'}),/CONFLICT/);
 });
+
+test('desktop preflight pauses before enqueue and skipping leaves the proxy idle for this run only',async t=>{
+  const {service,done}=await fixture(t);
+  const writes=[];
+  service.network={key:'ios:fixture-ios',serial:'fixture-ios',platform:'ios',fingerprint:'mock',epoch:0,
+    child:{stdin:{write:v=>writes.push(v)}}};
+  const click=(extra={})=>service.start({projects:['ios'],environment:'test',requestId:randomUUID(),...extra},
+    undefined,undefined,undefined,undefined,undefined,undefined,undefined,true);
+  assert.equal(click().networkCheck.device.id,'fixture-ios');
+  assert.equal(service.db.prepare('SELECT count(*) AS n FROM runs').get().n,0);
+  assert.equal(await done(click({skipCapture:true}).runId),'passed');
+  assert.equal(await done(click({projects:['api']}).runId),'passed');
+  assert.deepEqual(writes,[]);
+  service.network.connected=true;
+  assert.equal(await done(click().runId),'passed');
+  assert.deepEqual(writes,['1\n','0\n']);
+  service.network=null;
+});

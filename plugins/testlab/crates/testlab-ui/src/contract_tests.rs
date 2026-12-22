@@ -72,6 +72,7 @@ fn ordinary_service_preserves_the_legacy_page_review_and_actions() {
         "start",
         "devices",
         "networkConfigure",
+        "unregisterPhone",
         "deleteSimulator",
         "clearExperience",
         "deleteDiagnosis",
@@ -79,6 +80,7 @@ fn ordinary_service_preserves_the_legacy_page_review_and_actions() {
         "retry",
         "control",
         "purge",
+        "storageManage",
         "bind",
         "forget",
     ]
@@ -108,6 +110,8 @@ fn missing_or_misdeclared_operations_cannot_mount_or_show_a_trusted_review() {
         "report",
         "artifact",
         "purge",
+        "storageStatus",
+        "storageManage",
         "explore",
         "trace",
         "control",
@@ -118,6 +122,7 @@ fn missing_or_misdeclared_operations_cannot_mount_or_show_a_trusted_review() {
         "devices",
         "networkConfigure",
         "networkStatus",
+        "unregisterPhone",
         "deleteSimulator",
         "clearExperience",
         "deleteDiagnosis",
@@ -192,6 +197,19 @@ fn database(index: usize) -> Connection {
 }
 
 #[test]
+fn a_run_error_does_not_blame_the_first_successful_step() {
+    let mut attempt: Attempt = serde_json::from_value(json!({
+        "steps":[{"title":"first"},{"title":"second"}],
+        "checks":[],"observations":[],"error":"environment unavailable"
+    }))
+    .unwrap();
+    assert_eq!(attempt.initial_step(), Some(0));
+    assert_eq!(attempt.failed_step(), None);
+    attempt.steps[1].error = Some("timeout".into());
+    assert_eq!(attempt.failed_step(), Some(1));
+}
+
+#[test]
 fn legacy_references_resolve_per_project_and_keep_purged_evidence() {
     let requests: Vec<Value> = serde_json::from_str(REQUESTS).unwrap();
     assert_eq!(requests[0]["request"], requests[1]["request"]);
@@ -250,6 +268,7 @@ struct Replay {
     status_after_error: Option<Value>,
     outages: Mutex<usize>,
     reports: Vec<Value>,
+    archived: Mutex<bool>,
     experience: Mutex<Option<Value>>,
     screenshots: HashMap<(String, String), Value>,
     devices: Mutex<Vec<Value>>,
@@ -257,10 +276,32 @@ struct Replay {
     candidates: Vec<Value>,
     trace: Mutex<Value>,
     progress: Mutex<Option<Value>>,
+    preflight: bool,
+    proxy: Mutex<Option<Value>>,
     calls: Mutex<Vec<(String, Value)>>,
 }
 
 impl Replay {
+    fn storage(&self) -> Value {
+        let calls = self.calls.lock().unwrap();
+        let last = |op: &str| {
+            calls
+                .iter()
+                .rev()
+                .find(|(k, a)| k == "storage_manage" && a["action"] == op)
+        };
+        let days = last("save")
+            .map(|(_, a)| a["days"].clone())
+            .unwrap_or(json!({"debug":8,"regression":90,"files":14}));
+        let keep = last("pin").is_some_and(|(_, a)| a["keep"] == true);
+        let items = if last("clean").is_some() {
+            json!([])
+        } else {
+            json!([{"id":"demo","name":"test order","type":"debug","age":9,"keep":keep,"busy":false,
+                "expired":!keep,"purge":!keep,"files":12000,"details":1200,"release":if keep {0} else {13200}}])
+        };
+        json!({"days":days,"token":"batch","items":items})
+    }
     fn active_status() -> Value {
         json!({"step":"active","project":"project-0","actor":"me","admin":true,"version":6,
             "team":{"connection":"c","label":"Demo QA","host":"db.demo.local","port":3306,"database":"dolina_testlab","usedBy":["project-0"]},
@@ -293,11 +334,15 @@ impl Tools for Replay {
     fn active(&self) -> bool {
         true
     }
-    fn read_once(&self, tool: &str, args: &Value) -> Result<Value, dolina_gpui::read_recovery::ReadFailure> {
+    fn read_once(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Value, dolina_gpui::read_recovery::ReadFailure> {
         let mut remaining = self.outages.lock().unwrap();
         if tool == "workspace_snapshot" && *remaining > 0 {
             *remaining -= 1;
-            self.calls.lock().unwrap().push((tool.into(),args.clone()));
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
             return Err(dolina_gpui::read_recovery::ReadFailure::Database);
         }
         drop(remaining);
@@ -326,6 +371,9 @@ impl Tools for Replay {
                 Some("experience") => Ok(json!({
                     "experience":self.experience.lock().unwrap().clone().unwrap_or(json!({}))
                 })),
+                Some("deviceStatus") if !self.candidates.is_empty() => Ok(json!({
+                    "devices":*self.devices.lock().unwrap(),"candidates":self.candidates
+                })),
                 Some("devices" | "deviceStatus") => Ok(json!({"pending":true})),
                 _ => panic!("unexpected snapshot arguments: {args}"),
             },
@@ -333,9 +381,10 @@ impl Tools for Replay {
                 json!({"runs":list(),"catalog":self.catalog,"catalogIssue":self.catalog_issue,"mysql":self.team_cases.is_some(),
                     "teamCases":self.team_cases,"devices":*self.devices.lock().unwrap(),"candidates":self.candidates,"experience":self.experience.lock().unwrap().clone().unwrap_or(json!({}))}),
             ),
-            "network_status" => Ok(
-                json!({"state":"off","settings":{"bind":"127.0.0.1","peer":"127.0.0.1","domains":"api.demo.test"}}),
-            ),
+            "storage_status" => Ok(self.storage()),
+            "network_status" => Ok(self.proxy.lock().unwrap().clone().unwrap_or_else(||
+                json!({"state":"off","settings":{"bind":"127.0.0.1","peer":"127.0.0.1","domains":"api.demo.test"}})
+            )),
             "project_list" => Ok(json!({"projects":[]})),
             "explore_status" => Ok(self.trace.lock().unwrap().clone()),
             "explore_export" => {
@@ -348,12 +397,17 @@ impl Tools for Replay {
                 }
                 Ok(json!(runs))
             }
+            "run_report" if args["historyOnly"]==true => Ok(json!({"history":list(),"retention":7})),
             "run_report" => self
                 .reports
                 .iter()
                 .find(|r| r["run"]["runId"] == args["runId"])
                 .cloned()
                 .map(|mut r| {
+                    if *self.archived.lock().unwrap() {
+                        r["run"]["archived"] = json!(true);
+                        r["cases"] = json!([]);
+                    }
                     for (name, args) in self.calls.lock().unwrap().iter() {
                         if name == "diagnosis_delete" && r["run"]["runId"] == args["runId"] {
                             r["diagnoses"]
@@ -378,17 +432,33 @@ impl Tools for Replay {
     }
     fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
         if tool == "run_start" {
+            if self.preflight && args["skipCapture"] != true {
+                self.calls.lock().unwrap().push((tool.into(), args));
+                return Ok(json!({"structuredContent":{"networkCheck":{
+                    "title":"iPhone","device":{"id":"source","platform":"ios"},
+                    "state":{"state":"waiting","fingerprint":"ab".repeat(32),"settings":{"bind":"127.0.0.1","peer":"127.0.0.1","domains":"api.demo.test"}}
+                }}}));
+            }
             self.calls.lock().unwrap().push((tool.into(), args));
-            let run = self.reports.iter().find(|r| r["run"]["purpose"] == "regression")
+            let run = self
+                .reports
+                .iter()
+                .find(|r| r["run"]["purpose"] == "regression")
                 .ok_or("unexpected run request")?;
             return Ok(json!({"structuredContent":{"runId":run["run"]["runId"]}}));
+        }
+        if tool == "storage_manage" {
+            self.calls.lock().unwrap().push((tool.into(), args));
+            return Ok(json!({"structuredContent":self.storage()}));
         }
         if tool == "team_bind" {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
             let members = json!({"members":[{"name":"me","admin":true},{"name":"zhang","admin":false,"firstLogin":"2026-01-02T03:04:05Z"},{"name":"li","admin":false}]});
             let data = match args["op"].as_str() {
                 Some("members" | "createUser" | "resetPassword" | "removeUser") => members,
-                Some("check") => json!({"connection":"c","label":"Demo QA","projects":[{"id":"project-0","version":6},{"id":"mall","version":2}]}),
+                Some("check") => {
+                    json!({"connection":"c","label":"Demo QA","projects":[{"id":"project-0","version":6},{"id":"mall","version":2}]})
+                }
                 Some("login" | "update" | "publish") => Self::active_status(),
                 Some("local") => json!({"step":"local","project":"project-0","teams":[]}),
                 op => panic!("unexpected team operation {op:?}"),
@@ -396,8 +466,14 @@ impl Tools for Replay {
             return Ok(json!({"structuredContent":data}));
         }
         if tool == "network_configure" {
-            assert_eq!(args["id"], "source");
-            assert_eq!(args["platform"], "ios");
+            assert!(
+                self.devices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| { d["id"] == args["id"] && d["platform"] == args["platform"] }),
+                "network configuration must target a registered device"
+            );
             let state = if args["action"] == "start" {
                 assert_eq!(args["domains"], "api.demo.test");
                 "waiting"
@@ -434,9 +510,12 @@ impl Tools for Replay {
         }
         if tool == "experience_clear" {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            let mut data=self.experience.lock().unwrap();
-            if let Some(id)=args.get("id"){
-                data.as_mut().unwrap()["rows"].as_array_mut().unwrap().retain(|row|row["id"]!=*id);
+            let mut data = self.experience.lock().unwrap();
+            if let Some(id) = args.get("id") {
+                data.as_mut().unwrap()["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|row| row["id"] != *id);
             } else {
                 data.take();
             }
@@ -448,6 +527,13 @@ impl Tools for Replay {
               "title":"源码目录", "status":{"tone":"done", "text":"已选择"},
               "rows":[{"label":"Android", "text":"`app-b`"}]
             }}}));
+        }
+        if tool == "device_unregister" {
+            self.devices.lock().unwrap().retain(|d| {
+                d["kind"] != "device" || d["id"] != args["id"] || d["platform"] != args["platform"]
+            });
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            return Ok(json!({"structuredContent":args}));
         }
         if tool == "simulator_delete" || (tool == "device_manage" && args["action"] == "reset") {
             if tool == "simulator_delete" {
@@ -490,9 +576,16 @@ impl Tools for Replay {
             panic!("unexpected write: {tool}")
         }
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
-        self.devices.lock().unwrap().push(json!({
-            "platform":args["platform"],"id":args["id"],"name":"Fixture","state":"idle"
-        }));
+        let mut device = self
+            .candidates
+            .iter()
+            .find(|d| d["platform"] == args["platform"] && d["id"] == args["id"])
+            .cloned()
+            .unwrap_or_else(
+                || json!({"platform":args["platform"],"id":args["id"],"name":"Fixture"}),
+            );
+        device["state"] = json!("idle");
+        self.devices.lock().unwrap().push(device);
         Ok(json!({"structuredContent":{"ok":true}}))
     }
     fn revision(&self, _: bool) -> u64 {
@@ -524,20 +617,35 @@ fn old_daemon_uses_a_full_snapshot_only_for_the_overview() {
             ..Default::default()
         });
         let target = backend.target();
-        assert!(matches!(target.fetch(None, json!({"section":"open"})), Ok(Loaded::Runs(_))));
-        assert_eq!(backend.calls.lock().unwrap()[2], ("workspace_snapshot".into(), json!({})));
+        assert!(matches!(
+            target.fetch(None, json!({"section":"open"})),
+            Ok(Loaded::Runs(_))
+        ));
+        assert_eq!(
+            backend.calls.lock().unwrap()[2],
+            ("workspace_snapshot".into(), json!({}))
+        );
         assert!(target.fetch(None, json!({"section":"devices"})).is_err());
     }
-    for status in [json!({"step":"active","workspaceSections":true}),json!({"step":"login"}),
-        json!({"step":"offline","error":"数据库不存在，请先创建专用库"})] {
+    for status in [
+        json!({"step":"active","workspaceSections":true}),
+        json!({"step":"login"}),
+        json!({"step":"offline","error":"数据库不存在，请先创建专用库"}),
+    ] {
         let backend = Arc::new(Replay {
             status_after_error: Some(status.clone()),
             ..Default::default()
         });
-        let error = backend.target().fetch(None, json!({"section":"open"})).err().unwrap();
+        let error = backend
+            .target()
+            .fetch(None, json!({"section":"open"}))
+            .err()
+            .unwrap();
         let expected = match status["step"].as_str() {
             Some("login") => "请先登录 Test Lab",
-            Some("offline") => "连不上团队数据库（数据库不存在，请先创建专用库）。可以从团队菜单重新登录，或改回只在本机。",
+            Some("offline") => {
+                "连不上团队数据库（数据库不存在，请先创建专用库）。可以从团队菜单重新登录，或改回只在本机。"
+            }
             _ => "read failed",
         };
         assert_eq!(error, expected);
@@ -557,10 +665,14 @@ fn debug_runs_stay_available_to_chat_and_direct_links_only() {
     let target = replay.target();
     assert_eq!(target.run_states(None).unwrap().len(), 2);
     assert_eq!(target.run_states(Some("regression")).unwrap().len(), 1);
-    let Loaded::Runs(history) = target.read(None).unwrap() else { panic!() };
+    let Loaded::Runs(history) = target.read(None).unwrap() else {
+        panic!()
+    };
     assert_eq!(history.runs.len(), 1);
     assert_ne!(history.runs[0].run_id, run);
-    let Loaded::Report(report) = target.read(Some(&run)).unwrap() else { panic!() };
+    let Loaded::Report(report) = target.read(Some(&run)).unwrap() else {
+        panic!()
+    };
     assert_eq!(report.run.run_id, run);
 }
 
@@ -610,7 +722,10 @@ fn failed_report_falls_back_from_progress_to_read_only_evidence() {
         *backend.calls.lock().unwrap(),
         vec![
             ("workspace_snapshot".to_owned(), json!({})),
-            ("run_report".to_owned(), json!({"runId":run.run_id})),
+            (
+                "run_report".to_owned(),
+                json!({"runId":run.run_id,"card":true})
+            ),
         ]
     );
 }
@@ -626,7 +741,11 @@ fn registered_simulator_is_read_by_a_new_dashboard_session() {
         )
         .unwrap();
     drop(target);
-    let Loaded::Runs(list) = backend.target().fetch(None, json!({"refresh":true})).unwrap() else {
+    let Loaded::Runs(list) = backend
+        .target()
+        .fetch(None, json!({"refresh":true}))
+        .unwrap()
+    else {
         panic!()
     };
     assert!(
@@ -849,7 +968,10 @@ mod visual {
     #[gpui_kit::test]
     fn reconnects_automatically_once_and_cancels_stale_retries(cx: &mut TestAppContext) {
         let scope = sdk::Scope::default();
-        let replay = Arc::new(Replay { outages: Mutex::new(2), ..Default::default() });
+        let replay = Arc::new(Replay {
+            outages: Mutex::new(2),
+            ..Default::default()
+        });
         let (_probe, handle, view) = cx.update(|cx| {
             gpui_kit::init(cx);
             let probe = cx.new(|cx| MenuProbe {
@@ -879,15 +1001,34 @@ mod visual {
         });
         let mut window = VisualTestContext::from_window(handle, cx);
         window.simulate_resize(gpui_kit::size(px(680.), px(950.)));
-        let reads = || replay.calls.lock().unwrap().iter().filter(|(name,_)| name == "workspace_snapshot").count();
-        let statuses = || replay.calls.lock().unwrap().iter().filter(|(name,_)| name == "team_status").count();
+        let reads = || {
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "workspace_snapshot")
+                .count()
+        };
+        let statuses = || {
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "team_status")
+                .count()
+        };
         window.run_until_parked();
         // The header chip reads the team once on mount; retries never re-read it.
         let mounted = statuses();
         assert!(mounted <= 1);
         window.update(|w, cx| {
             w.render_frame(cx);
-            assert_eq!(page(&view,cx).reconnecting[&None], "暂时无法连接团队数据库，正在自动重试。");
+            assert_eq!(
+                page(&view, cx).reconnecting[&None],
+                "暂时无法连接团队数据库，正在自动重试。"
+            );
             w.press("enter", cx);
         });
         window.run_until_parked();
@@ -899,21 +1040,28 @@ mod visual {
         window.run_until_parked();
         assert_eq!(reads(), 2);
         window.executor().advance_clock(Duration::from_millis(1));
-        ready(&mut window, &view, |p| p.loaded && p.reconnecting.is_empty());
+        ready(&mut window, &view, |p| {
+            p.loaded && p.reconnecting.is_empty()
+        });
         assert_eq!(reads(), 3);
         let interrupt = |window: &mut VisualTestContext| {
             *replay.outages.lock().unwrap() = 1;
-            window.update(|w,cx| view.update(cx, |v,cx| v.load_test_reports(None,w,cx)));
+            window.update(|w, cx| view.update(cx, |v, cx| v.load_test_reports(None, w, cx)));
             window.run_until_parked();
-            window.update(|w,cx| {
+            window.update(|w, cx| {
                 w.render_frame(cx);
-                assert!(page(&view,cx).reconnecting.contains_key(&None));
+                assert!(page(&view, cx).reconnecting.contains_key(&None));
             });
         };
         interrupt(&mut window);
-        window.simulate_resize(gpui_kit::size(px(500.),px(760.)));
-        window.update(|w,cx| { w.render_frame(cx); w.click("tl-retry",cx); });
-        ready(&mut window, &view, |p| !p.loading && p.reconnecting.is_empty());
+        window.simulate_resize(gpui_kit::size(px(500.), px(760.)));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-retry", cx);
+        });
+        ready(&mut window, &view, |p| {
+            !p.loading && p.reconnecting.is_empty()
+        });
         window.executor().advance_clock(Duration::from_secs(2));
         window.run_until_parked();
         assert_eq!(reads(), 5, "manual retry superseded the original timer");
@@ -922,7 +1070,11 @@ mod visual {
         window.executor().advance_clock(Duration::from_secs(2));
         window.run_until_parked();
         assert_eq!(reads(), 6, "a closed page must not reconnect");
-        assert_eq!(statuses(), mounted, "reconnecting must not re-read the team");
+        assert_eq!(
+            statuses(),
+            mounted,
+            "reconnecting must not re-read the team"
+        );
     }
 
     #[gpui_kit::test]
@@ -1023,7 +1175,11 @@ mod visual {
         scope: &sdk::Scope,
         replay: &Arc<Replay>,
         cx: &mut TestAppContext,
-    ) -> (Entity<MenuProbe>, gpui_kit::AnyWindowHandle, Entity<Dashboard>) {
+    ) -> (
+        Entity<MenuProbe>,
+        gpui_kit::AnyWindowHandle,
+        Entity<Dashboard>,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let probe = cx.new(|cx| MenuProbe {
@@ -1031,7 +1187,11 @@ mod visual {
                 menu: Menu::new(
                     cx,
                     scope.lifetime(),
-                    |_: &mut MenuProbe, _, _, _, _, _, _| {},
+                    |state: &mut MenuProbe, lines, title, outline, place, w, cx| {
+                        if title == "设备操作" {
+                            pick_device_action(state, lines, title, outline, place, w, cx);
+                        }
+                    },
                 ),
             });
             let (handle, view) = gpui_kit::open_window(Default::default(), cx, |w, cx| {
@@ -1061,6 +1221,75 @@ mod visual {
     }
 
     #[gpui_kit::test]
+    fn storage_dialog_protects_records_and_requires_explicit_cleanup(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            catalog: Some(json!([])),
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded);
+        let click = |window: &mut VisualTestContext, id: &'static str| {
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                w.click(id, cx);
+            });
+            window.run_until_parked();
+        };
+        click(&mut window, "tl-tab-0");
+        click(&mut window, "tl-storage");
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-storage-panel");
+            w.press("enter", cx);
+        });
+        click(&mut window, "ts-manage");
+        click(&mut window, "ts-filter-3");
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("ts-keep-demo").is_none());
+        });
+        click(&mut window, "ts-filter-1");
+        click(&mut window, "ts-keep-demo");
+        click(&mut window, "ts-filter-3");
+        click(&mut window, "ts-keep-demo");
+        click(&mut window, "ts-back");
+        click(&mut window, "ts-defaults");
+        click(&mut window, "ts-save");
+        click(&mut window, "ts-preview");
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("enter", cx);
+        });
+        click(&mut window, "ts-cancel");
+        window.simulate_resize(gpui_kit::size(px(520.), px(860.)));
+        click(&mut window, "ts-preview");
+        click(&mut window, "ts-confirm");
+        click(&mut window, "ts-close");
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("tl-storage-panel").is_none());
+        });
+        let calls = replay.calls.lock().unwrap();
+        let changes: Vec<_> = calls
+            .iter()
+            .filter(|(k, _)| k == "storage_manage")
+            .map(|(_, a)| a.clone())
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                json!({"action":"pin","runId":"demo","keep":true}),
+                json!({"action":"pin","runId":"demo","keep":false}),
+                json!({"action":"save","days":{"debug":7,"files":14,"regression":90}}),
+                json!({"action":"clean","token":"batch"}),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
     fn team_dialogs_focus_fields_and_return_to_the_member_list(cx: &mut TestAppContext) {
         let scope = sdk::Scope::default();
         let replay = Arc::new(Replay {
@@ -1074,8 +1303,14 @@ mod visual {
         window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
         ready(&mut window, &view, |p| p.loaded && p.team.is_some());
         let ops = |replay: &Replay| -> Vec<String> {
-            replay.calls.lock().unwrap().iter().filter(|(t, _)| t == "team_bind")
-                .map(|(_, a)| a["op"].as_str().unwrap_or_default().to_owned()).collect()
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t == "team_bind")
+                .map(|(_, a)| a["op"].as_str().unwrap_or_default().to_owned())
+                .collect()
         };
         // Members: no button holds focus, so Enter does nothing.
         window.update(|w, cx| view.update(cx, |ws, cx| ws.team_dialog(team::Kind::Members, w, cx)));
@@ -1100,7 +1335,15 @@ mod visual {
             w.find("tl-team-members");
         });
         assert_eq!(ops(&replay), ["members", "resetPassword", "members"]);
-        let reset = replay.calls.lock().unwrap().iter().find(|(_, a)| a["op"] == "resetPassword").unwrap().1.clone();
+        let reset = replay
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, a)| a["op"] == "resetPassword")
+            .unwrap()
+            .1
+            .clone();
         assert_eq!(reset["username"], "zhang");
         assert!(reset["password"].as_str().unwrap().len() >= 9);
         window.update(|w, cx| {
@@ -1135,7 +1378,16 @@ mod visual {
         window.run_until_parked();
         let ops = ops(&replay);
         assert_eq!(ops.last().map(String::as_str), Some("check"));
-        let check = replay.calls.lock().unwrap().iter().rev().find(|(t, _)| t == "team_bind").unwrap().1.clone();
+        let check = replay
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(t, _)| t == "team_bind")
+            .unwrap()
+            .1
+            .clone();
         assert_eq!(check["connection"], "c");
         // The run menu names what each batch does.
         window.update(|w, cx| {
@@ -1182,11 +1434,20 @@ mod visual {
             assert!(w.try_find("tl-empty-agent").is_none());
         });
         window.run_until_parked();
-        assert!(replay.calls.lock().unwrap().iter().all(|(tool,_)| tool != "run_start"));
+        assert!(
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool != "run_start")
+        );
     }
 
     #[gpui_kit::test]
-    fn empty_catalog_with_history_shows_cases_guidance_and_preserves_history(cx: &mut TestAppContext) {
+    fn empty_catalog_with_history_shows_cases_guidance_and_preserves_history(
+        cx: &mut TestAppContext,
+    ) {
         let scope = sdk::Scope::default();
         let replay = Arc::new(Replay {
             split: true,
@@ -1244,7 +1505,14 @@ mod visual {
                 w.click("tl-tab-4", cx);
             });
         }
-        assert!(replay.calls.lock().unwrap().iter().all(|(tool,_)| tool != "run_start"));
+        assert!(
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool != "run_start")
+        );
     }
 
     #[gpui_kit::test]
@@ -1274,15 +1542,29 @@ mod visual {
             let p = page(&view, cx);
             assert_eq!(p.tab, 4);
             assert_eq!(p.overview.runs.len(), 1);
-            assert!(w.find("tl-team-sync").bounds().bottom() < w.find("tl-launch-row-0").bounds().top());
-            assert_eq!(p.launch_notice("one", &[]), "已开始「List A」 · android + ios · 团队 v6，在「运行记录」里看进度");
-            assert_eq!(p.launch_notice("two", &[]), "已开始「List B」 · api，在「运行记录」里看进度");
-            assert_eq!(p.catalog_args("one").unwrap()["projects"], json!(["android","ios"]));
+            assert!(
+                w.find("tl-team-sync").bounds().bottom() < w.find("tl-launch-row-0").bounds().top()
+            );
+            assert_eq!(
+                p.launch_notice("one", &[]),
+                "已开始「List A」 · android + ios · 团队 v6，在「运行记录」里看进度"
+            );
+            assert_eq!(
+                p.launch_notice("two", &[]),
+                "已开始「List B」 · api，在「运行记录」里看进度"
+            );
+            assert_eq!(
+                p.catalog_args("one").unwrap()["projects"],
+                json!(["android", "ios"])
+            );
             assert_eq!(p.catalog_args("two").unwrap()["projects"], json!(["api"]));
             assert!(p.catalog_args("missing").is_none());
             let search = w.find("tl-launch-search").bounds();
             assert_eq!(search.size.width, px(250.));
-            assert_eq!(search.right(), w.find("tl-launch-row-0").bounds().right() + px(1.));
+            assert_eq!(
+                search.right(),
+                w.find("tl-launch-row-0").bounds().right() + px(1.)
+            );
             w.click("tl-launch-target-1", cx);
             w.render_frame(cx);
             assert!(w.try_find("tl-target-menu").is_none());
@@ -1351,9 +1633,14 @@ mod visual {
             w.click("tl-launch-now-0", cx);
         });
         // A case started from the list stays on the list.
-        ready(&mut window, &view, |p| p.tab == 4 && !p.starting && !p.loading && p.report.is_none());
+        ready(&mut window, &view, |p| {
+            p.tab == 4 && !p.starting && !p.loading && p.report.is_none()
+        });
         let calls = replay.calls.lock().unwrap();
-        let launches: Vec<_> = calls.iter().filter(|(tool, _)| tool == "run_start").collect();
+        let launches: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "run_start")
+            .collect();
         assert_eq!(launches.len(), 1);
         let args = &launches[0].1;
         assert_eq!(args["projects"], json!(["ios"]));
@@ -1361,6 +1648,54 @@ mod visual {
         assert_eq!(args["purpose"], "regression");
         assert_eq!(args["environment"], "local");
         assert!(args["requestId"].as_str().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn network_preflight_keeps_the_pending_selection_until_explicit_skip(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let mut report: Value = serde_json::from_str(REPORTS[1]).unwrap();
+        report["run"]["purpose"] = json!("regression");
+        let replay = Arc::new(Replay {
+            reports: vec![report],
+            preflight: true,
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(470.), px(860.)));
+        ready(&mut window, &view, |p| p.loaded);
+        window.update(|w, cx| {
+            view.update(cx, |ws, cx| {
+                ws.start_desktop_tests(
+                    &replay.target(),
+                    Some("run_start".into()),
+                    json!({"projects":["ios"],"catalogKey":"only","environment":"staging"}),
+                    None,
+                    w,
+                    cx,
+                )
+            });
+        });
+        ready(&mut window, &view, |p| !p.starting);
+        window.executor().advance_clock(Duration::from_millis(350));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("enter", cx);
+            w.render_frame(cx);
+            assert!(w.find("tl-net-skip").visible());
+            w.click("tl-net-skip", cx);
+        });
+        ready(&mut window, &view, |p| p.report.is_some());
+        let calls = replay.calls.lock().unwrap();
+        let launches: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "run_start")
+            .collect();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[1].1["skipCapture"], true);
+        assert_eq!(launches[1].1["catalogKey"], "only");
+        assert_eq!(launches[1].1["projects"], json!(["ios"]));
+        assert_eq!(launches[1].1["environment"], "staging");
     }
 
     #[gpui_kit::test]
@@ -1571,6 +1906,26 @@ mod visual {
             assert!(w.find("tl-ios-trust").visible());
             assert!(w.find("tl-net-fingerprint").visible());
             assert!(w.find("tl-net-check").visible());
+            w.click("tl-net-expand", cx);
+            w.render_frame(cx);
+            assert!(w.find("tl-net-manual").visible());
+            w.click("tl-net-preview", cx);
+            w.render_frame(cx);
+            assert!(w.find("tl-net-validate").visible());
+            w.click("tl-net-desktop", cx);
+            w.render_frame(cx);
+            *replay.proxy.lock().unwrap() =
+                Some(json!({"state":"connected","visited":true,"fingerprint":"ab".repeat(32)}));
+            w.click("tl-net-check", cx);
+        });
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("tl-net-finish").visible());
+            w.press("enter", cx);
+            w.render_frame(cx);
+            assert!(w.find("tl-net-finish").visible());
+            *replay.proxy.lock().unwrap() = None;
             w.click("tl-net-stop", cx);
         });
         window.run_until_parked();
@@ -1614,6 +1969,154 @@ mod visual {
             ]
         );
         window.update(|_, cx| assert!(page(&view, cx).overview.devices.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn remove_phone_requires_confirmation_and_refreshes_cards(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            split: true,
+            devices: Mutex::new(vec![
+                json!({"platform":"android","id":"physical","name":"A","kind":"device","state":"idle"}),
+                json!({"platform":"ios","id":"new","name":"B","kind":"device","state":"offline"}),
+            ]),
+            candidates: vec![
+                json!({"platform":"ios","id":"new","name":"B","kind":"device","state":"device"}),
+            ],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded && !p.fleet_loading);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-tab-2", cx);
+        });
+        ready(&mut window, &view, |p| {
+            p.overview.devices.len() == 2 && !p.fleet_loading && !p.shots.is_loading()
+        });
+        let removals = || {
+            replay
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "device_unregister")
+                .map(|(_, args)| args.clone())
+                .collect::<Vec<_>>()
+        };
+        for (index, (id, platform)) in [("physical", "android"), ("new", "ios")]
+            .into_iter()
+            .enumerate()
+        {
+            window.simulate_resize(gpui_kit::size(
+                px(if index == 0 { 1120. } else { 690. }),
+                px(950.),
+            ));
+            for confirm in [false, true] {
+                window.update(|w, cx| {
+                    w.render_frame(cx);
+                    PICK.set("移除真机");
+                    if confirm {
+                        w.right_click(format!("tl-device-{id}"), cx);
+                    } else {
+                        w.click(format!("tl-more-{id}"), cx);
+                    }
+                });
+                window.update(|w, cx| {
+                    w.render_frame(cx);
+                    assert!(w.find("tl-reset-dialog").visible());
+                    w.press("enter", cx);
+                    w.render_frame(cx);
+                    assert!(w.find("tl-reset-dialog").visible());
+                    assert_eq!(removals().len(), index);
+                    w.click(
+                        if confirm {
+                            "tl-reset-confirm"
+                        } else {
+                            "tl-reset-cancel"
+                        },
+                        cx,
+                    );
+                });
+                window.executor().advance_clock(Duration::from_millis(350));
+                window.run_until_parked();
+                if !confirm {
+                    assert_eq!(removals().len(), index);
+                }
+            }
+            ready(&mut window, &view, |p| {
+                !p.device_busy && !p.fleet_loading && p.overview.devices.len() == 1 - index
+            });
+            assert_eq!(removals()[index], json!({"platform":platform,"id":id}));
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(!page(&view, cx).shots.has_image());
+                assert!(w.try_find(format!("tl-device-{id}")).is_none());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn registration_captures_only_the_new_phone_once(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            split: true,
+            candidates: vec![
+                json!({"platform":"android","id":"physical","name":"A","kind":"device","state":"device"}),
+                json!({"platform":"ios","id":"new","name":"B","kind":"device","state":"device"}),
+            ],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded && !p.fleet_loading);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-tab-2", cx);
+        });
+        ready(&mut window, &view, |p| !p.fleet_loading);
+        for (index, phone) in replay.candidates.iter().enumerate() {
+            let platform = phone["platform"].as_str().unwrap();
+            let id = phone["id"].as_str().unwrap();
+            window.update(|w, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.fleet_select("register".into(), platform.into(), id.into(), w, cx)
+                });
+            });
+            ready(&mut window, &view, |p| {
+                !p.device_busy && !p.fleet_loading && !p.shots.is_loading()
+            });
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                assert_eq!(page(&view, cx).overview.devices.len(), index + 1);
+                w.click(format!("tl-shot-{platform}-{id}"), cx);
+                w.render_frame(cx);
+                assert!(w.find("tl-shot-dialog").visible());
+                w.press("escape", cx);
+            });
+        }
+        window.executor().advance_clock(Duration::from_secs(12));
+        window.run_until_parked();
+        ready(&mut window, &view, |p| {
+            !p.fleet_loading && !p.shots.is_loading()
+        });
+        let calls = replay.calls.lock().unwrap();
+        let previews = calls
+            .iter()
+            .filter(|(_, a)| a["action"] == "preview")
+            .map(|(_, a)| (&a["platform"], &a["id"]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            previews,
+            replay
+                .candidates
+                .iter()
+                .map(|d| (&d["platform"], &d["id"]))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[gpui_kit::test]
@@ -1804,6 +2307,10 @@ mod visual {
                 let mut service = replay.service();
                 cx.set_global(Opened::default());
                 service.navigate = |provider, nav, _, cx| {
+                    if let Navigation::Gallery { images, index, .. } = nav {
+                        cx.set_global(Frames(images, index));
+                        return;
+                    }
                     let Navigation::Draft { source, files, .. } = nav else {
                         panic!("expected a local draft");
                     };
@@ -1954,6 +2461,19 @@ mod visual {
                 w.click("tl-http-page-0", cx);
                 w.render_frame(cx);
                 assert!(w.try_find("tl-http-page-0-request").is_none());
+                w.click("tl-http-scope", cx);
+                w.render_frame(cx);
+                assert!(w.find("tl-http-page-1").visible());
+                let search = page(&view, cx).http_query.clone().unwrap();
+                search.update(cx, |input, cx| input.set_value("missing", w, cx));
+                w.render_frame(cx);
+                assert!(w.try_find("tl-http-page-0").is_none());
+                w.click("tl-http-reset", cx);
+                w.render_frame(cx);
+                assert!(w.find("tl-http-page-0").visible());
+                w.click("tl-http-scope", cx);
+                w.render_frame(cx);
+                assert!(w.try_find("tl-http-page-1").is_none());
                 w.click("tl-ev-1", cx);
             });
             ready(&mut window, &view, |p| p.artifact.image_loaded());
@@ -1961,40 +2481,17 @@ mod visual {
                 w.render_frame(cx);
                 w.click("tl-shot-zoom", cx);
                 w.render_frame(cx);
-                assert!(w.find("tl-zoom-image").visible());
-                w.press("enter", cx);
-                assert!(w.find("tl-zoom-image").visible());
-                assert_eq!(cx.global::<Opened>().0.len(), pass);
-                w.press("right", cx);
-            });
-            ready(&mut window, &view, |p| {
-                p.artifact.image_loaded() && p.artifact.current_id() == "extra-shot"
-            });
-            window.update(|w, cx| {
-                w.render_frame(cx);
-                w.press("left", cx);
-            });
-            ready(&mut window, &view, |p| {
-                p.artifact.image_loaded() && p.artifact.current_id() != "extra-shot"
-            });
-            window.update(|w, cx| {
-                w.render_frame(cx);
-                w.press("escape", cx);
-            });
-            window.executor().advance_clock(Duration::from_millis(400));
-            window.run_until_parked();
-            window.update(|w, cx| {
-                w.render_frame(cx);
+                let Frames(frames, index) = cx.global::<Frames>();
+                assert_eq!(*index, 0);
+                assert!(frames.len() >= 2);
+                assert!(!(frames[0].load)().unwrap().bytes.is_empty());
+                assert_ne!(page(&view, cx).artifact.current_id(), "extra-shot");
                 assert!(page(&view, cx).artifact.preview_focused(w));
-                w.click("tl-shot-zoom", cx);
-                w.press("right", cx);
-            });
-            ready(&mut window, &view, |p| {
-                p.artifact.image_loaded() && p.artifact.current_id() == "extra-shot"
-            });
-            window.update(|w, cx| {
-                w.render_frame(cx);
-                w.click("tl-zoom-ask", cx);
+                assert_eq!(cx.global::<Opened>().0.len(), pass);
+                let next = frames[1].clone();
+                assert_eq!(next.name, "after.png");
+                let ask = next.actions.iter().find(|a| a.label == "问 Agent").unwrap();
+                (ask.invoke)((next.load)().unwrap(), w, cx);
                 let drafts = &cx.global::<Opened>().0;
                 assert_eq!(drafts.len(), pass + 1);
                 assert_eq!(drafts[pass].1["step"], "after");
@@ -2050,23 +2547,22 @@ mod visual {
                     w.render_frame(cx);
                     w.click("tl-recorded-shot", cx);
                     w.render_frame(cx);
-                    let bounds = w.find("tl-zoom-image").bounds();
-                    assert!(
-                        bounds.size.width <= px(380.1)
-                            && bounds.bottom() <= w.viewport_size().height
-                    );
-                    let ratio = f32::from(bounds.size.width) / f32::from(bounds.size.height);
+                    let Frames(frames, index) = cx.global::<Frames>();
+                    assert_eq!((*index, frames.len()), (0, 1));
+                    let image = (frames[0].load)().unwrap();
+                    let dimensions = image::ImageReader::new(std::io::Cursor::new(&image.bytes))
+                        .with_guessed_format()
+                        .unwrap()
+                        .into_dimensions()
+                        .unwrap();
+                    let ratio = dimensions.0 as f32 / dimensions.1 as f32;
                     let expected = if platform == "ios" {
                         201. / 437.
                     } else {
                         180. / 400.
                     };
-                    assert!(
-                        (ratio - expected).abs() < 0.002,
-                        "{platform} image was resized: {bounds:?}"
-                    );
+                    assert!((ratio - expected).abs() < 0.002);
                     assert_eq!(artifacts::visible(page(&view, cx)).len(), 1);
-                    w.click("tl-zoom-close", cx);
                 });
                 window.executor().advance_clock(Duration::from_millis(400));
                 window.run_until_parked();
@@ -2093,6 +2589,8 @@ mod visual {
     }
     #[derive(Default)]
     struct Opened(Vec<(PathBuf, Value)>);
+    struct Frames(Vec<dolina_gpui::surface::GalleryImage>, usize);
+    impl gpui_kit::Global for Frames {}
     impl gpui_kit::Global for Opened {}
     impl Render for Cards {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2153,6 +2651,191 @@ mod visual {
                     .unwrap(),
                 )
         }
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_away_and_back_reuses_completed_card_and_disclosure(cx: &mut TestAppContext) {
+        struct Row {
+            visible: bool,
+            service: Service,
+            output: String,
+        }
+        impl Render for Row {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().when(self.visible, |body| {
+                    body.child(
+                        SURFACE.card.unwrap()(
+                            self.service.clone(),
+                            "receipt".into(),
+                            "run_start",
+                            &self.output,
+                            w,
+                            cx,
+                        )
+                        .unwrap(),
+                    )
+                })
+            }
+        }
+        let mut report: Value = serde_json::from_str(REPORTS[0]).unwrap();
+        report["run"]["purpose"] = json!("debug");
+        let output = json!({"runId":report["run"]["runId"]}).to_string();
+        let replay = Arc::new(Replay {
+            reports: vec![report],
+            ..Default::default()
+        });
+        let service = replay.service();
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| Row {
+                    visible: true,
+                    service,
+                    output,
+                })
+            })
+            .unwrap()
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(860.), px(980.)));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-actions", cx);
+            w.render_frame(cx);
+            view.update(cx, |s, cx| {
+                s.visible = false;
+                cx.notify()
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(w.try_find("tl-card-open").is_none());
+            view.update(cx, |s, cx| {
+                s.visible = true;
+                cx.notify()
+            });
+            w.render_frame(cx);
+            w.find("tl-card-open");
+            w.find("tl-history");
+            w.click("tl-history", cx);
+        });
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.has_active_sheet(cx));
+            w.press("escape", cx);
+        });
+        let calls = replay.calls.lock().unwrap();
+        let reads = calls
+            .iter()
+            .filter(|(t, _)| t == "run_report")
+            .map(|(_, args)| args)
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0]["card"], true);
+        assert_eq!(reads[1]["historyOnly"], true);
+    }
+
+    #[gpui_kit::test]
+    fn history_filters_archives_and_opens_the_selected_platform(cx: &mut TestAppContext) {
+        let mut report: Value = serde_json::from_str(REPORTS[0]).unwrap();
+        report["run"]["purpose"] = json!("debug");
+        report["run"]["projects"] = json!(["android", "ios"]);
+        let run = report["run"]["runId"].as_str().unwrap().to_owned();
+        let mut archived = report.clone();
+        archived["run"]["runId"] = json!(Uuid::new_v4());
+        archived["run"]["archived"] = json!(true);
+        let replay = Arc::new(Replay {
+            reports: vec![report, archived],
+            ..Default::default()
+        });
+        let mut service = replay.service();
+        service.navigate = |_, nav, _, cx| {
+            let Navigation::Page { project, route } = nav else {
+                panic!("expected report")
+            };
+            cx.global_mut::<Opened>().0.push((project, route));
+        };
+        let project = service.provider.project.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Opened::default());
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| Cards {
+                    service,
+                    run: run.clone(),
+                })
+            })
+            .unwrap()
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(820.), px(950.)));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-history", cx)
+        });
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(420));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("tl-debug", 1usize)).is_none());
+            w.press("enter", cx);
+            assert!(cx.global::<Opened>().0.is_empty());
+            w.click(("tl-history-tab", 2usize), cx);
+            w.render_frame(cx);
+            w.click(("tl-debug", 0usize), cx);
+            assert_eq!(
+                cx.global::<Opened>().0,
+                vec![(project, json!({"run":run,"platform":"ios"}))]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleaned_debug_card_keeps_summary_and_drops_stale_actions(cx: &mut TestAppContext) {
+        let mut report: Value = serde_json::from_str(REPORTS[0]).unwrap();
+        report["run"]["purpose"] = json!("debug");
+        let run = report["run"]["runId"].as_str().unwrap().to_owned();
+        let replay = Arc::new(Replay {
+            reports: vec![report],
+            ..Default::default()
+        });
+        let service = replay.service();
+        let project = service.provider.project.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| Cards {
+                    service,
+                    run: run.clone(),
+                })
+            })
+            .unwrap()
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(820.), px(950.)));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-card-open");
+            w.find("tl-card-storage");
+            *replay.archived.lock().unwrap() = true;
+            cx.set_global(super::super::storage::Cleaned {
+                project,
+                ids: HashSet::from([run]),
+            });
+        });
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-card-storage");
+            assert!(w.try_find("tl-card-open").is_none());
+            assert!(w.try_find("tl-card-change").is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -2300,9 +2983,12 @@ mod visual {
         );
     }
 
-    struct Explore(Service);
+    struct Explore(Service, bool);
     impl Render for Explore {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if !self.1 {
+                return v_flex();
+            }
             let receipt = r#"{"sessionId":"c55c7e53-29d7-40ca-bdc2-a9a467facb21"}"#;
             v_flex().w_full().child(
                 SURFACE.card.unwrap()(
@@ -2336,10 +3022,10 @@ mod visual {
             })),
             ..Default::default()
         });
-        let (handle, _) = cx.update(|cx| {
+        let (handle, view) = cx.update(|cx| {
             gpui_kit::init(cx);
             gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| Explore(replay.service()))
+                cx.new(|_| Explore(replay.service(), true))
             })
             .unwrap()
         });
@@ -2383,6 +3069,26 @@ mod visual {
         assert_eq!(replay.trace.lock().unwrap()["state"], "ended");
         let calls = replay.calls.lock().unwrap().clone();
         assert_eq!(calls.last().unwrap().0, "explore_export");
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-actions", cx);
+            w.render_frame(cx);
+            w.find(("tl-action", 0usize));
+            view.update(cx, |view, cx| {
+                view.1 = false;
+                cx.notify()
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("tl-action", 0usize)).is_none());
+            view.update(cx, |view, cx| {
+                view.1 = true;
+                cx.notify()
+            });
+            w.render_frame(cx);
+            w.find(("tl-action", 0usize));
+        });
         window.executor().advance_clock(Duration::from_secs(5));
         window.run_until_parked();
         assert_eq!(
@@ -2397,7 +3103,13 @@ mod visual {
 fn routine_status_uses_only_its_matching_run_card() {
     use dolina_gpui::surface::{CallState::*, CardDisplay::*, ToolCall};
     let provider = Arc::new(Replay::default()).service().provider;
-    let policy = SURFACE.card_policy.unwrap();
+    fn policy<'a>(
+        provider: &Provider,
+        call: dolina_gpui::surface::ToolCall<'a>,
+        previous: &mut dyn Iterator<Item = dolina_gpui::surface::ToolCall<'a>>,
+    ) -> dolina_gpui::surface::CardDisplay {
+        SURFACE.card_policy.unwrap()(provider, call, previous, &mut std::iter::empty())
+    }
     let id = "0fa3b9ba-1b8c-4781-b360-ccc4e5fa66f7";
     let args = json!({"runId":id});
     let receipt = json!({"structuredContent":{"runId":id}}).to_string();
@@ -2550,4 +3262,79 @@ fn write_case_draft_references_the_bundled_test_task() {
     assert_eq!(task["skill"], "testlab");
     assert_eq!(task["scope"], "tests");
     assert!(include_str!("../../../packages/plugin/skills/testlab/SKILL.md").contains("业务工程"));
+}
+
+#[test]
+fn only_finished_debug_receipts_in_the_same_series_roll_up() {
+    use dolina_gpui::surface::{CallState::*, CardDisplay::*, ToolCall};
+    let provider = Arc::new(Replay::default()).service().provider;
+    let policy = SURFACE.card_policy.unwrap();
+    let id = Uuid::new_v4().to_string();
+    let next_id = Uuid::new_v4().to_string();
+    let a = json!({"runId":id,"purpose":"debug","series":"a"}).to_string();
+    let b = json!({"runId":next_id,"purpose":"debug","series":"a"}).to_string();
+    let spec = json!({"runId":id});
+    let first = ToolCall {
+        method: "run_start",
+        state: Done,
+        args: &Value::Null,
+        output: &a,
+    };
+    let second = ToolCall {
+        output: &b,
+        ..first
+    };
+    let finished = ToolCall {
+        method: "run_status",
+        state: Done,
+        args: &spec,
+        output: r#"{"state":"failed"}"#,
+    };
+    let empty = || std::iter::empty();
+    assert_eq!(
+        policy(&provider, first, &mut empty(), &mut [second].into_iter()),
+        Replace
+    );
+    assert_eq!(
+        policy(
+            &provider,
+            first,
+            &mut empty(),
+            &mut [finished, second].into_iter()
+        ),
+        Covered
+    );
+    for bad in [
+        b.replace("debug", "regression"),
+        b.replace("\"a\"", "\"x\""),
+    ] {
+        assert_eq!(
+            policy(
+                &provider,
+                first,
+                &mut empty(),
+                &mut [
+                    finished,
+                    ToolCall {
+                        output: &bad,
+                        ..second
+                    }
+                ]
+                .into_iter()
+            ),
+            Replace
+        );
+    }
+    let Group(group) = policy(
+        &provider,
+        second,
+        &mut [finished, first].into_iter(),
+        &mut empty(),
+    ) else {
+        panic!("missing series")
+    };
+    assert_eq!(
+        run_card::payload(&group).unwrap()["history"],
+        json!([next_id, id])
+    );
 }

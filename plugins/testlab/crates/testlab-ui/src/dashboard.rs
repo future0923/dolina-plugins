@@ -856,7 +856,7 @@ fn run_rows(
     }
     filters = filters
         .child(div().flex_1())
-        .child(muted("最近 100 次运行 · 附件保留 14 天"));
+        .child(button("tl-storage", "存储与清理", Lucide::Archive, false, true, Select::Storage, cx));
     let mut rows = frame().bg(color(theme::LANE));
     let mut count = 0;
     for r in data.runs.iter().filter(|r| match_filter(r, page.filter)) {
@@ -949,6 +949,7 @@ fn run_rows(
                                     .child(r.title.clone()),
                             )
                             .child(muted(short).font_family(theme::mono(cx)))
+                            .when(r.kept, |row| row.child(muted("已保留").text_color(color(theme::ACCENT_TEXT))))
                             .when_some(
                                 r.outcome.as_deref().filter(|s| {
                                     matches!(
@@ -1440,7 +1441,9 @@ pub(super) fn body(
             2 => fleet::grid(page, width, cx),
             3 => page.overview.experience.render(project_name.clone(), &target.source.platforms, cx),
             4 => catalog_view(page, target, cx),
-            _ if page.overview.runs.is_empty() => empty(target.icon, EmptyView::History, cx),
+            _ if page.overview.runs.is_empty() => v_flex()
+                .child(h_flex().justify_end().child(button("tl-storage", "存储与清理", Lucide::Archive, false, true, Select::Storage, cx)))
+                .child(empty(target.icon, EmptyView::History, cx)).into_any_element(),
             _ => run_rows(page, &target.source.platforms, width, cx),
         })
         .into_any_element()
@@ -1661,6 +1664,11 @@ impl Dashboard {
         page.starting = true;
         let slot = open.slot.clone();
         let target = target.clone();
+        let pending = network::PendingRun {
+            tool: tool.clone(),
+            args: args.clone(),
+            notice: notice.clone(),
+        };
         args["requestId"] = json!(uuid::Uuid::new_v4().to_string());
         cx.notify();
         cx.spawn_in(window, async move |ws, cx| {
@@ -1668,7 +1676,10 @@ impl Dashboard {
                 .background_spawn(async move {
                     let response =
                         target.call(tool.as_deref().ok_or("插件未声明运行操作")?, args)?;
-                    Ok::<_, String>(run_card::receipt(&response.to_string(), "runId"))
+                    let check = network::result_value(&response)
+                        .ok()
+                        .and_then(|v| v.get("networkCheck").cloned());
+                    Ok::<_, String>((run_card::receipt(&response.to_string(), "runId"), check))
                 })
                 .await;
             let _ = ws.update_in(cx, |ws, w, cx| {
@@ -1683,12 +1694,13 @@ impl Dashboard {
                 };
                 state.starting = false;
                 match result {
+                    Ok((_, Some(check))) => network::preflight(ws, check, pending, w, cx),
                     // Started from the case list: stay here and say where to follow it.
                     Ok(_) if notice.is_some() => {
                         w.push_notification(notice.unwrap_or_default(), cx);
                         ws.load_test_reports(None, w, cx);
                     }
-                    Ok(run) => {
+                    Ok((run, None)) => {
                         state.shots = Default::default();
                         state.tab = 0;
                         state.filter = 0;

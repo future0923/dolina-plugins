@@ -25,7 +25,10 @@ async function capturePreview(s) {
     const input=join(dir,'shot.png'),output=join(dir,'small.jpg');
     s.screenSize=[png.readUInt32BE(16),png.readUInt32BE(20)];
     await writeFile(input,png);
-    await exec('/usr/bin/sips',['-Z','840','-s','format','jpeg',input,'--out',output],{timeout:6000});
+    if(process.platform==='darwin')
+      await exec('/usr/bin/sips',['-Z','840','-s','format','jpeg',input,'--out',output],{timeout:6000});
+    else
+      await exec('magick',[input,'-resize','840x840>','-quality','85',output],{cwd:dir,timeout:6000});
     return (await readFile(output)).toString('base64');
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
@@ -54,13 +57,13 @@ export function manualPrecondition(tree) {
   return {
     kind: 'login',
     status: 'required',
-    message: '当前应用未登录。用户已提供测试账号时直接用 explore_act 在设备上输入并登录，否则用提问向用户要账号和验证码。',
+    message: '当前应用未登录。用户已提供测试账号时直接用 explore_act 在设备上输入并登录，只询问缺少的登录信息。',
   };
 }
 function save(s) {
   const {id, device, deviceName, platform, app, appName, started, expires, ended, state,
     launch, observation, screenSize, actions, image, findings, nextRun} = s;
-  const data = {sessionId:id, device, deviceName, platform, app, appName, started, expires,
+  const data = {sessionId:id, scope:s.scope, device, deviceName, platform, app, appName, started, expires,
     ended, state, launch, observation, screenSize, actions, image, findings, nextRun};
   mutation(s.service.db, 'explore').run(id, JSON.stringify(data));
   return presented(data);
@@ -86,7 +89,23 @@ async function snapshot(s, record) {
   s.snapshotId=randomUUID();
   s.elements=next;
   s.image=image;
-  save(s);
+  // Frame bytes live in the artifact store, never in the growing action list.
+  // Keep only a single live preview inline for older clients.
+  const owner=record?.result??(!s.launch.frameId && !s.actions.length?s.launch:null);
+  if(image && owner) {
+    const db=s.service.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      owner.frameId=s.snapshotId;
+      mutation(db,'artifact').run(s.snapshotId,'explore:'+s.id,'image/jpeg',Buffer.from(image,'base64'),8640000000000000);
+      save(s);
+      db.exec('COMMIT');
+    } catch(error) {
+      delete owner.frameId;
+      if(db.isTransaction)db.exec('ROLLBACK');
+      throw error;
+    }
+  } else save(s);
   return {purpose:'explore',sessionId:s.id,snapshotId:s.snapshotId,elements:next,
     ...(permission&&{permission}), ...(precondition&&{precondition})};
 }
@@ -135,7 +154,7 @@ export async function start(service,args,conversation){
     throw Error('DEVICE_OFFLINE · 模拟器尚未启动。使用 app_prepare，或 device_manage(action=start) 启动已有应用的设备');
   if(!found||!['device','Booted'].includes(found.state))throw Error('DEVICE_OFFLINE · 设备尚未就绪，请检查连接和解锁状态');
   const serial=found.serial??found.id,release=lockDevice(service,platform,serial);
-  const s={id:randomUUID(),service,owner:conversation,platform,device,serial,deviceName:model.name || found.name,app,release,launchStarted:Date.now(),started:Date.now(),actions:[],state:'starting',max,deadline:0};live.set(s.id,s);
+  const s={id:randomUUID(),scope:service.team?.scope,service,owner:conversation,platform,device,serial,deviceName:model.name || found.name,app,release,launchStarted:Date.now(),started:Date.now(),actions:[],state:'starting',max,deadline:0};live.set(s.id,s);
   try{
     trackApp(service,conversation,platform,device,app);
     await requireInstalled(found,app);
@@ -153,7 +172,20 @@ export async function start(service,args,conversation){
 // every device action, the same way exploration start does, so a swipe-only
 // keyguard is dismissed again and a secure one reports DEVICE_LOCKED.
 export async function keepAwake(s){if(s.platform==='android')await (s.service.ensureAndroidScreen??ensureAndroidScreen)(s.serial);}
-export function status(service,{sessionId}){const row=service.db.prepare('SELECT body FROM explorations WHERE id=?').get(sessionId);if(!row)throw Error('找不到探索记录');const result=JSON.parse(row.body);if(!live.has(sessionId)&&result.state!=='ended'){result.state='interrupted';result.expires=0;}return presented(result);}
+export function status(service,{sessionId,frameId}) {
+  const row=service.db.prepare('SELECT body FROM explorations WHERE id=?').get(sessionId);
+  if(!row)throw Error('找不到探索记录');
+  const result=JSON.parse(row.body);
+  if(result.scope!==service.team?.scope)throw Error('找不到探索记录');
+  if(frameId!==undefined) {
+    if(typeof frameId!=='string'||!frameId||result.archived||result.purged||
+      ![result.launch,...result.actions.map(a=>a.result)].some(o=>o?.frameId===frameId))throw Error('找不到该步骤的截图');
+    const frame=service.db.prepare('SELECT bytes FROM artifacts WHERE run=? AND id=?').get('explore:'+sessionId,frameId);
+    return frame?.bytes?{body:Buffer.from(frame.bytes).toString('base64'),contentType:'image/jpeg'}:{purged:true};
+  }
+  if(!live.has(sessionId)&&result.state!=='ended'){result.state='interrupted';result.expires=0;}
+  return presented(result);
+}
 export async function manage(service,{sessionId,action,snapshotId,ref,text,direction,findings},conversation,userGesture=false){
   const s=live.get(sessionId);if(!s||s.service!==service||s.state!=='active'||s.closing)throw Error('探索租约已结束');if(!userGesture)owner(s,conversation);if(s.busy)throw Error('正在执行探索动作');if(Date.now()>=s.expires){await stop(s);throw Error('探索租约已到期');}
   s.busy=true;try{
@@ -195,6 +227,7 @@ export async function manage(service,{sessionId,action,snapshotId,ref,text,direc
 }
 export function draft(service,args) {
   const trace=status(service,args);
+  if(trace.archived)throw Error("详细记录已清理，无法导出草稿");
   let input=0;
   const lines=[];
   for (const {action,locator,direction,outcome,permission} of trace.actions) {

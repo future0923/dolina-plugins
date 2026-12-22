@@ -1,11 +1,12 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use dolina_gpui::surface::GalleryAction;
 use gpui_kit::StyledImage as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Artifact {
+    pub title: Option<String>,
+    pub step_id: Option<String>,
     pub id: String,
     pub(super) name: String,
     pub(super) content_type: String,
@@ -21,6 +22,7 @@ impl Artifact {
 }
 #[derive(Default)]
 pub(super) struct Selection {
+    origin: ScrollHandle,
     id: String,
     body: Option<Body>,
     focus: Option<FocusHandle>,
@@ -48,11 +50,6 @@ struct Picture {
     width: u32,
     height: u32,
 }
-fn fit(width: u32, height: u32, available_width: f32, available_height: f32) -> (f32, f32) {
-    let scale =
-        (available_width.max(1.) / width as f32).min(available_height.max(1.) / height as f32);
-    (width as f32 * scale, height as f32 * scale)
-}
 // The recorder saves a failed assertion once, even when the error also
 // propagates to every enclosing step. Follow parent IDs within this attempt,
 // never a neighbouring check or a previous retry. Only descend from the
@@ -70,7 +67,11 @@ pub(super) fn step_images<'a>(attempt: &'a Attempt, mut step: &'a Step) -> Vec<&
             let mut failures = Vec::new();
             // The event stream records step starts in parent-before-child order.
             for child in &attempt.steps {
-                if !child.parent_id.as_deref().is_some_and(|id| family.contains(id)) {
+                if !child
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|id| family.contains(id))
+                {
                     continue;
                 }
                 if !child.step_id.is_empty() {
@@ -125,6 +126,13 @@ pub(super) fn visible(page: &Page) -> Vec<&Artifact> {
             _ => false,
         })
         .collect()
+}
+pub(super) fn read_image(data: Value) -> Result<Arc<gpui_kit::Image>, String> {
+    match decode(data)? {
+        Body::Image(p) => Ok(p.image),
+        Body::Purged => Err("截图已清理".into()),
+        _ => Err("截图不可用".into()),
+    }
 }
 fn decode(data: Value) -> Result<Body, String> {
     if data["purged"] == true {
@@ -189,6 +197,7 @@ impl Dashboard {
             return;
         }
         page.artifact = Selection {
+            origin: ScrollHandle::new(),
             id: id.clone(),
             body: purged.then_some(Body::Purged),
             focus: page
@@ -265,7 +274,7 @@ fn field(label: &'static str, text: String, mono: bool, cx: &App) -> gpui_kit::D
         )
 }
 
-fn save_original(
+pub(super) fn save_original(
     image: Arc<gpui_kit::Image>,
     name: &str,
     directory: &Path,
@@ -334,242 +343,81 @@ fn cycle(page: &Page, key: &str) -> Option<String> {
     Some(media[(at + offset) % media.len()].id.clone())
 }
 
-fn ask_image(ws: &Dashboard, w: &mut Window, cx: &mut App) {
-    let Some(open) = &ws.plugin_surface.open else {
-        return;
-    };
-    let Some(page) = &open.reports else { return };
-    let Some((report, _, attempt, selected)) = evidence::selection(page) else {
-        return;
-    };
+pub(super) fn zoom(target: &Target, page: &Page, w: &mut Window, cx: &mut Context<Dashboard>) {
     let Some(Body::Image(picture)) = &page.artifact.body else {
         return;
     };
-    let Some(meta) = visible(page).into_iter().find(|a| a.id == page.artifact.id) else {
+    let Some((report, case, attempt, selected)) = evidence::selection(page) else {
         return;
     };
-    let step = captured_step(attempt, selected, &meta.id);
-    let Some(reference) = evidence::image_reference(page, &open.target, step, &meta.id, &meta.name)
-    else {
+    let media: Vec<_> = visible(page).into_iter().filter(|m| !m.purged).collect();
+    let Some(index) = media.iter().position(|m| m.id == page.artifact.id) else {
         return;
     };
-    let file = File::Image(
-        gpui_kit::Image::from_bytes(picture.image.format, picture.image.bytes.clone()),
-        meta.name.clone(),
-    );
-    let draft = Navigation::Draft {
-        source: report.source_conversation,
-        files: vec![file, reference],
-        text: "帮我对照截图分析这一步的结果。".into(),
-    };
-    w.close_dialog(cx);
-    open.target.navigate(draft, w, cx);
-}
-
-fn lightbox(
-    open: &OpenPage,
-    owner: WeakEntity<Dashboard>,
-    w: &Window,
-    cx: &App,
-) -> Option<AnyElement> {
-    let page = open.reports.as_ref()?;
-    let (report, case, attempt, selected) = evidence::selection(page)?;
-    let media = visible(page);
-    let at = media.iter().position(|a| a.id == page.artifact.id)?;
-    let meta = media[at];
-    let step = captured_step(attempt, selected, &meta.id);
-    let recorded = page.comparison_parent.is_some() && media.len() == 1;
-    let viewport = w.viewport_size();
-    let narrow = viewport.width < px(660.);
-    let width = (f32::from(viewport.width) - 48.).clamp(120., 860.);
-    let max_width = (f32::from(viewport.width) * 0.5).min(380.).min(width - 58.);
-    let max_height = f32::from(viewport.height)
-        - 110.
-        - if narrow {
-            if recorded { 114. } else { 226. }
-        } else {
-            0.
-        };
-    let mut row = if narrow {
-        v_flex().items_center()
-    } else {
-        h_flex().items_start()
-    };
-    row = row.gap(px(if narrow { 12. } else { 28. })).w_full();
-    let mut side = v_flex()
-        .gap(px(16.))
-        .min_w_0()
-        .when(!narrow, |d| d.flex_1())
-        .when(narrow, |d| d.w_full());
-    let mut foot = h_flex().flex_wrap().items_center().gap(px(8.)).mt_auto();
-    let short_id = report.run.run_id.chars().take(8).collect::<String>();
-    let heading = h_flex()
-        .gap(px(8.))
-        .text_size(px(15.))
-        .font_weight(FontWeight::SEMIBOLD);
-    let Some(Body::Image(picture)) = &page.artifact.body else {
-        return Some(match &page.artifact.body {
-            Some(Body::Error(e)) => evidence::notice(Lucide::TriangleAlert, e),
-            Some(Body::Purged) => notice_purged(true, meta.expires_at),
-            _ => detail("正在读取附件…").into_any_element(),
-        });
-    };
-    let (width, height) = fit(picture.width, picture.height, max_width, max_height);
-    let preview = div()
-        .id("tl-zoom-image")
-        .test_support()
-        .w(px(width))
-        .h(px(height))
-        .flex_none()
-        .child(
-            gpui_kit::img(picture.image.clone())
-                .size_full()
-                .object_fit(gpui_kit::ObjectFit::Contain),
-        );
-    if !narrow {
-        side = side.min_h(px(height));
-    }
-    if recorded {
-        side = side
-            .child(heading.child(step.label().to_owned()))
-            .child(detail(short_id).font_family(theme::mono(cx)));
-        foot = foot.child(
-            Button::new("tl-zoom-close")
-                .outline()
-                .small()
-                .label("关闭")
-                .on_click(|_, w, cx| w.close_dialog(cx)),
-        );
-    } else {
-        let platform = dashboard::platform_label(&report.platforms, &case.project);
-        let device = case.device_label.as_deref().unwrap_or(&platform);
-        let mut fields = v_flex()
-            .gap(px(6.))
-            .child(field("运行", format!("{short_id} · {platform}"), true, cx))
-            .child(field("用例", case.title.clone(), false, cx))
-            .child(field(
-                "设备",
-                format!("{device} · {} × {}", picture.width, picture.height),
-                false,
-                cx,
-            ));
-        if let Some(check) = evidence::step_checks(attempt, step).first() {
-            fields = fields
-                .child(field("期望", value(&check["expected"]), true, cx))
-                .child(field("实际", value(&check["actual"]), true, cx));
-        }
-        side = side
-            .child(
-                heading
-                    .child(Icon::new(Lucide::Image).size(px(15.)))
-                    .child(meta.name.clone())
-                    .child(
-                        detail(format!("{}/{}", at + 1, media.len())).font_family(theme::mono(cx)),
-                    ),
-            )
-            .child(fields);
-        let path = open.target.project.clone();
-        let image = picture.image.clone();
-        let name = meta.name.clone();
-        foot = foot
-            .child(
-                Button::new("tl-zoom-save")
-                    .outline()
-                    .small()
-                    .icon(Lucide::Download)
-                    .label("保存原图")
-                    .on_click(move |_, w, cx| save_original(image.clone(), &name, &path, w, cx)),
-            )
-            .child(
-                Button::new("tl-zoom-ask")
-                    .outline()
-                    .small()
-                    .icon(Lucide::MessageSquare)
-                    .label("问 Agent")
-                    .on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |ws, cx| ask_image(ws, w, cx));
-                    }),
-            )
-            .child(
-                detail(if media.len() > 1 {
-                    "←→ 切换 · Esc 关闭"
-                } else {
-                    "Esc 关闭"
-                })
-                .ml_auto()
-                .text_color(color(theme::FAINT)),
+    let images = media
+        .into_iter()
+        .map(|meta| {
+            let step = captured_step(attempt, selected, &meta.id);
+            let os = dashboard::platform_label(&report.platforms, &case.project);
+            let mut frame = replay::picture(
+                target,
+                &report.run.run_id,
+                meta,
+                format!("{os} · {}", step.label()),
             );
-    }
-    Some(
-        row.child(preview)
-            .child(side.child(foot))
-            .into_any_element(),
-    )
-}
-
-pub(super) fn zoom(page: &Page, w: &mut Window, cx: &mut Context<Dashboard>) {
-    if !matches!(page.artifact.body, Some(Body::Image(_))) {
-        return;
-    }
+            if meta.id == page.artifact.id {
+                let image = picture.image.clone();
+                frame.load = Arc::new(move || Ok(image.clone()));
+            }
+            if let Some(File::Reference { resource, text }) =
+                evidence::image_reference(page, target, step, &meta.id, &meta.name)
+            {
+                let service = target.clone();
+                let source = report.source_conversation;
+                let name = meta.name.clone();
+                frame.actions.push(GalleryAction {
+                    label: "问 Agent".into(),
+                    invoke: Rc::new(move |image, w, cx| {
+                        w.close_dialog(cx);
+                        service.navigate(
+                            Navigation::Draft {
+                                source,
+                                text: "帮我对照截图分析这一步的结果。".into(),
+                                files: vec![
+                                    File::Image(
+                                        gpui_kit::Image::from_bytes(
+                                            image.format,
+                                            image.bytes.clone(),
+                                        ),
+                                        name.clone(),
+                                    ),
+                                    File::Reference {
+                                        resource: resource.clone(),
+                                        text: text.clone(),
+                                    },
+                                ],
+                            },
+                            w,
+                            cx,
+                        );
+                    }),
+                });
+            }
+            frame
+        })
+        .collect();
     if let Some(focus) = &page.artifact.focus {
         w.focus(focus, cx);
     }
-    let focus = cx.focus_handle();
-    let panel = focus.clone();
-    let owner = cx.weak_entity();
-    w.open_dialog(cx, move |dialog, w, cx| {
-        let body = owner.upgrade().and_then(|view| {
-            lightbox(
-                view.read(cx).plugin_surface.open.as_ref()?,
-                owner.clone(),
-                w,
-                cx,
-            )
-        });
-        let target = owner.clone();
-        let content = div()
-            .id("tl-image-dialog")
-            .test_support()
-            .track_focus(&panel)
-            .on_key_down(move |event: &gpui_kit::KeyDownEvent, w, cx| {
-                let key = event.keystroke.key.as_str();
-                if key == "escape" {
-                    cx.stop_propagation();
-                    w.close_dialog(cx);
-                    return;
-                }
-                if !matches!(key, "left" | "right") {
-                    return;
-                }
-                cx.stop_propagation();
-                let _ = target.update(cx, |ws, cx| {
-                    if let Some(id) = ws
-                        .plugin_surface
-                        .open
-                        .as_ref()
-                        .and_then(|p| p.reports.as_ref())
-                        .and_then(|p| cycle(p, key))
-                    {
-                        ws.test_report_select(Select::Artifact(id), w, cx);
-                    }
-                });
-            })
-            .children(body);
-        dialog
-            .centered()
-            .close_button(false)
-            .on_ok(|_, _, _| false)
-            .width(
-                (w.viewport_size().width - px(48.))
-                    .min(px(860.))
-                    .max(px(120.)),
-            )
-            .px(px(28.))
-            .py(px(26.))
-            .rounded(px(18.))
-            .child(content)
-    });
-    w.focus(&focus, cx);
+    target.navigate(
+        Navigation::Gallery {
+            images,
+            index,
+            origin: page.artifact.origin.bounds(),
+        },
+        w,
+        cx,
+    );
 }
 
 #[derive(Default)]
@@ -666,6 +514,7 @@ pub(super) fn view(
             } else {
                 "tl-shot-zoom"
             })
+            .track_scroll(&page.artifact.origin)
             .when_some(page.artifact.focus.as_ref(), |el, f| el.track_focus(f))
             .justify_center()
             .relative()
@@ -822,10 +671,10 @@ fn notice_purged(shot: bool, expires: Option<i64>) -> AnyElement {
         .filter(|ms| *ms <= chrono::Utc::now().timestamp_millis())
         .and_then(chrono::DateTime::from_timestamp_millis);
     let retention = expired.map_or_else(
-        || "附件保留 14 天。".to_owned(),
+        || "附件已清理。".to_owned(),
         |at| {
             format!(
-                "附件保留 14 天，已于 {} 到期。",
+                "附件已于 {} 到期或提前清理。",
                 at.with_timezone(&chrono::Local).format("%m-%d")
             )
         },
@@ -874,17 +723,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lightbox_never_stretches_or_clips_the_photo() {
-        for (vw, vh) in [(1440_f32, 900_f32), (950., 760.), (480., 640.)] {
-            for (w, h) in [(1206, 2622), (1080, 2400), (2400, 1080)] {
-                let (fw, fh) = fit(w, h, (vw * 0.5).min(380.), vh - 110.);
-                assert!(fw <= (vw * 0.5).min(380.) + 0.01);
-                assert!(fh <= vh - 110. + 0.01);
-                assert!((fw / fh - w as f32 / h as f32).abs() < 0.0001);
-            }
-        }
-    }
-    #[test]
     fn failed_steps_share_their_own_nested_failure_image_only() {
         let shot = |id: &str| json!({"id":id, "name":id, "contentType":"image/png", "purged":false, "bytes":1});
         let attempt: Attempt = serde_json::from_value(json!({
@@ -899,7 +737,15 @@ mod tests {
                 {"stepId":"orphan","title":"missing","error":"failure","parentId":"missing"}
             ]
         })).unwrap();
-        for (index, expected) in [(0, "outer"), (1, "failure"), (2, "before"), (3, "failure"), (4, "failure"), (5, "outer"), (6, "different")] {
+        for (index, expected) in [
+            (0, "outer"),
+            (1, "failure"),
+            (2, "before"),
+            (3, "failure"),
+            (4, "failure"),
+            (5, "outer"),
+            (6, "different"),
+        ] {
             let images = step_images(&attempt, &attempt.steps[index]);
             assert_eq!(images.len(), 1);
             assert_eq!(images[0].id, expected);

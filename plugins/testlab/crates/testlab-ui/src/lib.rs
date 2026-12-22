@@ -41,8 +41,10 @@ mod contract_tests;
 mod declaration;
 mod explore_card;
 mod project_card;
+mod replay;
 mod run_card;
 mod status;
+mod storage;
 mod team;
 use declaration::TestReports;
 type Line = dolina_gpui::menu::Line<Dashboard>;
@@ -58,6 +60,7 @@ pub const SURFACE: Contribution = Contribution {
         "run_start",
         "device_manage",
         "network_configure",
+        "device_unregister",
         "simulator_delete",
         "experience_clear",
         "diagnosis_delete",
@@ -65,6 +68,7 @@ pub const SURFACE: Contribution = Contribution {
         "run_retry",
         "explore_control",
         "artifact_purge",
+        "storage_manage",
         "source_bind",
         "project_forget",
         "team_bind",
@@ -167,7 +171,8 @@ impl Target {
                 return Ok(Loaded::Report(Box::new(report)));
             }
         }
-        self.read(Some(id))
+        let args = json!({"runId":id,"card":true});
+        self.decode(Some(id), &args, self.read_tool(&self.source.report, &args))
     }
     fn read(&self, run: Option<&str>) -> Result<Loaded, String> {
         self.fetch(run, json!({}))
@@ -193,28 +198,56 @@ impl Target {
     ) -> Option<Result<Loaded, String>> {
         let (tool, input) = self.query(run, args);
         let result = dolina_gpui::read_recovery::read_while_open(
-            cx, &self.backend, tool, &input, |cx, outage| {
-                owner.update(cx, |view, cx| {
-                    view.recheck_plugin_page(cx);
-                    let Some(state) = view.plugin_surface.open.as_mut()
-                        .filter(|o| o.generation == generation)
-                        .and_then(|o| o.reports.as_mut()) else { return false };
-                    if state.error.is_some() || projection.is_some_and(|(s,t)| s == Section::Devices && state.fleet_request != t) {
-                        return false;
-                    }
-                    if let Some(error) = outage {
-                        state.reconnecting.insert(projection.map(|(s,_)| s), format!("{}，正在自动重试。", error.message()));
-                        cx.notify();
-                    }
-                    true
-                }).unwrap_or(false)
+            cx,
+            &self.backend,
+            tool,
+            &input,
+            |cx, outage| {
+                owner
+                    .update(cx, |view, cx| {
+                        view.recheck_plugin_page(cx);
+                        let Some(state) = view
+                            .plugin_surface
+                            .open
+                            .as_mut()
+                            .filter(|o| o.generation == generation)
+                            .and_then(|o| o.reports.as_mut())
+                        else {
+                            return false;
+                        };
+                        if state.error.is_some()
+                            || projection.is_some_and(|(s, t)| {
+                                s == Section::Devices && state.fleet_request != t
+                            })
+                        {
+                            return false;
+                        }
+                        if let Some(error) = outage {
+                            state.reconnecting.insert(
+                                projection.map(|(s, _)| s),
+                                format!("{}，正在自动重试。", error.message()),
+                            );
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
             },
-        ).await?;
+        )
+        .await?;
         let target = self.clone();
         let run = run.map(str::to_owned);
-        Some(cx.background_spawn(async move { target.decode(run.as_deref(), &input, result) }).await)
+        Some(
+            cx.background_spawn(async move { target.decode(run.as_deref(), &input, result) })
+                .await,
+        )
     }
-    fn decode(&self, run: Option<&str>, args: &Value, result: Result<Value, String>) -> Result<Loaded, String> {
+    fn decode(
+        &self,
+        run: Option<&str>,
+        args: &Value,
+        result: Result<Value, String>,
+    ) -> Result<Loaded, String> {
         // The host deliberately hides MCP error text. Check the service's
         // capabilities only after a failed read, never on the normal open path.
         let read = |tool: &str, input: &Value| {
@@ -258,7 +291,9 @@ impl Target {
                 let mut overview: dashboard::Overview =
                     serde_json::from_value(data).map_err(|e| e.to_string())?;
                 // Keep debug runs accessible by direct report links, outside history and its metrics.
-                overview.runs.retain(|run| run.purpose.as_deref().is_none_or(|p| p == "regression"));
+                overview
+                    .runs
+                    .retain(|run| run.purpose.as_deref().is_none_or(|p| p == "regression"));
                 for device in &mut overview.devices {
                     if device.os.is_none() {
                         device.os = Some(dashboard::platform_label(
@@ -493,16 +528,35 @@ fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
         let mut page = Page::new(cx);
         let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索用例"));
         cx.subscribe(&query, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change | InputEvent::Focus | InputEvent::Blur) {
+            if matches!(
+                event,
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+            ) {
                 cx.notify();
             }
         })
         .detach();
         page.catalog_query = Some(query);
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder("域名、路径、状态码或追踪 ID"));
+        cx.subscribe(&search, |ws: &mut Dashboard, _, event, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(state) = ws
+                    .plugin_surface
+                    .open
+                    .as_mut()
+                    .and_then(|o| o.reports.as_mut())
+            {
+                state.http_open = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        page.http_query = Some(search);
         if m.route["tab"] == "experience" {
             page.tab = 3;
         }
         page.reference = serde_json::from_value(m.route.clone()).ok();
+        page.initial_platform = m.route["platform"].as_str().map(str::to_owned);
         let run = m
             .route
             .get("run")
@@ -533,12 +587,10 @@ fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
             projects: m.projects,
             width: m.width,
         };
-        view.load_test_reports(None, w, cx);
+        // A report can stand on its own. Do not queue it behind device discovery.
+        view.load_test_reports(run, w, cx);
         view.load_report_projects(w, cx);
         view.load_team(w, cx);
-        if run.is_some() {
-            view.load_test_reports(run, w, cx);
-        }
         view
     })
     .into()
@@ -604,6 +656,10 @@ impl AppSource {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
+    #[serde(default)]
+    kept: bool,
+    #[serde(default)]
+    archived: bool,
     purpose: Option<String>,
     source: Option<AppSource>,
     source_plan: Option<String>,
@@ -627,6 +683,9 @@ struct Run {
 }
 #[derive(Deserialize)]
 struct Report {
+    #[serde(default)]
+    history: Vec<Run>,
+    retention: Option<u32>,
     #[serde(default)]
     network: Value,
     #[serde(skip)]
@@ -675,6 +734,18 @@ struct Summary {
 }
 #[derive(Deserialize)]
 struct Case {
+    #[serde(rename = "stepStates", default)]
+    step_states: Vec<StepState>,
+    #[serde(rename = "plannedSteps", default)]
+    planned_steps: usize,
+    #[serde(rename = "stepCount", default)]
+    step_count: usize,
+    #[serde(rename = "lastStep")]
+    last_step: Option<String>,
+    #[serde(default)]
+    frames: Vec<artifacts::Artifact>,
+    #[serde(default)]
+    trace: Vec<Step>,
     #[serde(rename = "logicalCaseId")]
     logical_id: Option<String>,
     #[serde(rename = "deviceLabel")]
@@ -710,7 +781,7 @@ impl Attempt {
             .count()
     }
 
-    fn initial_step(&self) -> Option<usize> {
+    fn failed_step(&self) -> Option<usize> {
         let steps = &self.steps;
         // A failed Playwright assertion also marks its enclosing business step as failed.
         steps
@@ -727,8 +798,43 @@ impl Attempt {
                     .position(|s| s.error.is_some() && !s.evidence.is_empty())
             })
             .or_else(|| steps.iter().position(|s| s.error.is_some()))
-            .or_else(|| steps.iter().position(|s| s.business()))
-            .or_else(|| steps.iter().position(Step::in_tree))
+    }
+
+    fn initial_step(&self) -> Option<usize> {
+        self.failed_step()
+            .or_else(|| self.steps.iter().position(Step::business))
+            .or_else(|| self.steps.iter().position(Step::in_tree))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum StepState {
+    Passed,
+    Failed,
+    Running,
+    Skipped,
+    #[serde(other)]
+    Pending,
+}
+
+impl StepState {
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Skipped => "skipped",
+            Self::Pending => "not_run",
+        }
+    }
+
+    fn settled(self, live: bool) -> Self {
+        if !live && self == Self::Running {
+            Self::Pending
+        } else {
+            self
+        }
     }
 }
 
@@ -751,6 +857,20 @@ struct Step {
     evidence: Vec<Record>,
 }
 impl Step {
+    fn state(&self, live: bool) -> StepState {
+        if self.skipped {
+            StepState::Skipped
+        } else if self.error.is_some() {
+            StepState::Failed
+        } else if self.duration_ms.is_some() {
+            StepState::Passed
+        } else if live {
+            StepState::Running
+        } else {
+            StepState::Pending
+        }
+    }
+
     // Standalone Playwright attachments have a transport-generated title.
     // Keep the recorded title and step ID intact for matching and replay.
     fn label(&self) -> &str {
@@ -860,6 +980,7 @@ pub(crate) struct Page {
     reconnecting: HashMap<Option<Section>, String>,
     requested: Option<String>,
     after_overview: Option<String>,
+    initial_platform: Option<String>,
     filter: usize,
     reference: Option<ReportLink>,
     failed_only: bool,
@@ -874,6 +995,9 @@ pub(crate) struct Page {
     picked: bool,
     evidence_tab: usize,
     http_open: Option<usize>,
+    http_all: bool,
+    http_filter: String,
+    http_query: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
     artifact: artifacts::Selection,
     evidence_focus: Vec<FocusHandle>,
     comparison_steps: Option<Arc<[evidence::ChatStep; 2]>>,
@@ -922,6 +1046,8 @@ impl Page {
     }
     fn select_case(&mut self, index: usize) {
         self.case = index;
+        self.http_all = false;
+        self.http_filter.clear();
         self.http_open = None;
         self.attempt = self
             .report
@@ -932,6 +1058,8 @@ impl Page {
     }
     fn select_attempt(&mut self, index: usize) {
         self.comparison_steps = None;
+        self.http_all = false;
+        self.http_filter.clear();
         self.http_open = None;
         self.attempt = index;
         self.step = self
@@ -945,6 +1073,9 @@ impl Page {
 
 #[derive(Clone)]
 enum Select {
+    Storage,
+    History,
+    Keep(String, bool),
     Source(uuid::Uuid),
     Agent,
     RunMenu,
@@ -967,6 +1098,9 @@ enum Select {
     FailedOnly(bool),
     Evidence(usize),
     Http(usize),
+    HttpScope,
+    HttpFilter(String),
+    HttpReset,
     OpenSource,
     RetryFailed,
     More,
@@ -1168,7 +1302,12 @@ impl Dashboard {
             let mut args = json!({"section":section,"refresh":refresh});
             let mut polls = 0;
             let result = loop {
-                let Some(reply) = target.fetch_visible(&ws, cx, generation, Some((section, ticket)), None, args).await else { return };
+                let Some(reply) = target
+                    .fetch_visible(&ws, cx, generation, Some((section, ticket)), None, args)
+                    .await
+                else {
+                    return;
+                };
                 if section != Section::Devices
                     || !matches!(&reply, Ok(Loaded::Runs(data)) if data.pending)
                 {
@@ -1331,7 +1470,12 @@ impl Dashboard {
         let (generation, target) = (page.generation, target.clone());
         cx.notify();
         cx.spawn_in(window, async move |ws, cx| {
-            let Some(result) = target.fetch_visible(&ws, cx, generation, None, run.as_deref(), args).await else { return };
+            let Some(result) = target
+                .fetch_visible(&ws, cx, generation, None, run.as_deref(), args)
+                .await
+            else {
+                return;
+            };
             let _ = ws.update_in(cx, |ws, window, cx| {
                 ws.recheck_plugin_page(cx);
                 let Some(state) = ws
@@ -1376,10 +1520,20 @@ impl Dashboard {
                         }
                     }
                     Ok(Loaded::Report(report)) => {
+                        let platform = state.initial_platform.take();
                         let case = report
                             .cases
                             .iter()
-                            .position(|c| c.result.as_deref() == Some("failed"))
+                            .position(|c| {
+                                platform.as_ref().is_none_or(|p| p == &c.project)
+                                    && c.result.as_deref() == Some("failed")
+                            })
+                            .or_else(|| {
+                                report
+                                    .cases
+                                    .iter()
+                                    .position(|c| platform.as_ref() == Some(&c.project))
+                            })
                             .unwrap_or(0);
                         let same = state.report.as_ref().is_some_and(|old| {
                             old.run.run_id == report.run.run_id
@@ -1400,6 +1554,9 @@ impl Dashboard {
                         }
                         state.report = Some(Arc::from(report));
                         if !same {
+                            if let Some(query) = &state.http_query {
+                                query.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
                             state.select_case(case);
                             state.groups.clear();
                             state.expanded_cases.clear();
@@ -1453,11 +1610,12 @@ impl Dashboard {
                                 r.state.as_str(),
                                 "queued" | "building" | "running" | "cancelling"
                             )
-                        }) || !split && state
-                            .overview
-                            .devices
-                            .iter()
-                            .any(|d| matches!(d.state.as_str(), "booting" | "busy"))
+                        }) || !split
+                            && state
+                                .overview
+                                .devices
+                                .iter()
+                                .any(|d| matches!(d.state.as_str(), "booting" | "busy"))
                     };
                 let idle =
                     (!active && state.report.is_none() && state.error.is_none()).then(|| {
@@ -1469,7 +1627,11 @@ impl Dashboard {
                             .collect()
                     });
                 // Device connections can change without a run or database update.
-                if !split && !active && idle.is_some() && state.tab == 2 && !state.overview.devices.is_empty()
+                if !split
+                    && !active
+                    && idle.is_some()
+                    && state.tab == 2
+                    && !state.overview.devices.is_empty()
                 {
                     cx.spawn_in(window, async move |ws, cx| {
                         cx.background_executor()
@@ -1494,7 +1656,8 @@ impl Dashboard {
                     let requested = state.requested.clone();
                     // Bypass the inventory cache while booting. Android can
                     // come online between two otherwise identical snapshots.
-                    let check_boot = !split && requested.is_none()
+                    let check_boot = !split
+                        && requested.is_none()
                         && state.overview.devices.iter().any(|d| d.state == "booting");
                     cx.spawn_in(window, async move |ws, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -1601,6 +1764,15 @@ impl Dashboard {
             return;
         };
         match select {
+            Select::History => {
+                if let Some(r) = state.report.as_ref() {
+                    replay::history(page.target.clone(), r, &[], window, cx)
+                }
+            }
+            Select::Storage => {
+                storage::open(page.target.clone(), Some(cx.weak_entity()), window, cx)
+            }
+            Select::Keep(id, keep) => storage::pin(page.target.clone(), id, keep, window, cx),
             Select::Agent => {
                 let draft = page
                     .target
@@ -1630,19 +1802,28 @@ impl Dashboard {
             }
             Select::RunMenu => self.test_run_menu(window, cx),
             Select::Launch(key) => {
-                let Some(args) = state.catalog_args(&key) else { return };
+                let Some(args) = state.catalog_args(&key) else {
+                    return;
+                };
                 let notice = state.launch_notice(&key, &page.target.source.platforms);
                 let target = page.target.clone();
-                self.start_desktop_tests(&target, target.source.start.clone(), args, Some(notice), window, cx);
+                self.start_desktop_tests(
+                    &target,
+                    target.source.start.clone(),
+                    args,
+                    Some(notice),
+                    window,
+                    cx,
+                );
             }
             Select::ClearExperience(id) => self.confirm_experience(id, window, cx),
             Select::Tab(tab) => {
                 state.shots = Default::default();
                 state.tab = tab;
                 state.tab_focus[tab].focus(window, cx);
-                if tab == 2 && !state.device_busy {
+                if tab == 2 {
                     state.shots.request_on_entry();
-                    if !state.loading && !state.fleet_loading {
+                    if !state.device_busy && !state.loading && !state.fleet_loading {
                         self.refresh_fleet(window, cx);
                     }
                 }
@@ -1683,6 +1864,8 @@ impl Dashboard {
                 }
                 state.comparison_steps = None;
                 state.step = Some(i);
+                state.http_all = false;
+                state.http_filter.clear();
                 state.http_open = None;
                 state.step_focus = Some(focus);
                 if compact && let Some(heading) = state.evidence_heading.clone() {
@@ -1719,7 +1902,14 @@ impl Dashboard {
                 let Some(report) = &state.report else { return };
                 let target = target.clone();
                 let args = json!({"runId":report.run.run_id});
-                self.start_desktop_tests(&target, target.source.retry.clone(), args, None, window, cx);
+                self.start_desktop_tests(
+                    &target,
+                    target.source.retry.clone(),
+                    args,
+                    None,
+                    window,
+                    cx,
+                );
             }
             Select::OpenSource => {
                 if let (Some(root), Some(case)) = (
@@ -1737,6 +1927,22 @@ impl Dashboard {
                     );
                 }
             }
+            Select::HttpScope => {
+                state.http_all = !state.http_all;
+                state.http_open = None;
+                state.http_filter.clear();
+            }
+            Select::HttpFilter(filter) => {
+                state.http_open = None;
+                state.http_filter = filter;
+            }
+            Select::HttpReset => {
+                state.http_open = None;
+                state.http_filter.clear();
+                if let Some(query) = &state.http_query {
+                    query.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+            }
             Select::Http(i) => state.http_open = (state.http_open != Some(i)).then_some(i),
             Select::Evidence(tab) => {
                 state.evidence_tab = tab;
@@ -1748,7 +1954,7 @@ impl Dashboard {
                 }
             }
             Select::Artifact(id) => self.read_test_artifact(id, window, cx),
-            Select::Zoom => artifacts::zoom(state, window, cx),
+            Select::Zoom => artifacts::zoom(&page.target, state, window, cx),
             Select::Ask if state.comparison_steps.is_some() => self.ask_comparison(window, cx),
             Select::Ask => {
                 let target = &page.target;
@@ -2027,7 +2233,11 @@ impl Dashboard {
                         .into_any_element(),
                 ),
             ));
-        } else if let Some(error) = state.error.as_ref().or_else(|| state.reconnecting.values().next()) {
+        } else if let Some(error) = state
+            .error
+            .as_ref()
+            .or_else(|| state.reconnecting.values().next())
+        {
             body = body.child(panel_message(
                 Lucide::TriangleAlert,
                 "读取测试记录失败",
@@ -2188,6 +2398,34 @@ fn report_view(
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
     let r = &report.run;
+    if r.archived {
+        return v_flex()
+            .gap(px(16.))
+            .child(h_flex().child(dashboard::button(
+                "tl-back",
+                "运行",
+                Lucide::ChevronLeft,
+                false,
+                true,
+                Select::Back,
+                cx,
+            )))
+            .child(detail(format!(
+                "{} · {} 项检查 · {} 项通过 · {} 项失败",
+                r.title, report.summary.total, report.summary.passed, report.summary.failed
+            )))
+            .child(detail("详细记录已清理，保留当时的结论。"))
+            .child(h_flex().child(dashboard::button(
+                "tl-storage",
+                "存储与清理",
+                Lucide::Archive,
+                false,
+                true,
+                Select::Storage,
+                cx,
+            )))
+            .into_any_element();
+    }
     let source = page.overview.runs.iter().find(|s| s.run_id == r.run_id);
     let title = source
         .map(|r| r.title.as_str())
@@ -2436,6 +2674,32 @@ fn report_view(
                         .flex_1()
                         .truncate(),
                 )
+                .when(!report.history.is_empty(), |row| {
+                    row.child(dashboard::button(
+                        "tl-all-debug",
+                        "调试记录",
+                        Lucide::Clock,
+                        false,
+                        true,
+                        Select::History,
+                        cx,
+                    ))
+                })
+                .when(r.ended_at.is_some(), |row| {
+                    row.child(dashboard::button(
+                        "tl-keep",
+                        if r.kept {
+                            "取消保留"
+                        } else {
+                            "标记保留"
+                        },
+                        Lucide::Shield,
+                        false,
+                        true,
+                        Select::Keep(r.run_id.clone(), !r.kept),
+                        cx,
+                    ))
+                })
                 .when(!report.diagnoses.is_empty(), |row| {
                     let label = format!("Agent 诊断 {}", report.diagnoses.len());
                     row.child(trigger(

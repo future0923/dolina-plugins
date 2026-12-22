@@ -224,7 +224,7 @@
 
 **自动化结果。** Dolina 可执行程序默认测试集 204 项通过，22 项按各自前置条件默认忽略。另用独立目录逐项启用了其中 3 项 Test Lab 集成测试，空工作区、已登记模拟器和只读失败报告均通过。插件的 2 项 Node 测试通过。[宿主](../../../../Dolina/target/testlab-acceptance/review-21/regression/host.log) · [插件](../../../../Dolina/target/testlab-acceptance/review-21/regression/plugin.log) · [空工作区](../../../../Dolina/target/testlab-acceptance/review-21/regression/empty.log) · [设备](../../../../Dolina/target/testlab-acceptance/review-21/regression/devices.log) · [报告](../../../../Dolina/target/testlab-acceptance/review-21/regression/report.log)
 
-**运行历史。** 当前版本已按项目写入 SQLite，列表展示最近 100 次运行，写入库的截图附件按 14 天到期。统一原型的「保留 30 天」与当前行为仍有差异。后续接入目标数据库、对历史分页及保留旧对话引用的验收要求见[总体设计第 10 节](TEST_LAB_DESIGN.md#10-数据存储)。运行历史的保留期限尚未确定。
+**运行历史。** 在[存储与清理](../../../../Dolina/design/dolina-prototype.html#testlab-storage)核对本机占用、设置、管理记录、预览、取消和确认。宽窗和窄窗都要能操作，初次按 Enter 不执行清理。调试、回归、附件默认分别保留 7、90、14 天。用隔离项目覆盖结束时间边界、跨日首次打开、重启、标记保留、附件先到期、运行中任务、未同步回归和超过最近 100 条的历史。清理范围变化时重新预览。旧对话保留结论并隐藏失效操作。详见[总体设计第 10 节](TEST_LAB_DESIGN.md#10-数据存储)。
 
 ## 2026-12-12 插件接口回归
 

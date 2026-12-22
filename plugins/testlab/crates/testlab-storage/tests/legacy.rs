@@ -405,3 +405,16 @@ fn pulse_uses_fourteen_completions_even_when_the_visible_page_only_has_a_queued_
     assert_eq!(failures.runs[0].run_id, "14");
     assert!(std::sync::Arc::ptr_eq(pulse, &failures.pulse));
 }
+
+#[test]
+fn archived_runs_do_not_occupy_a_history_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    let db = seed(&path, include_str!("fixtures/project-0.sql"));
+    db.execute("INSERT INTO runtime_options SELECT 'archived:'||id,1 FROM runs", []).unwrap();
+    drop(db);
+    let reader = ReportReader::open(&path, Path::new(ROOT)).unwrap();
+    let page = reader.dashboard(Filter::All, None, 10).unwrap();
+    assert_eq!(page.counts.all, 0);
+    assert!(page.runs.is_empty());
+}

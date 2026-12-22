@@ -44,7 +44,7 @@ test('reports a safe login precondition without exposing page values',()=>{
   assert.deepEqual(result,{
     kind:'login',
     status:'required',
-    message:'当前应用未登录。用户已提供测试账号时直接用 explore_act 在设备上输入并登录，否则用提问向用户要账号和验证码。',
+    message:'当前应用未登录。用户已提供测试账号时直接用 explore_act 在设备上输入并登录，只询问缺少的登录信息。',
   });
   assert.doesNotMatch(JSON.stringify(result),/secret-token|手机号登录/);
   assert.equal(manualPrecondition({nodes:[{label:'首页'},{label:'退出登录'}]}),undefined);

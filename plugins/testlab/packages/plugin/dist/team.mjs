@@ -337,6 +337,17 @@ class Team {
   // after a crash between finish() and HTTP delivery. Never re-run Playwright.
   dirty = new Set();
   scan = false;
+  reportQueue(runs) {
+    const local=runs.db.prepare(`SELECT params,
+       -- One deletion drops the live count by one, so add two for a net revision of +1.
+       1+(SELECT COUNT(*) FROM diagnoses WHERE run=r.id)
+        +2*coalesce((SELECT value FROM runtime_options WHERE name='diagnosisDeletes:'||r.id),0)
+        +(SELECT COUNT(*) FROM artifacts WHERE run=r.id AND bytes IS NULL) AS revision
+       FROM runs r WHERE r.id=? AND ended IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM runtime_options WHERE name='archived:'||r.id)`);
+    const seen=this.db.prepare('SELECT revision FROM sent WHERE run=?');
+    return {local,seen};
+  }
   async sendReports(runs) {
     // Reconcile once after startup/reconnect. Normal events touch only changed runs.
     if (this.scan) {
@@ -345,13 +356,7 @@ class Team {
       for (const row of rows) this.dirty.add(row.id);
       this.scan=false;
     }
-    const local=runs.db.prepare(`SELECT params,
-       -- One deletion drops the live count by one, so add two for a net revision of +1.
-       1+(SELECT COUNT(*) FROM diagnoses WHERE run=r.id)
-        +2*coalesce((SELECT value FROM runtime_options WHERE name='diagnosisDeletes:'||r.id),0)
-        +(SELECT COUNT(*) FROM artifacts WHERE run=r.id AND bytes IS NULL) AS revision
-       FROM runs r WHERE r.id=? AND ended IS NOT NULL`);
-    const seen=this.db.prepare('SELECT revision FROM sent WHERE run=?');
+    const {local,seen}=this.reportQueue(runs);
     let failure;
     for (const id of [...this.dirty]) {
       this.dirty.delete(id);

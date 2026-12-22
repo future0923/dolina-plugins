@@ -30,9 +30,9 @@ function fixture(t) {
     client.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');
     return JSON.parse((await response)[0]).result;
   }
-  async function report(brief=false) {
+  async function report(brief=false,card=false) {
     if(!id)await rpc('initialize',{});
-    const result=await rpc('tools/call',{name:'run_report',arguments:{runId,brief}});
+    const result=await rpc('tools/call',{name:'run_report',arguments:{runId,brief,card},_meta:{'dolina/managedRead':card}});
     assert.equal(result.isError,undefined,result.content[0].text);
     return JSON.parse(result.content[0].text);
   }
@@ -108,4 +108,18 @@ test('identical frames in different steps share storage only, and expire togethe
   purge();
   assert.equal((await report()).screenshots.purged,2);
   assert.equal(service.artifact('images',frames[1].id).purged,true);
+});
+
+test('managed card contains step image ids but omits raw observations and request bodies',async t=>{
+ const {append,report}=fixture(t);
+ append(begin);
+ append({kind:'step.begin',category:'test.step',stepId:'a',title:'action'});
+ append({...image,stepId:'a'});
+ append({kind:'observe',data:{kind:'device',value:'private body'}});
+ append({kind:'step.end',stepId:'a',evidence:[{kind:'http',data:{label:'POST',request:'private body'}}]});
+ append(pass);
+ const card=await report(false,true);
+ assert.equal(card.cases[0].attempts[0].steps[0].artifacts.length,1);
+ assert.doesNotMatch(JSON.stringify(card),/private body|bW9jayBwaXhlbHM=/);
+ assert.match(JSON.stringify(await report()),/private body/);
 });

@@ -7,8 +7,8 @@ import {join} from 'node:path';
 // command, repository path, signing identity or any credentials.
 export const hints={
   build_error:'检查首个编译错误和构建脚本，使用隔离副本验证替代方案。',
-  simulator_sdk:'模拟器架构或依赖平台冲突。先核对 SDK 支持的平台，再询问是否改用已安装应用的真机。',
-  dependencies:'核对工作区、缺失模块、Pods 锁文件和依赖产物。先查现有缓存，安装依赖须确认。',
+  simulator_sdk:'模拟器架构或依赖平台冲突。先核对 SDK 支持的平台，再核对已获授权的真机和已装应用。',
+  dependencies:'核对工作区、缺失模块、Pods 锁文件和依赖产物。先查现有缓存，按已有授权补齐依赖。',
   signing:'重新核对目标的开发团队、本机签名身份和匹配设备的描述文件。证书与描述文件缺一不可。',
   scheme:'根据工程选择 App Scheme。',
   linker:'链接失败。核对缺失符号、SDK 平台及依赖版本。',
@@ -26,7 +26,7 @@ export function diagnosis(code,e,target) {
     if(e?.targets?.designedForMobile)
       advice.push('可在隔离副本验证 Designed for iPhone/iPad 的构建条件，单独核实启动和自动化能力。');
     if(e?.targets?.iphone)
-      advice.push('确认真机是否已安装目标版本。需要切换设备时向用户询问，构建安装另需授权。');
+      advice.push('确认真机是否已安装目标版本。切换设备、构建和安装沿用已有授权，缺少授权才问。');
   }
   if(e?.identity==='missing')advice.push('未找到匹配的可用开发签名身份。核对团队、证书与私钥。');
   if(e?.truncated)advice.push('扫描有截断，按实际链接路径补查。');

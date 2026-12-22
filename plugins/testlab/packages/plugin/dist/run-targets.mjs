@@ -83,7 +83,7 @@ export function bindTargets(service,{mobile,options,owner,plan,planId,targets,pe
       plan?.platforms[platform]?.appId??options.appIds?.[platform]??options.appId??previous?.targets?.[platform]?.appId??
       (!planId&&!previous?targetApp(service,owner,platform,id):undefined)]));
     if(kind==='device') {
-      if(plan)throw Error('真机安装须单独确认，请先安装应用，再运行已安装的应用');
+      if(plan)throw Error('源码运行不支持直接安装到真机，请按已有授权安装并核实应用，再用 appId 运行');
       if(!apps.get(selected))throw Error('APP_NOT_SELECTED · 请指定 '+platformLabels[platform]+' 的应用标识');
     }
     bindings.push({platform,key,kind,selected,apps,automatic,requestedRevision:plan?.platforms[platform]?.revision??previous?.targets?.[platform]?.requestedRevision??branches[platform]?.branch});
@@ -132,7 +132,7 @@ export async function preflightTargets(service,{bindings,env,plan,record,signal}
       throw Error('DEVICE_CHECK_FAILED · 无法枚举 '+platformLabels[platform]+' 设备，请核对平台工具');
     if(found) {
       if(platform==='android'&&plan&&found.kind!=='emulator')
-        throw Error('真机安装须单独确认，请先安装应用，再运行已安装的应用');
+        throw Error('源码运行不支持直接安装到真机，请按已有授权安装并核实应用，再用 appId 运行');
       const model=registered(service,platform,selected??automatic?.resolved??found.id);
       if(model.id!==found.id||model.kind!==found.kind||(kind&&kind!==found.kind))
         throw Error('DEVICE_CHANGED · '+platformLabels[platform]+' 设备已变化，请重新选择');

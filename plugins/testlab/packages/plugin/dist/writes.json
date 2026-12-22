@@ -19,7 +19,6 @@
   "origin": "INSERT INTO run_origins VALUES (?,?)",
   "running": "UPDATE runs SET state='running' WHERE id=?",
   "phase": "UPDATE runs SET state=? WHERE id=?",
-  "expire": "UPDATE artifacts SET bytes=NULL WHERE bytes IS NOT NULL AND expires <= ?",
   "purge": "UPDATE artifacts SET bytes=NULL WHERE run=?",
   "purgeLog": "DELETE FROM events WHERE run=? AND json_extract(body,'$.kind')='build.log'",
   "deleteDiagnosis": "DELETE FROM diagnoses WHERE run=? AND id=?",
@@ -31,9 +30,18 @@
   "cancel": "UPDATE runs SET state='cancelling' WHERE id=?",
   "preview": "UPDATE devices SET preview=?,captured=? WHERE key=?",
   "register": "INSERT INTO devices(key,model,managed) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+  "unregisterPhone": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.kind')='device' AND json_extract(model,'$.platform')=? AND json_extract(model,'$.id')=?",
   "removeSimulator": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.kind')='simulator' AND json_extract(model,'$.platform')='ios'",
   "reset": "UPDATE devices SET preview=NULL, captured=NULL, build=NULL WHERE key=?",
   "install": "UPDATE devices SET build=?,captured=NULL WHERE key=?",
   "explore": "INSERT OR REPLACE INTO explorations(id,body) VALUES(?,?)",
-  "rule": "INSERT INTO rule_snapshots(run,rule,digest,source,changed) VALUES(?,?,?,?,?)"
+  "rule": "INSERT INTO rule_snapshots(run,rule,digest,source,changed) VALUES(?,?,?,?,?)",
+  "retentionOption": "INSERT OR REPLACE INTO runtime_options(name,value) VALUES(?,?)",
+  "forgetRetention": "DELETE FROM runtime_options WHERE name=?",
+  "dropEvents": "DELETE FROM events WHERE run=?",
+  "dropArtifacts": "DELETE FROM artifacts WHERE run=?",
+  "dropRules": "DELETE FROM rule_snapshots WHERE run=?",
+  "dropDiagnoses": "DELETE FROM diagnoses WHERE run=?",
+  "expiryForRun": "UPDATE artifacts SET expires=? WHERE run=? AND bytes IS NOT NULL",
+  "setExpiry": "UPDATE artifacts SET expires=(SELECT CAST(round((julianday(ended)-2440587.5)*86400000) AS INTEGER) FROM runs WHERE id=artifacts.run)+? WHERE bytes IS NOT NULL AND run IN (SELECT id FROM runs WHERE ended IS NOT NULL AND julianday(ended) IS NOT NULL AND json_extract(params,'$.team.scope') IS ? AND NOT EXISTS (SELECT 1 FROM runtime_options WHERE name='keep:'||runs.id AND value=1))"
 }

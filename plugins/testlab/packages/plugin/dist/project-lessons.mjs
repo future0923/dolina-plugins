@@ -280,7 +280,7 @@ export function projectLessons(service,filter={},{targeted=false,browse=false}={
 }
 
 const marker=service=>file(service)+'.cleared';
-function watermark(service) {
+export function watermark(service) {
   try{return Number(readFileSync(marker(service),'utf8'))||0;}catch{return 0;}
 }
 function buildFiles(service) {

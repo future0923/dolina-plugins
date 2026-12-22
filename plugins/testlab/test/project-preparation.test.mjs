@@ -93,3 +93,29 @@ test('test account is scoped to the environment, directory and local principal, 
   chmodSync(accountFile(s),0o644);
   assert.equal(accountFor(s,'qa'),undefined);
 });
+
+test('HTTP account aliases select only their own environment and do not expose credentials',async t=>{
+  const s=setup(t);
+  const calls=[];
+  const server=createServer((req,res)=>{calls.push(req.headers.authorization);res.end(req.headers.authorization);});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const baseURL='http://127.0.0.1:'+server.address().port+'/api';
+  const config=JSON.stringify({qa:{baseURL}});
+  const binding=createHash('sha256').update(config).digest('hex');
+  writeFileSync(join(s.dir,'testlab.environments.json'),config);
+  const profiles={alpha:{authorization:'Bearer firstSecret'},beta:{authorization:'Bearer otherSecret'}};
+  writeFileSync(accountFile(s),JSON.stringify({qa:{baseURL,profiles}}),{mode:0o600});
+  const summary=await environmentSummary(s.dir,s);
+  assert.deepEqual(summary.accounts[0].profiles.map(a=>a.alias),['alpha','beta']);
+  assert.doesNotMatch(JSON.stringify(summary),/Secret/);
+  for(const name of ['alpha','beta','unknown','constructor']) {
+    const account=accountFor(s,'qa',baseURL,name);
+    const request=httpRequest(s.dir,{environment:'qa',path:'/test',authenticated:true,account:name},binding,account);
+    if(!Object.hasOwn(profiles,name))await assert.rejects(request,/AUTH_REQUIRED/);
+    else assert.doesNotMatch((await request).body,/Secret/);
+  }
+  assert.deepEqual(calls,['Bearer firstSecret','Bearer otherSecret']);
+  assert.equal(accountFor(s,'other',baseURL,'alpha'),undefined);
+  assert.equal(accountFor(s,'qa',baseURL+'/other','beta'),undefined);
+});

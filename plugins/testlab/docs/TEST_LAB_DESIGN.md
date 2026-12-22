@@ -468,9 +468,9 @@ Dolina 选中的测试工程决定从哪里读取配置。若测试和业务代�
 | `execute` | `agent_device_prepare`、`app_prepare`、`app_prepare_cancel`、`project_init`、`source_target`、`source_bind`、`team_bind`、`case_discover`、`run_start`、`runtime_configure`、`environment_repair`、`project_lesson_save`、`diagnosis_save`、`run_retry`、`run_cancel`、`project_forget` |
 | `device` | `network_configure`、`device_manage`、`explore_start`、`explore_act`、`explore_control` |
 | `external` | `http_mutate`、`http_request` |
-| `destructive` | `diagnosis_delete`、`experience_clear`、`simulator_delete`、`iphone_prepare`、`artifact_purge`，另有 `device_manage` 的重置操作按参数提升风险 |
+| `destructive` | `diagnosis_delete`、`experience_clear`、`device_unregister`、`simulator_delete`、`iphone_prepare`、`artifact_purge`，另有 `device_manage` 的重置操作按参数提升风险 |
 
-已声明 51 项。团队相关的工具见[团队说明](TEST_LAB_MYSQL.md#agent-能做什么)，其中 `team_bind` 只由测试页的用户操作调用。`case_list`、`case_history`、`run_compare` 和 `run_import` 等为原方案预留名称。当前对比页可读取两份报告完成计算。构建归入运行的源码选项，设备创建与重置由 `device_manage` 承载，结束探索使用 `explore_control`。以下细节为领域行为和目标字段，实际适配先回放旧服务样本。
+已声明 52 项。真机移除由设备页确认后调用 `device_unregister`。团队相关的工具见[团队说明](TEST_LAB_MYSQL.md#agent-能做什么)，其中 `team_bind` 只由测试页的用户操作调用。`case_list`、`case_history`、`run_compare` 和 `run_import` 等为原方案预留名称。当前对比页可读取两份报告完成计算。构建归入运行的源码选项，设备创建与重置由 `device_manage` 承载，结束探索使用 `explore_control`。以下细节为领域行为和目标字段，实际适配先回放旧服务样本。
 
 ### 7.2 探索
 
@@ -674,6 +674,7 @@ stateDiagram-v2
 - 探索租约有空闲期限（默认 10 分钟没有动作就回收），到期前在卡片上提示。
 - 运行需要的设备都被占用时，运行停在 `queued` 并在状态里写明等待谁。
 - 只有带 `TestLab-` / `TestLab_` 前缀、由 Test Lab 创建的设备可以被重置。登记的真机和用户自己的模拟器只做安装和启动。
+- 移除真机只取消当前项目登记，保留历史报告、其他项目和手机数据。支持离线移除和重新登记。设备有任务、探索或网络采集时先结束占用。
 
 ### 8.4 构建缓存
 
@@ -711,13 +712,13 @@ npx testlab run --project ios --project android --env qa --out testlab-results
 
 | 证据 | 采集时机 | 默认保留 |
 |---|---|---|
-| 步骤截图 | 每个 UI 步骤结束（可配为仅失败） | 30 天 |
-| 页面树和候选定位器 | 失败时 | 30 天 |
+| 步骤截图 | 每个 UI 步骤结束（可配为仅失败） | 14 天 |
+| 页面树和候选定位器 | 失败时 | 14 天 |
 | 录屏 | 运行全程录制，测试通过后丢弃 | 失败的保留 14 天 |
 | 设备日志 | 按 App 过滤，失败时切取测试时间段 | 14 天 |
-| agent-device 日志 | 每次运行 | 7 天 |
-| 接口记录 | 套件发出的每个请求的脱敏摘要 | 30 天 |
-| 数据库查询 | 语句、参数、行数、结果摘要 | 30 天 |
+| agent-device 日志 | 每次运行 | 14 天 |
+| 接口记录 | 套件发出的每个请求的脱敏摘要 | 与运行记录同寿命 |
+| 数据库查询 | 语句、参数、行数、结果摘要 | 与运行记录同寿命 |
 | 观察值、断言、关联键 | 结构化数据 | 与运行记录同寿命 |
 
 附件过期删除后，报告仍保留结论和“附件已清理”的状态。
@@ -744,7 +745,9 @@ Agent 的诊断通过 `diagnosis_save` 保存，在 `run_report` 的 `diagnoses`
 
 ## 10. 数据存储
 
-当前版本按项目使用本地 SQLite 文件 `runs.sqlite`。运行、步骤事件、断言结果、诊断和来源对话都可以在关闭应用后重新读取。现有服务的运行列表一次查询最近 100 条，超出列表范围的报告仍可按运行 ID 打开。Rust 快照读取器支持游标分页。写入数据库的截图附件带有 14 天有效期。
+当前版本按项目使用本地 SQLite 文件 `runs.sqlite`。运行、步骤事件、断言结果、诊断和来源对话都可以在关闭应用后重新读取。现有服务的运行列表一次查询最近 100 条，超出列表范围的报告仍可按运行 ID 打开。Rust 快照读取器支持游标分页。本机保留策略按项目和绑定范围保存。调试记录含已结束的探索和试跑，默认 7 天，正式回归默认 90 天，截图等附件默认 14 天。按结束时间计算，报告到期同时清除附件。标记保留保护报告及现有附件，运行中和待同步的正式记录跳过清理。旧对话和计划任务保留汇总结论、来源和幂等关联。
+
+每日首次打开项目的测试服务或跨日首次读取工作区时检查到期数据。手动清理在事务中重算预览，范围变化则拒绝执行。文件删除失败保留待处理标记并重试。管理范围不限于最近 100 条。macOS、Windows 和 Linux 共用 SQLite、Node 文件接口和 GPUI 交互，仅处理当前项目生成的输出目录，跳过链接指向的外部内容。
 
 团队按项目绑定，用户在「测试」页的团队标签里连接专用 MySQL、登录、更新和发布，详见[团队说明](TEST_LAB_MYSQL.md)。数据库保存发布的套件版本、成员账号和自动同步的结构化报告。原始附件、设备租约、对话与个人凭据保留在本机。断网后本机仍可执行已准备的用例，恢复连接后补传报告。Agent 用团队工具查看版本和报告，桌面报告页仍读本机记录。核对被测业务数据库需要另行接入受控数据源。
 

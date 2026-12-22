@@ -22,6 +22,10 @@ pub(crate) struct TestReports {
     pub artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purge: Option<String>,
+    #[serde(default, rename = "storageStatus", skip_serializing_if = "Option::is_none")]
+    pub storage_status: Option<String>,
+    #[serde(default, rename = "storageManage", skip_serializing_if = "Option::is_none")]
+    pub storage_manage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +54,8 @@ pub(crate) struct TestReports {
         skip_serializing_if = "Option::is_none"
     )]
     pub delete_simulator: Option<String>,
+    #[serde(default, rename = "unregisterPhone", skip_serializing_if = "Option::is_none")]
+    pub unregister_phone: Option<String>,
     #[serde(
         default,
         rename = "clearExperience",
@@ -209,9 +215,12 @@ fn compatible_tool(field: &str, category: &str, tools: &Value) -> bool {
                     | "forget"
                     | "bind"
                     | "networkConfigure"
+                    | "unregisterPhone"
                     | "deleteSimulator"
                     | "clearExperience"
                     | "deleteDiagnosis"
+                    | "storageStatus"
+                    | "storageManage"
             ),
         )
         && flag(
@@ -241,6 +250,7 @@ pub(super) fn accepts(value: &Value) -> bool {
         ("devices", "device"),
         ("networkConfigure", "device"),
         ("networkStatus", "read"),
+        ("unregisterPhone", "destructive"),
         ("deleteSimulator", "destructive"),
         ("clearExperience", "destructive"),
         ("deleteDiagnosis", "destructive"),
@@ -252,6 +262,8 @@ pub(super) fn accepts(value: &Value) -> bool {
         ("bind", "execute"),
         ("forget", "execute"),
         ("purge", "destructive"),
+        ("storageStatus", "read"),
+        ("storageManage", "destructive"),
     ]
     .iter()
     .all(|&(field, category)| compatible_tool(field, category, tools))

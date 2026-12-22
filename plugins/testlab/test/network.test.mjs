@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {X509Certificate} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile,symlink} from 'node:fs/promises';
 import http from 'node:http';
 import tls from 'node:tls';
 import {tmpdir} from 'node:os';
@@ -9,11 +9,11 @@ import {resolve,join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import test from 'node:test';
 const plugin=process.env.TESTLAB_STAGED_PLUGIN;
-const {beginCapture,endCapture,configure,status,correlate,queryNetwork}=await import(resolve(plugin||'packages/plugin','dist/network.mjs'));
+const {interfaces,projectDomain,suggestions,reportView,beginCapture,endCapture,configure,status,correlate,queryNetwork}=await import(resolve(plugin||'packages/plugin','dist/network.mjs'));
 const device={id:'phone',platform:'ios',bind:'127.0.0.1',peer:'127.0.0.1',domains:'api.demo.test',action:'start'};
 const base={hostname:'127.0.0.1',port:8879,agent:false};
-async function get(path,expected=200){
-  const [reply]=await once(http.get({...base,path}),'response');
+async function get(path,expected=200,headers={}){
+  const [reply]=await once(http.get({...base,path,headers}),'response');
   assert.equal(reply.statusCode,expected);
   const parts=[];
   for await(const part of reply)parts.push(part);
@@ -31,10 +31,30 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   const result=await configure(s,device,true);
   assert.equal(result.state,'waiting');
   assert.equal(status(s,{...device,id:'other'}).state,'unconfigured');
+  assert.equal(result.visited,false);
+  const setup=(await get('/setup')).toString();
+  assert.ok(setup.includes('http://127.0.0.1:8879/proxy.pac'));
+  assert.ok(setup.includes('href="/ca.cer"'));
+  assert.ok(setup.includes('https://check.testlab.test/'));
+  assert.match(setup,/证书信任设置/);
+  assert.match(setup,/已安装且指纹一致，直接验证连接/);
+  assert.match(setup,/不再使用时移除测试证书/);
+  assert.match((await get('/setup',200,{'user-agent':'Android'})).toString(),/凭据存储.*CA 证书.*应用需信任用户证书/);
+  await get('/setup/other',404);
+  assert.equal(status(s,device).visited,true);
+  assert.equal(status(s,device).state,'waiting');
+  assert.equal(events.length,0);
   assert.match((await get('/proxy.pac')).toString(),/api\.demo\.test/);
   await get('http://wrong.api.demo.test/',403);
   const ca=new X509Certificate(await get('/ca.cer'));
   assert.equal(ca.fingerprint256.replaceAll(':','').toLowerCase(),result.fingerprint);
+  // A browser may reject the user CA before another client verifies the same proxy.
+  const handshake=(epoch,reason,check=false)=>s.network.child.stdout.emit('data',Buffer.from(JSON.stringify({
+    epoch,event:'tls_error',reason,check
+  })+'\n'));
+  handshake(0,'unknown_ca',true);
+  assert.deepEqual(status(s,device).tlsFailure,{reason:'unknown_ca',endpoint:'check'});
+  assert.equal(status(s,device).state,'waiting');
   const servername='check.testlab.test';
   const req=http.request({...base,method:'CONNECT',path:servername+':443'});
   req.end();
@@ -49,6 +69,9 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   assert.match(Buffer.concat(text).toString(),/代理已连接/);
   for(let i=0;i<30&&!s.network.connected;i++)await delay(10);
   assert.equal(status(s,device).state,'connected');
+  assert.equal(status(s,device).tlsFailure,undefined);
+  assert.equal(status(s,device).tlsError,false);
+  assert.equal(events.length,0);
   beginCapture(s,'wrong',['ios:phone'],'B');
   beginCapture(s,'wrong',['android:phone'],'A');
   assert.equal(events.length,0);
@@ -62,9 +85,6 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   // Simulate late relay output after a run change, without any remote DNS.
   const emit=epoch=>s.network.child.stdout.emit('data',Buffer.from(JSON.stringify({
     epoch,event:'http',status:200,method:'GET',path:'/api',at:5
-  })+'\n'));
-  const handshake=(epoch,reason)=>s.network.child.stdout.emit('data',Buffer.from(JSON.stringify({
-    epoch,event:'tls_error',reason,check:false
   })+'\n'));
   handshake(1,'expired');
   assert.equal(status(s,device).tlsError,false);
@@ -104,6 +124,8 @@ test('correlation uses start time, retry, platform and unique deepest step; list
   assert.equal(network.requests[0].attempt,1);
   assert.equal(steps[1].evidence[0].data.id,'1');
   assert.equal(network.failures,4);
+  assert.equal(reportView({network}).network.unmatched,undefined);
+  assert.deepEqual(reportView({network},true).network.unmatched.map(r=>r.id),['2','3','4']);
   assert.equal(correlate(new Map([['c',c],['d',{...c,caseId:'d'}]]),[event(13)]).requests[0].association,'run');
   const s={report:()=>({network}),row:()=>({params:'{}'})};
   assert.equal(queryNetwork(s,{stepId:'a'}).total,1);
@@ -156,4 +178,38 @@ test('stored evidence survives report replay without changing assertions or mixi
   assert.equal(queryNetwork(runs,{runId,id:'1'},true).scheme,'https');
   assert.equal(queryNetwork(runs,{runId,id:'1'},true).response.count,5);
   assert.throws(()=>queryNetwork(other,{runId}),/RUN_NOT_FOUND/);
+});
+
+test('address selection follows the network mask and retains a matching manual choice',()=>{
+  const cards=interfaces({
+    lo:[{address:'127.0.0.1',internal:true}],
+    a:[{address:'192.168.0.1',netmask:'255.255.255.0'}],
+    b:[{address:'192.168.2.1',netmask:'255.255.254.0'}],
+    c:[{address:'192.168.3.65',netmask:'255.255.255.192'}],
+    tunnel:[{address:'169.254.8.1',netmask:'255.255.0.0'}],
+  });
+  assert.equal(cards.length,3);
+  assert.equal(suggestions(cards,'192.168.3.68').bind,'192.168.3.65');
+  assert.equal(suggestions(cards,'192.168.3.35').bind,'192.168.2.1');
+  const saved={peer:'192.168.3.68',bind:'192.168.2.1'};
+  assert.equal(suggestions(cards,undefined,saved).bind,saved.bind);
+  assert.equal(suggestions(cards,undefined,saved).changed,false);
+  assert.equal(suggestions(cards,'192.168.0.7',saved).changed,true);
+  assert.equal(suggestions([],undefined,saved).changed,true);
+});
+
+test('environment hints never copy secrets, follow links or guess among test environments',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'tl-domain-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'testlab.environments.json');
+  const staging={baseURL:'https://api.demo.test:443/api/orders'};
+  const config={staging,prod:{baseURL:'https://live.test'},user:{baseURL:'https://a:b@hidden.test'},bad:{baseURL:'https://private.test/?key=private'}};
+  await writeFile(file,JSON.stringify(config));
+  assert.deepEqual(await projectDomain(dir),{environment:'staging',domains:'api.demo.test'});
+  await writeFile(file,JSON.stringify({...config,other:staging}));
+  assert.deepEqual(await projectDomain(dir),{});
+  await rm(file);
+  await writeFile(join(dir,'external'),JSON.stringify({staging}));
+  await symlink('external',file);
+  assert.deepEqual(await projectDomain(dir),{});
 });

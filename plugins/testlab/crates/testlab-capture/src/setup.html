@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>配置测试手机 · Test Lab</title>
+<style>
+:root{color-scheme:dark;font:15px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;background:#17181b;color:#f1f1f2}
+body{max-width:430px;margin:0 auto;padding:22px}h2{font-size:21px;margin:18px 0 0}small{color:#a3a5ac}
+article{border-top:1px solid #35363b;padding:16px 0;color:#c6c7cc;margin-top:12px}
+h3{font-size:15px;color:#eee;margin:0 0 8px}code,a{display:block;background:#24262b;padding:10px;border-radius:9px;margin:12px 0;overflow-wrap:anywhere}
+code{font:13px/1.6 monospace;-webkit-user-select:all;user-select:all;color:#eee}
+a{border:1px solid #404248;text-align:center;text-decoration:none;color:white}
+.primary{background:#f0f0f2;color:#18191c}
+</style>
+<small>Test Lab　/　手机端</small>
+<h2>配置测试手机</h2><small>请保持手机和电脑在同一网络</small>
+<article><h3>1　设置自动代理</h3><code>http://@address@/proxy.pac</code>长按上方地址复制，记下原来的代理设置。在@wifi@，粘贴地址并保存。</article>
+<article><h3>2　安装测试证书</h3>已安装且指纹一致，直接验证连接。首次安装请核对电脑上的 SHA-256 指纹。@trust@
+<a href="/ca.cer">下载测试证书</a></article>
+<article><h3>3　验证连接</h3>看到「代理已连接」后，回到电脑检查连接。
+<a class="primary" href="https://check.testlab.test/">验证连接</a></article>
+<article><small>测试后恢复原代理。不再使用时移除测试证书。</small></article>
+</html>

@@ -223,6 +223,27 @@ async function changeSimulator(service, id, operation, {scan = deviceList, execu
   } finally { inflight.delete(key); }
 }
 
+// Only change the registration in this project. An offline phone must be
+// removable without probing the device, running adb or calling Apple tools.
+export function unregisterPhone(service, {platform,id}, gesture) {
+  if (gesture !== true) throw Error('请在设备页确认移除真机');
+  if (!['ios','android'].includes(platform) || typeof id !== 'string' || !id.trim())
+    throw Error('无效的真机标识');
+  const key = platform+':'+id;
+  if (inflight.has(key)) throw Error('设备操作正在执行');
+  if (service.network?.key === key) throw Error('请先停止这台真机的网络采集');
+  if (exploring(service,platform,id) ||
+      [...service.active.values(), ...service.waiting.values()].some(s=>s.deviceIds?.includes(key)))
+    throw Error('设备有运行、探索或排队任务');
+  const release = lockDevice(service,platform,id);
+  try {
+    const result = mutation(service.db,'unregisterPhone').run(key,platform,id);
+    if (result.changes !== 1) throw Error('未找到匹配的真机登记');
+    service.workspaceInventory = undefined;
+    return {platform,id};
+  } finally { release(); }
+}
+
 export async function deleteSimulator(service, id, gesture, deps) {
   if (gesture !== true) throw Error('请在设备页确认删除模拟器');
   return changeSimulator(service, id, 'delete', deps);

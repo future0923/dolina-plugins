@@ -1,6 +1,6 @@
 use super::run_card::small_button;
 use super::*;
-use gpui_kit::{StyledImage as _, base::Disableable as _};
+use gpui_kit::{StyledImage as _, base::Disableable as _, component::button::ButtonVariants as _};
 #[derive(Deserialize)]
 struct Action {
     action: String,
@@ -17,6 +17,8 @@ struct Locator {
 }
 #[derive(Deserialize)]
 struct Observation {
+    #[serde(rename = "frameId")]
+    frame: Option<String>,
     count: usize,
     duration: u64,
     page: Option<String>,
@@ -57,6 +59,9 @@ struct Trace {
     draft_name: String,
     state: String,
     actions: Vec<Action>,
+    #[serde(default)]
+    archived: bool,
+    action_count: Option<usize>,
     #[serde(default, deserialize_with = "dashboard::preview_image")]
     image: Option<Arc<gpui_kit::Image>>,
 }
@@ -268,6 +273,7 @@ fn lease_label(label: String, left: i64, previous: Option<i64>, ended: bool) -> 
         )
 }
 struct Card {
+    disclosure: replay::Disclosure,
     target: Target,
     id: String,
     trace: Option<Trace>,
@@ -282,6 +288,17 @@ struct Card {
     focus: FocusHandle,
 }
 impl Card {
+    fn retry(cx: &mut Context<Self>) -> impl IntoElement {
+        small_button("tl-explore-read")
+            .ghost()
+            .label("重新读取")
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.error = None;
+                s.load(None, w, cx);
+                cx.notify();
+            }))
+    }
+
     fn load(
         &mut self,
         operation: Option<&'static str>,
@@ -355,7 +372,7 @@ impl Card {
                     if trace.session_id != id {
                         return Err("探索记录编号不一致".into());
                     }
-                    if trace.state != "active" {
+                    if trace.state != "active" && !trace.archived {
                         // Read the same export the editor opens. Older plugins can omit it.
                         let exported = draft.as_deref().map(|s| s.lines().count()).or_else(|| {
                             let method = t.source.export.as_deref()?;
@@ -377,6 +394,9 @@ impl Card {
                     s.busy = false;
                     match result {
                         Ok(None) => {
+                            if s.error.take().is_some() {
+                                cx.notify();
+                            }
                             let expiring = s.trace.as_ref().is_some_and(|trace| {
                                 trace.expires - chrono::Utc::now().timestamp_millis() <= 60_000
                             });
@@ -395,7 +415,7 @@ impl Card {
                             if added && f32::from(scroll.offset().y + scroll.max_offset().y) <= 2. {
                                 scroll.scroll_to_bottom();
                             }
-                            s.last_data = Some(raw);
+                            s.last_data = (data.state == "active").then_some(raw);
                             s.expiring =
                                 data.expires - chrono::Utc::now().timestamp_millis() <= 60_000;
                             if operation == Some("end") && data.state == "ended" {
@@ -465,6 +485,7 @@ impl Render for Card {
                         .clone()
                         .unwrap_or_else(|| "正在读取探索轨迹…".into()),
                 ))
+                .when(self.error.is_some(), |el| el.child(Self::retry(cx)))
                 .into_any_element();
         };
         let remaining = ((t.expires - chrono::Utc::now().timestamp_millis() + 999) / 1000).max(0);
@@ -577,7 +598,7 @@ impl Render for Card {
                     format!(
                         "探索{} · {} 个动作{}",
                         if clean { "结束" } else { "中断" },
-                        t.actions.len(),
+                        t.action_count.unwrap_or(t.actions.len()),
                         duration
                     ),
                 ))
@@ -746,7 +767,9 @@ impl Render for Card {
             }
         }
         if let Some(error) = &self.error {
-            actions = actions.child(detail(error.clone()).text_color(color(theme::RED)));
+            actions = actions
+                .child(detail(error.clone()).text_color(color(theme::RED)))
+                .child(Self::retry(cx));
         }
         let compact = self.compact;
         let last_tap = t
@@ -896,28 +919,42 @@ impl Render for Card {
             .px(px(14.))
             .pt(px(10.))
             .pb(px(12.))
-            .child(
-                small_button("tl-explore-action")
-                    .outline()
-                    .disabled(self.busy)
-                    .icon(Icon::new(if ended { Lucide::Braces } else { Lucide::X }).size(px(13.)))
-                    .label(if ended {
-                        "打开代码草稿"
-                    } else {
-                        "结束探索"
+            .when(t.archived, |bar| {
+                bar.child(detail("详细记录已清理，保留当时的结论。")).child(
+                    small_button("tl-explore-storage")
+                        .outline()
+                        .label("存储与清理")
+                        .on_click(cx.listener(|card, _, w, cx| {
+                            storage::open(card.target.clone(), None, w, cx)
+                        })),
+                )
+            })
+            .when(!t.archived, |bar| {
+                bar.child(
+                    small_button("tl-explore-action")
+                        .outline()
+                        .disabled(self.busy)
+                        .icon(
+                            Icon::new(if ended { Lucide::Braces } else { Lucide::X }).size(px(13.)),
+                        )
+                        .label(if ended {
+                            "打开代码草稿"
+                        } else {
+                            "结束探索"
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| s.load(Some(op), w, cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    detail(match (ended, t.saved_in.as_deref()) {
+                        (true, Some(place)) => format!("轨迹保存在 {place} · 可以再导出"),
+                        (true, None) => "轨迹已保存 · 可以再导出".to_owned(),
+                        (false, _) => "设备租给本对话 · 每个动作自动续期".to_owned(),
                     })
-                    .on_click(cx.listener(move |s, _, w, cx| s.load(Some(op), w, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                detail(match (ended, t.saved_in.as_deref()) {
-                    (true, Some(place)) => format!("轨迹保存在 {place} · 可以再导出"),
-                    (true, None) => "轨迹已保存 · 可以再导出".to_owned(),
-                    (false, _) => "设备租给本对话 · 每个动作自动续期".to_owned(),
-                })
-                .text_color(color(theme::FAINT))
-                .text_size(px(11.5)),
-            );
+                    .text_color(color(theme::FAINT))
+                    .text_size(px(11.5)),
+                )
+            });
         let owner = cx.entity().downgrade();
         let frame = frame()
             .on_children_prepainted(move |children, w, _| {
@@ -941,12 +978,124 @@ impl Render for Card {
             .child(body)
             .child(foot)
             .into_any_element();
-        run_card::enter(frame, "tl-explore-enter")
+        let mut rows = Vec::new();
+        if !t.archived {
+            for i in 0..=t.actions.len() {
+                let action = i.checked_sub(1).and_then(|i| t.actions.get(i));
+                let (title, method, obs, ms, failed) = match action {
+                    None => (
+                        format!("启动 {}", t.app_label()),
+                        "explore_start".to_owned(),
+                        t.launch.as_ref(),
+                        t.launch.as_ref().map_or(0, |a| a.duration),
+                        false,
+                    ),
+                    Some(a) => {
+                        let verb = match a.action.as_str() {
+                            "tap" => "点击",
+                            "type" => "输入",
+                            "back" => "返回",
+                            "scroll" => "滚动",
+                            "clear" => "清除",
+                            v => v,
+                        };
+                        (
+                            format!("{verb} {}", a.label),
+                            format!("explore_act · {}", a.action),
+                            a.result.as_ref(),
+                            a.duration,
+                            a.outcome != "done",
+                        )
+                    }
+                };
+                let mut images = vec![];
+                let service = self.target.clone();
+                let session = t.session_id.clone();
+                let id = obs.and_then(|o| o.frame.clone());
+                let fallback = if i == t.actions.len() && id.is_none() {
+                    t.image.clone()
+                } else {
+                    None
+                };
+                if id.is_some() || fallback.is_some() {
+                    images.push(dolina_gpui::surface::GalleryImage {
+                        name: title.clone(),
+                        detail: format!(
+                            "{} · {} · 第 {} 步",
+                            service.name,
+                            t.device_label(),
+                            i + 1
+                        ),
+                        actions: vec![],
+                        load: Arc::new(move || {
+                            if let Some(image) = fallback.as_ref() {
+                                return Ok(image.clone());
+                            }
+                            let tool = service.source.trace.as_deref().ok_or("没有轨迹读取工具")?;
+                            artifacts::read_image(
+                                service
+                                    .read_tool(tool, &json!({"sessionId":session,"frameId":id}))?,
+                            )
+                        }),
+                    });
+                }
+                let detail = format!(
+                    "Test Lab · {method}\n请求　{title}\n返回　{}",
+                    obs.map(Observation::summary)
+                        .unwrap_or_else(|| "暂无结果".into())
+                );
+                rows.push(replay::Row {
+                    title,
+                    detail,
+                    images,
+                    ms,
+                    state: if failed {
+                        StepState::Failed
+                    } else {
+                        StepState::Passed
+                    },
+                });
+            }
+        }
+        let ms = rows.iter().map(|r| r.ms).sum();
+        let phase = if t.state == "interrupted" {
+            "interrupted"
+        } else if !ended {
+            "running"
+        } else if rows.iter().any(|row| row.state == StepState::Failed) {
+            "failed"
+        } else {
+            "passed"
+        };
+        let trace = replay::trace(
+            &self.target,
+            rows,
+            phase,
+            ms,
+            |s: &mut Card| &mut s.disclosure,
+            &self.disclosure,
+            cx,
+        );
+        run_card::enter(
+            v_flex()
+                .gap(px(6.))
+                .child(trace)
+                .child(frame)
+                .into_any_element(),
+            "tl-explore-enter",
+        )
     }
 }
-pub(super) fn render_card(target: Target, id: String, w: &mut Window, cx: &mut App) -> AnyElement {
-    w.use_keyed_state(run_card::card_key(&target, "explore", &id), cx, |w, cx| {
+pub(super) fn render_card(
+    target: Target,
+    id: String,
+    key: String,
+    w: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    run_card::recent(key, 8, w, cx, |w, cx| {
         let mut s = Card {
+            disclosure: Default::default(),
             target,
             id,
             generation: 0,
@@ -960,10 +1109,18 @@ pub(super) fn render_card(target: Target, id: String, w: &mut Window, cx: &mut A
             previous_expiry: None,
             error: None,
         };
+        cx.observe_global_in::<storage::Cleaned>(w, |card: &mut Card, w, cx| {
+            if storage::Cleaned::includes(&card.target, &card.id, cx) {
+                card.trace = None;
+                card.last_data = None;
+                card.load(None, w, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         s.load(None, w, cx);
         s
     })
-    .into_any_element()
 }
 
 #[cfg(test)]

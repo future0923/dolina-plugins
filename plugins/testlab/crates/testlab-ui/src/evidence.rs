@@ -948,24 +948,191 @@ fn http_address(data: &Value) -> String {
     )
 }
 
+fn run_requests(report: &Report) -> Vec<&Value> {
+    let mut all = report
+        .cases
+        .iter()
+        .flat_map(|c| &c.attempts)
+        .flat_map(|a| &a.steps)
+        .flat_map(|s| &s.evidence)
+        .filter(|r| r.kind == "http")
+        .map(|r| &r.data)
+        .collect::<Vec<_>>();
+    all.extend(report.network["unmatched"].as_array().into_iter().flatten());
+    all.sort_by_key(|r| r["at"].as_u64().unwrap_or_default());
+    all
+}
+fn matches_request(data: &Value, q: &str, filter: &str) -> bool {
+    let status = data["status"].as_u64().unwrap_or_default();
+    let method = data["method"].as_str().unwrap_or_default();
+    let selected = match filter {
+        "" => true,
+        "error" => status == 0 || status >= 400,
+        _ => method == filter,
+    };
+    selected
+        && (q.is_empty()
+            || format!(
+                "{method} {} {status} {}",
+                http_address(data),
+                data["traceId"].as_str().unwrap_or_default()
+            )
+            .to_lowercase()
+            .contains(q))
+}
 fn http_records(
+    report: &Report,
     step: &Step,
     page: &Page,
     narrow: bool,
     w: &mut Window,
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
+    use gpui_kit::component::{
+        button::Button,
+        input::Input,
+        menu::{DropdownMenu as _, PopupMenuItem},
+    };
+    let mut records = if page.http_all {
+        run_requests(report)
+    } else {
+        step.evidence
+            .iter()
+            .filter(|r| r.kind == "http")
+            .map(|r| &r.data)
+            .collect()
+    };
+    let total = records.len();
+    let mut choices = vec![
+        ("".to_owned(), "全部请求".to_owned()),
+        ("error".to_owned(), "仅异常".to_owned()),
+    ];
+    for data in &records {
+        if let Some(m) = data["method"].as_str()
+            && !choices.iter().any(|(k, _)| k == m)
+        {
+            choices.push((m.to_owned(), m.to_owned()));
+        }
+    }
+    let filter = page.http_filter.clone();
+    let selected = choices
+        .iter()
+        .find(|(k, _)| *k == filter)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| filter.clone());
+    let q = page
+        .http_query
+        .as_ref()
+        .map(|q| q.read(cx).value().trim().to_lowercase())
+        .unwrap_or_default();
+    records.retain(|data| matches_request(data, &q, &filter));
+    let scope = if page.http_all {
+        "本次运行"
+    } else {
+        "当前步骤"
+    };
+    let owner = cx.weak_entity();
+    let dropdown = Button::new("tl-http-filter")
+        .accessibility_label(format!("筛选接口 {selected}"))
+        .outline()
+        .h(px(32.))
+        .rounded(px(8.))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .text_size(px(12.5))
+                .child(selected)
+                .child(Icon::new(Lucide::ChevronDown).size(px(14.))),
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            for (key, label) in &choices {
+                let owner = owner.clone();
+                let key = key.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(key == filter)
+                        .on_click(move |_, w, cx| {
+                            let _ = owner.update(cx, |ws, cx| {
+                                ws.test_report_select(Select::HttpFilter(key.clone()), w, cx)
+                            });
+                        }),
+                );
+            }
+            menu.min_w(px(136.))
+        });
+    let mut panel = v_flex()
+        .gap(px(12.))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .justify_between()
+                .child(trigger(
+                    h_flex()
+                        .id("tl-http-scope")
+                        .aria_label(if page.http_all {
+                            "返回当前步骤"
+                        } else {
+                            "查看本次运行"
+                        })
+                        .rounded(px(4.))
+                        .text_size(px(12.5))
+                        .text_color(color(theme::ACCENT_TEXT))
+                        .child(if page.http_all {
+                            "返回当前步骤"
+                        } else {
+                            "查看本次运行"
+                        }),
+                    Select::HttpScope,
+                    cx,
+                ))
+                .child(detail(format!("{scope} · {} / {total} 条", records.len()))),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .when_some(page.http_query.as_ref(), |row, query| {
+                    row.child(
+                        div().flex_1().min_w(px(150.)).child(
+                            Styled::h(Input::new(query), px(32.))
+                                .w_full()
+                                .text_size(px(12.5))
+                                .rounded(px(8.))
+                                .aria_label("搜索接口")
+                                .prefix(Icon::new(Lucide::Search).size(px(14.))),
+                        ),
+                    )
+                })
+                .child(dropdown),
+        );
+    let device = report.network.is_object() || records.iter().any(|r| r["source"] == "device");
+    if records.is_empty() {
+        panel = panel
+            .child(notice(
+                Lucide::Search,
+                if total == 0 {
+                    "此步骤未发现请求"
+                } else {
+                    "没有匹配的请求"
+                },
+            ))
+            .when(total > 0, |p| {
+                p.child(trigger(
+                    h_flex()
+                        .id("tl-http-reset")
+                        .aria_label("清除筛选")
+                        .text_color(color(theme::ACCENT_TEXT))
+                        .child("清除筛选"),
+                    Select::HttpReset,
+                    cx,
+                ))
+            });
+    }
     let mut rows = frame()
         .rounded(px(10.))
         .border_color(color(theme::LINE_SOFT));
     let mono = theme::mono(cx);
-    for (i, record) in step
-        .evidence
-        .iter()
-        .filter(|r| r.kind == "http")
-        .enumerate()
-    {
-        let data = &record.data;
+    for (i, data) in records.iter().enumerate() {
         let open = page.http_open == Some(i);
         let id = format!("tl-http-{}-{i}", step.step_id);
         let trace = data["traceId"].as_str().unwrap_or("");
@@ -1015,6 +1182,7 @@ fn http_records(
         let row = h_flex()
             .id(id.clone())
             .aria_expanded(open)
+            .aria_label(format!("{method} {} {code}", http_address(data)))
             .when(i > 0, |row| {
                 row.border_t_1().border_color(color(theme::LINE_SOFT))
             })
@@ -1080,16 +1248,8 @@ fn http_records(
             .border_color(color(theme::LINE_SOFT))
             .when(narrow, |el| el.flex_col());
         for (title, key, meta) in [
-            (
-                "请求".into(),
-                "request",
-                if trace.is_empty() {
-                    String::new()
-                } else {
-                    format!("x-trace-id {trace}")
-                },
-            ),
-            (format!("响应 · {code}"), "response", duration),
+            ("请求参数".to_owned(), "request", String::new()),
+            (format!("响应内容 · {code}"), "response", duration),
         ] {
             let json = serde_json::to_string_pretty(&data[key]).unwrap_or_default();
             let heading = h_flex()
@@ -1135,6 +1295,52 @@ fn http_records(
                     ),
             );
         }
+        let url = match data["scheme"].as_str() {
+            Some(scheme @ ("https" | "http")) => format!(
+                "{scheme}://{}{}",
+                data["host"].as_str().unwrap_or_default(),
+                data["path"].as_str().unwrap_or_default()
+            ),
+            _ => http_address(data),
+        };
+        let headers = |key: &str, with_trace: bool| {
+            let mut values = vec![];
+            if let Some(media) = data[key].as_str() {
+                values.push(format!("Content-Type　{media}"));
+            }
+            if with_trace && !trace.is_empty() {
+                values.push(format!("X-Trace-Id　{trace}"));
+            }
+            if values.is_empty() {
+                "无可展示字段".to_owned()
+            } else {
+                values.join("\n")
+            }
+        };
+        let mut info = v_flex()
+            .border_t_1()
+            .border_color(color(theme::LINE))
+            .py(px(10.))
+            .px(px(12.))
+            .line_height(px(21.));
+        for (label, text) in [
+            ("请求地址", url),
+            ("请求头", headers("requestType", false)),
+            ("响应头", headers("responseType", true)),
+        ] {
+            info = info.child(
+                h_flex()
+                    .items_start()
+                    .child(detail(label).w(px(74.)).flex_none())
+                    .child(
+                        detail(text)
+                            .font_family(mono.clone())
+                            .flex_1()
+                            .text_color(color(theme::TEXT_2)),
+                    ),
+            );
+        }
+        let bodies = v_flex().child(info).child(bodies);
         rows = if cx.reduce_motion() {
             rows.child(bodies)
         } else {
@@ -1148,7 +1354,25 @@ fn http_records(
             )
         };
     }
-    rows.into_any_element()
+    panel
+        .when(!records.is_empty(), |p| p.child(rows))
+        .when(device, |p| {
+            p.child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(Lucide::Shield)
+                            .size(px(15.))
+                            .text_color(color(theme::MUTED)),
+                    )
+                    .child(detail(if report.network["truncated"] == true {
+                        "设备代理 · 仅展示脱敏字段 · 已达 500 条上限"
+                    } else {
+                        "设备代理 · 按时间关联 · 仅展示脱敏字段"
+                    })),
+            )
+        })
+        .into_any_element()
 }
 
 const TREE_WIDTH: f32 = 350.;
@@ -1437,23 +1661,11 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                 .child(artifacts::view(page, stack_screenshot(width), window, cx))
                 .into_any_element()
         }
-        2 if requests > 0 => {
-            let device = http_step
-                .evidence
-                .iter()
-                .any(|e| e.kind == "http" && e.data["source"] == "device");
-            let from = if s.step_id == http_step.step_id {
-                ""
-            } else {
-                "所属步骤 · "
-            };
-            v_flex()
-                .gap(px(10.))
-                .when(device, |el| {
-                    el.child(detail(format!("设备代理 · {from}按时间关联 · 已脱敏")))
-                })
-                .child(http_records(http_step, page, narrow, window, cx))
-                .into_any_element()
+        2 if requests > 0
+            || report.network["total"].as_u64().unwrap_or_default() > 0
+            || !run_requests(report).is_empty() =>
+        {
+            http_records(report, http_step, page, narrow, window, cx)
         }
         2 => {
             let calls = a
@@ -1919,4 +2131,16 @@ fn protocol_comes_only_from_recorded_evidence() {
         http_address(&json!({"host":"demo.test","path":"/api"})),
         "demo.test/api"
     );
+}
+
+#[test]
+fn request_filters_use_visible_metadata_only() {
+    let row = json!({"scheme":"https","method":"POST","host":"api.demo.test","path":"/orders","traceId":"abcdef","status":503,"response":{"count":1122}});
+    assert!(matches_request(&row, "/orders", "error"));
+    assert!(matches_request(&row, "abcdef", "POST"));
+    assert!(matches_request(&row, "503", ""));
+    assert!(!matches_request(&row, "1122", ""));
+    assert!(!matches_request(&row, "", "GET"));
+    assert!(!matches_request(&json!({"status":200}), "", "error"));
+    assert!(matches_request(&json!({"status":0}), "", "error"));
 }

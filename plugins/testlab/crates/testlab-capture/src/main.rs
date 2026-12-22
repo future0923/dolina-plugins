@@ -1,5 +1,6 @@
 // A short-lived, explicit proxy for one authorised test device. PAC sends
 // everything outside the exact test host list directly to its destination.
+mod authority;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Body as _;
 use hyper::{
@@ -8,10 +9,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
-};
+use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,6 +50,7 @@ struct State {
     ca: Bytes,
     accept: TlsAcceptor,
     connect: TlsConnector,
+    visited: std::sync::atomic::AtomicBool,
     epoch: AtomicU64,
     tunnels: tokio::sync::Semaphore,
     #[cfg(test)]
@@ -73,28 +72,21 @@ fn valid_host(s: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
 }
-fn certificates(hosts: Vec<String>) -> Result<(Bytes, TlsAcceptor), Error> {
-    // Sign a single short-lived SAN certificate and immediately discard
-    // the issuer key. Never persist a private key or mint on client demand.
-    let mut root = CertificateParams::new(vec![])?;
+fn certificates(
+    hosts: Vec<String>,
+    ca: authority::Authority,
+) -> Result<(Bytes, TlsAcceptor), Error> {
+    // Issue only for this session's exact host list, never on client demand.
     let now = time::OffsetDateTime::now_utc();
-    root.not_before = now - time::Duration::minutes(10);
-    root.not_after = now + time::Duration::hours(24);
-    root.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    root.distinguished_name
-        .push(DnType::CommonName, "Test Lab temporary test CA");
-    let issuer = KeyPair::generate()?;
-    let public = root.self_signed(&issuer)?;
     let mut leaf = CertificateParams::new(hosts)?;
-    leaf.not_before = root.not_before;
-    leaf.not_after = root.not_after;
+    leaf.not_before = now - time::Duration::minutes(10);
+    leaf.not_after = now + time::Duration::hours(24);
     leaf.distinguished_name.push(DnType::CommonName, "Test Lab");
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.use_authority_key_identifier_extension = true;
     let key = KeyPair::generate()?;
-    let cert = leaf.signed_by(&key, &Issuer::new(root, issuer))?;
+    let cert = leaf.signed_by(&key, &ca.issuer)?;
     let mut server = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
@@ -102,10 +94,7 @@ fn certificates(hosts: Vec<String>) -> Result<(Bytes, TlsAcceptor), Error> {
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((
-        Bytes::copy_from_slice(public.der()),
-        TlsAcceptor::from(Arc::new(server)),
-    ))
+    Ok((ca.cert, TlsAcceptor::from(Arc::new(server))))
 }
 fn reply(status: u16, kind: &str, body: impl Into<Bytes>) -> Reply {
     Response::builder()
@@ -156,6 +145,13 @@ fn route(path: &str) -> String {
                     | "user"
                     | "users"
                     | "profile"
+                    | "orders"
+                    | "order"
+                    | "quote"
+                    | "checkout"
+                    | "cart"
+                    | "auth"
+                    | "products"
                     | "login"
                     | "logout"
                     | "session"
@@ -177,25 +173,82 @@ fn route(path: &str) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
-// Only bounded numeric and boolean fields can leave the relay. Never
-// serialize headers, free text, query strings or raw request bodies.
+// Keep only typed summary fields. Never serialize free text, identifiers,
+// credentials, arbitrary keys, raw headers or a query string.
 fn fields(data: &[u8]) -> Value {
-    let mut safe = json!({});
-    if let Ok(Value::Object(map)) = serde_json::from_slice(data) {
+    fn summary(value: &Value, depth: usize) -> Value {
+        let mut safe = json!({});
         for k in [
-            "code", "status", "success", "count", "total", "page", "pageSize", "limit", "offset",
-            "ok",
+            "status", "success", "count", "total", "page", "pageSize", "limit", "offset", "ok",
+            "quantity", "hasMore", "enabled", "size",
         ] {
-            if let Some(v) = map.get(k)
-                && (v.is_boolean()
-                    || v.as_i64()
-                        .is_some_and(|x| (-1_000_000..=1_000_000).contains(&x)))
+            let v = &value[k];
+            if v.is_boolean()
+                || v.as_i64()
+                    .is_some_and(|x| (-1_000_000..=1_000_000).contains(&x))
             {
                 safe[k] = v.clone();
             }
         }
+        if let Some(code) = value["code"].as_i64().filter(|n| (-999..=999).contains(n)) {
+            safe["code"] = json!(code);
+        }
+        for key in ["userId", "phone", "email", "orderId"] {
+            if value.get(key).is_some() {
+                safe[key] = json!("***");
+            }
+        }
+        if depth < 2 {
+            for key in ["data", "result"] {
+                if value[key].is_object() {
+                    let child = summary(&value[key], depth + 1);
+                    if child != json!({}) {
+                        safe[key] = child;
+                    }
+                }
+            }
+        }
+        safe
+    }
+    if data.len() <= 16384
+        && let Ok(value) = serde_json::from_slice::<Value>(data)
+    {
+        return summary(&value, 0);
+    }
+    json!({})
+}
+fn parameters(query: Option<&str>, data: &[u8]) -> Value {
+    let mut safe = fields(data);
+    for pair in query.unwrap_or_default().split('&').take(64) {
+        if let Some((k, v)) = pair.split_once('=')
+            && matches!(k, "page" | "pageSize" | "limit" | "offset")
+            && let Ok(n) = v.parse::<u32>()
+            && n <= 1_000_000
+            && safe.get(k).is_none()
+        {
+            safe[k] = json!(n);
+        }
     }
     safe
+}
+fn media_type(headers: &hyper::HeaderMap) -> Option<&'static str> {
+    let value = headers
+        .get("content-type")?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    [
+        "application/json",
+        "application/x-www-form-urlencoded",
+        "text/plain",
+        "text/html",
+        "multipart/form-data",
+        "application/octet-stream",
+    ]
+    .into_iter()
+    .find(|v| v.eq_ignore_ascii_case(value))
 }
 fn strip(headers: &mut hyper::HeaderMap) {
     let remove: Vec<_> = headers
@@ -289,6 +342,8 @@ async fn forward(
     req.headers_mut().insert("host", host.parse()?);
     req.headers_mut().insert("connection", "close".parse()?);
     req.headers_mut().remove("accept-encoding");
+    let request_type = media_type(req.headers());
+    let query = req.uri().clone();
     let request = Arc::new(std::sync::Mutex::new(Vec::new()));
     let buf = request.clone();
     let req = req.map(|b| {
@@ -319,7 +374,8 @@ async fn forward(
                 && v.bytes().any(|b| b.is_ascii_alphabetic())
         });
     let mut event = json!({"event":"http","scheme":if secure {"https"} else {"http"},"epoch":epoch,"at":at,"host":host,"method":method.as_str(),"path":path,"status":res.status().as_u16(),
-        "traceId":trace,"request":fields(&request.lock().unwrap())});
+        "requestType":request_type,"responseType":media_type(res.headers()),
+        "traceId":trace,"request":parameters(query.query(),&request.lock().unwrap())});
     let mut bytes = Vec::new();
     let mut sent = false;
     let empty = res.body().is_end_stream();
@@ -366,7 +422,37 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>) -> Result<Reply, 
         if req.method() != "GET" {
             return Ok(failure(405));
         }
+        if matches!(req.uri().path(), "/setup" | "/proxy.pac" | "/ca.cer")
+            && !state.visited.swap(true, Ordering::Relaxed)
+        {
+            println!("{}", json!({"event":"visited"}));
+        }
         return Ok(match req.uri().path() {
+            "/setup" => {
+                let android = req
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains("Android"));
+                let (wifi, trust) = if android {
+                    (
+                        "当前 Wi-Fi 的高级选项中选择「代理自动配置」",
+                        "在设置中搜索「安装证书」或「凭据存储」，选择「CA 证书」。测试应用需信任用户证书。",
+                    )
+                } else {
+                    (
+                        "「设置 → 无线局域网 → ⓘ → 配置代理」选「自动」",
+                        "在「设置 → 通用 → VPN 与设备管理」安装，然后在「设置 → 通用 → 关于本机 → 证书信任设置」开启完全信任。",
+                    )
+                };
+                let html = include_str!("setup.html")
+                    .replace("@address@", &format!("{}:{PORT}", state.opt.bind))
+                    .replace("@wifi@", wifi)
+                    .replace("@trust@", trust);
+                let mut page = reply(200, "text/html; charset=utf-8", html);
+                page.headers_mut().insert("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'".parse().unwrap());
+                page
+            }
             "/ca.cer" => reply(200, "application/pkix-cert", state.ca.clone()),
             "/proxy.pac" => {
                 let mut hosts = state.opt.hosts.clone();
@@ -527,7 +613,12 @@ async fn main() -> Result<(), Error> {
     }
     let mut domains = opt.hosts.clone();
     domains.push(CHECK.into());
-    let (ca, accept) = certificates(domains)?;
+    let listener = TcpListener::bind((opt.bind, PORT)).await?;
+    let isolated = opt.bind.is_loopback() || std::env::var_os("DOLINA_NO_KEYCHAIN").is_some();
+    let issuer = authority::load(isolated).inspect_err(|_| {
+        println!("{}", json!({"event":"ca_unavailable"}));
+    })?;
+    let (ca, accept) = certificates(domains, issuer)?;
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let connect = Arc::new(
@@ -536,12 +627,12 @@ async fn main() -> Result<(), Error> {
             .with_no_client_auth(),
     )
     .into();
-    let listener = TcpListener::bind((opt.bind, PORT)).await?;
     let state = Arc::new(State {
         opt,
         ca,
         accept,
         connect,
+        visited: Default::default(),
         epoch: AtomicU64::new(0),
         tunnels: tokio::sync::Semaphore::new(48),
         #[cfg(test)]
@@ -595,7 +686,10 @@ mod tests {
 
     #[test]
     fn custom_resource_segments_are_redacted() {
-        assert_eq!(route("/api/v1/customResource/42/detail"), "/api/v1/:id/:id/detail");
+        assert_eq!(
+            route("/api/v1/customResource/42/detail"),
+            "/api/v1/:id/:id/detail"
+        );
     }
 
     #[tokio::test]
@@ -603,7 +697,8 @@ mod tests {
         for secure in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let host = "api.demo.test";
-            let (ca, accept) = certificates(vec![host.into()]).unwrap();
+            let (ca, accept) =
+                certificates(vec![host.into()], authority::load(true).unwrap()).unwrap();
             let mut roots = RootCertStore::empty();
             roots.add(ca.to_vec().into()).unwrap();
             let connect = Arc::new(
@@ -621,6 +716,7 @@ mod tests {
                 ca,
                 accept: accept.clone(),
                 connect,
+                visited: Default::default(),
                 epoch: AtomicU64::new(7),
                 origin: Some(listener.local_addr().unwrap()),
                 tunnels: tokio::sync::Semaphore::new(2),
@@ -671,7 +767,7 @@ mod tests {
                     .unwrap();
             });
             let body = r#"{"page":1,"token":"private"}"#;
-            device.write_all(format!("POST /api/items/Alice?secret=abc HTTP/1.1\r\nHost: {host}\r\nAuthorization: secret\r\nProxy-Authorization: secret\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            device.write_all(format!("POST /api/items/Alice?secret=abc HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json; charset=utf-8\r\nAuthorization: secret\r\nProxy-Authorization: secret\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             let mut buf = String::new();
             timeout(Duration::from_secs(5), device.read_to_string(&mut buf))
                 .await
@@ -683,6 +779,7 @@ mod tests {
             let rows = state.captured.lock().unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["scheme"], if secure { "https" } else { "http" });
+            assert_eq!(rows[0]["requestType"], "application/json");
             assert_eq!(rows[0]["request"], json!({"page":1}));
             assert_eq!(rows[0]["response"], json!({"success":true,"count":4}));
             assert_eq!(rows[0]["path"], "/api/items/:id");
@@ -691,4 +788,14 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn summaries_exclude_untrusted_values() {
+    let data=br#"{"userId":12345,"code":123456,"data":{"phone":"secret","count":4,"token":"secret","list":[1,2]},"password":"secret"}"#;
+    assert_eq!(
+        parameters(Some("secret=foo&page=2&offset=private"), data),
+        json!({"page":2,"userId":"***","data":{"phone":"***","count":4}})
+    );
+    assert_eq!(fields(&[b' '; 16385]), json!({}));
 }

@@ -90,7 +90,7 @@ test('source tasks resolve the registered AVD and reject an inherited phone befo
   assert.equal((await check()).android,undefined);
   assert.equal(env.TESTLAB_ANDROID_AVD,'sample_avd');
   env[key]='phone';
-  await assert.rejects(check,/真机安装须单独确认/);
+  await assert.rejects(check,/源码运行不支持直接安装到真机/);
 });
 
 test('dual run binds both registered devices and app versions; retry retains targets, purpose and checks but no write grant', async t=>{
@@ -431,6 +431,10 @@ test('only a host gesture reuses catalog devices through the normal tool protoco
     return JSON.parse((await response)[0]).result;
   }
   await rpc('initialize',{});
+  const tools=(await rpc('tools/list',{})).tools;
+  const startTool=tools.find(t=>t.name==='run_start');
+  assert.equal(startTool.inputSchema.properties.writeScope.properties.recoverRunId.type,'string');
+  assert.match(startTool.description,/recoverTestData/);
   const run=async(args,meta)=>{
     const reply=await rpc('tools/call',{name:'run_start',
       arguments:{requestId:randomUUID(),environment:'local',catalogKey,projects:['android'],...args},_meta:meta});
@@ -458,20 +462,22 @@ test('an unfinished write overrides a green runner and blocks further writes unt
   writeFileSync(join(project,'node_modules/@playwright/test/cli.js'),`
     const fs=require('node:fs'),env=process.env;
     const verify=fs.existsSync('verify');
+    const recover=fs.existsSync('recover');
     const socket=require('node:net').createConnection(env.TESTLAB_WRITE_SOCKET);
     const send=data=>socket.write(JSON.stringify(data)+'\\n');
-    socket.on('connect',()=>send({mode:verify?'verify':'write',runId:env.TESTLAB_RUN_ID,
+    socket.on('connect',()=>send({mode:recover?'recover':verify?'verify':'write',runId:env.TESTLAB_RUN_ID,
       environment:env.TESTLAB_ENV,platform:'android',serial:env.TESTLAB_ANDROID_SERIAL,
       app:env.TESTLAB_ANDROID_APP_ID,accountTag:'0123456789abcdef',retry:0}));
     socket.on('data',text=>{
       if(text.toString()==='authorized\\n')send({op:'begin'});
-      else if(text.toString()==='begin\\n')send({outcome:verify?'verified':'unverified'});
+      else if(text.toString()==='begin\\n')send({outcome:recover||verify&&!fs.existsSync('stale')?'verified':'unverified'});
       else if(text.toString()==='closed\\n')fs.writeSync(3,JSON.stringify({kind:'run.end',status:'passed'})+'\\n');
       else throw Error('denied');
     });
   `);
   const first=await done(start(request));
   assert.match(first.errors.join(),/RESTORE_UNVERIFIED/);
+  assert.ok(first.errors.join().includes('recoverRunId='+first.run.runId));
   assert.equal(first.run.outcome,'blocked');
   assert.notEqual(first.run.state,'passed');
   assert.equal(JSON.stringify(first).includes(writeScope.accountTag),false);
@@ -479,6 +485,16 @@ test('an unfinished write overrides a green runner and blocks further writes unt
   writeFileSync(join(project,'verify'),'');
   const restored=await done(start({...request,writeScope:{...writeScope,verifyRunId:first.run.runId}}));
   assert.equal(restored.run.state,'passed');
+  rmSync(join(project,'verify'));
+  const next=await done(start(request));
+  writeFileSync(join(project,'verify'),'');
+  writeFileSync(join(project,'stale'),'');
+  const failed=await done(start({...request,writeScope:{...writeScope,verifyRunId:next.run.runId}}));
+  assert.ok(failed.errors.join().includes('recoverRunId='+next.run.runId));
+  writeFileSync(join(project,'recover'),'');
+  const recovery={...request,writeScope:{...writeScope,recoverRunId:next.run.runId}};
+  assert.equal((await done(start(recovery))).run.state,'passed');
+  assert.match((await done(start(recovery))).errors.join(),/WRITE_RECOVERY_MISMATCH/);
 });
 
 test('Android preflight distinguishes a lock from a missing element and releases the lease',async t=>{
@@ -661,4 +677,87 @@ test('two independent local platforms overlap only with the capped stock configu
   writeFileSync(join(project,'testlab.environments.json'),'{}');
   writeFileSync(config,'// custom config');
   assert.equal(await run(true),true);
+});
+
+for(const includeApi of [false,true])test('real Playwright processes overlap guarded platforms with api='+includeApi+' and produce one report', {timeout:30000},async t=>{
+  const {service,project,start,done,device}=fixture(t);
+  const {accountFile}=await import('../packages/plugin/dist/http.mjs');
+  const {testAccountTag}=await import('../packages/plugin/templates/project/kit/device.mjs');
+  const mobile=['ios','android'];
+  const projects=includeApi?[...mobile,'api']:mobile;
+  device('ios',iosDevice);
+  device('android',androidDevice);
+  const baseURL='http://localhost/';
+  writeFileSync(join(project,'testlab.environments.json'),JSON.stringify({fixture:{baseURL}}));
+  writeFileSync(accountFile(service),JSON.stringify({fixture:{baseURL,profiles:{
+    alpha:{accountTag:testAccountTag('alpha'),dataTag:testAccountTag('dataset-0'),authorization:'Bearer unrevealed'},
+    beta:{accountTag:testAccountTag('beta'),dataTag:testAccountTag('dataset-1'),platform:'ios'},
+    gamma:{accountTag:testAccountTag('gamma'),dataTag:testAccountTag('dataset-2'),platform:'api'},
+  }}}),{mode:0o600});
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  writeFileSync(join(project,'playwright.config.ts'),`
+    export default {workers:1,timeout:9000,projects:[{name:'ios'},{name:'android'},{name:'api'}]};
+  `);
+  writeFileSync(join(project,'pair.spec.ts'),`
+    import {test,openDevice} from '@dolina/testlab';
+    import {writeFileSync,existsSync} from 'node:fs';
+    import {setTimeout} from 'node:timers/promises';
+    const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+      apps:{open:async()=>{}},sessions:{close:async()=>{}}
+    })};
+    test('paired',async({lab},info)=>{
+      const platform=info.project.name;
+      const alias=process.env['TESTLAB_'+platform.toUpperCase()+'_ACCOUNT'];
+      const barrier=async()=>{
+        writeFileSync(platform+'.ready','');
+        const peers=${JSON.stringify(projects)};
+        for(let i=0;i<100;i++){
+          if(peers.every(p=>existsSync(p+'.ready')))return;
+          await setTimeout(25);
+        }
+        throw Error('no concurrent peer');
+      };
+      if(platform==='api') {
+        if(alias!=='gamma')throw Error('wrong api binding');
+        await barrier();
+        await lab.check({label:'clean',expected:true,actual:true});
+        return;
+      }
+      if(alias!==(platform==='ios'?'beta':'alpha'))throw Error('wrong binding');
+      const app=process.env['TESTLAB_'+platform.toUpperCase()+'_APP_ID'];
+      const device=await openDevice({sdk,platform,app,screenshots:false});
+      let value=0;
+      try {
+        await lab.withTestData({device,account:async()=>alias,label:'example',capture:async()=>value,
+          restore:async x=>{value=x;},verify:async x=>value===x},async()=>{
+          value++;
+          await barrier();
+        });
+        await lab.check({label:'clean',expected:0,actual:value});
+      } finally {await device.close();}
+    });
+  `);
+  const request={requestId:'parallel',projects,appIds,iosDevice,androidDevice,...(includeApi&&{independentDevices:true}),
+    ...(includeApi&&{apiAccount:'gamma'}),requiredChecks:['clean'],writeScope:{projects:mobile,accountPool:['alpha','beta']}};
+  const receipt=start(request);
+  assert.equal(start(request).runId,receipt.runId);
+  assert.throws(()=>start({...request,writeScope:{projects,accountPool:['alpha']}}),/REQUEST_CONFLICT/);
+  const report=await done(receipt);
+  assert.equal(report.run.state,'passed',JSON.stringify([report.errors,report.cases]).slice(0,1200));
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.deepEqual(Object.keys(report.acceptance.byProject).sort(),[...projects].sort());
+  assert.doesNotMatch(JSON.stringify(report)+service.row(receipt.runId).params,/unrevealed|alpha|beta|gamma/);
+});
+
+test('explicitly independent run retains the working platform when the other preflight fails',async t=>{
+  const {service,device,start,done,payload}=fixture(t);
+  device('ios',iosDevice);device('android',androidDevice);
+  service.verifyIOSSnapshot=async()=>{throw Error('IOS_SNAPSHOT_FAILED');};
+  const request=start({projects:['ios','android'],appIds,iosDevice,androidDevice,independentDevices:true});
+  const report=await done(request);
+  assert.equal(report.run.outcome,'blocked');
+  assert.equal(report.acceptance.fullRegression,false);
+  assert.equal(payload(request).selected.ANDROID_SERIAL,androidDevice);
+  assert.equal(payload(request).selected.IOS_UDID,undefined);
 });

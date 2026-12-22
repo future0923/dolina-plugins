@@ -146,7 +146,16 @@ function match(tree,locator) {
       if(regions.length!==1)continue;
       scope=regions[0];
     }
+    let row;
+    if(item.sameRowAs!==undefined){
+      const anchor=selector(item.sameRowAs);
+      const rows=tree.nodes.filter(n=>visible(n)&&anchor(n)&&(!scope||ancestors(tree,n).includes(scope)));
+      if(rows.length>1)ambiguous=true;
+      if(rows.length!==1||!rows[0].rect)continue;
+      row=rows[0].rect;
+    }
     for(const n of tree.nodes){
+      if(row && !(n.rect && Math.abs(n.rect.y+n.rect.height/2-row.y-row.height/2)<Math.min(n.rect.height,row.height)/2))continue;
       if(visible(n)&&accepts(n)&&(!scope||ancestors(tree,n).includes(scope)))matches.add(n);
     }
   }
@@ -162,6 +171,11 @@ function summary({status,matches,node,tree}) {
     if(typeof node[key]==='boolean')state[key]=node[key];
   }
   return state;
+}
+
+// Inspect several locators in the same frame without retaining actionable refs.
+export function stateIn(tree,locator) {
+  return summary(match(tree,locator));
 }
 
 function limit(n,min,max) {
@@ -313,9 +327,9 @@ export async function reclaimOrphanedSession(sdk,error,{inspect:info=processInfo
 }
 
 export async function openDevice({platform, app, activity, serial, relaunch=false, dialogs, screenshots=true, fallback, sdk}) {
-  if(![true,false,'all'].includes(screenshots))throw Error('无效的截图设置');
+  if(![true,false,'all','failures'].includes(screenshots))throw Error('无效的截图设置');
   // Capture every step by default, login and verification pages included.
-  const allScreens=screenshots!==false;
+  const allScreens=screenshots===true||screenshots==='all';
   const ios = platform === 'ios';
   const assigned=process.env[ios?'TESTLAB_IOS_UDID':'TESTLAB_ANDROID_SERIAL'];
   const expected=process.env[ios?'TESTLAB_IOS_APP_ID':'TESTLAB_ANDROID_APP_ID'];
@@ -355,13 +369,19 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
   const launch = () => open(relaunch);
   async function snapshot(ms=90000) {
     const request=options(ms);
-    try {
-      const result=await client.capture.snapshot(request);
-      firstSnapshot=false;
-      return result;
-    } catch (error) {
-      if (request.signal.aborted) throw Error('WAIT_TIMEOUT · 读取设备页面超时',{cause:error});
-      throw error;
+    // XCTest can briefly lose the viewport during navigation or relaunch.
+    // Retry only the read, within the original deadline. Never replay a gesture.
+    for(let attempt=0;;attempt++) {
+      try {
+        const result=await client.capture.snapshot(request);
+        firstSnapshot=false;
+        return result;
+      } catch (error) {
+        if(request.signal.aborted)throw Error('WAIT_TIMEOUT · 读取设备页面超时',{cause:error});
+        if(!ios || attempt>=4 || !error?.message?.includes('regular iOS snapshot presentation requires a valid viewport'))throw error;
+        try {await delay(250*2**attempt,undefined,{signal:request.signal});}
+        catch {throw Error('WAIT_TIMEOUT · 读取设备页面超时',{cause:error});}
+      }
     }
   }
   // Opt in to automatic dismissal. [] means "stop on any dialog". Raw
@@ -428,7 +448,8 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
         previous=last.key;
       } else since=undefined;
       if(now>=end)break;
-      await delay(Math.min(end-now,intervalMs));
+      const remaining=last.ok && since!==undefined ? stableMs-(now-since) : intervalMs;
+      await delay(Math.min(end-now,intervalMs,remaining));
     }while(Date.now()<end);
     if(last?.status && last.status!=='ready')throw blockedError(last.status);
     throw Error('WAIT_TIMEOUT · 目标状态未稳定');
@@ -446,7 +467,7 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
       return {ok:ok||!wait,key,status,value:ok?found:undefined};
     },timing);
   }
-  const waitUntil=(check,timing)=>poll(async end=>{
+  const waitPage=(check,{stopWhen,...timing}={})=>poll(async end=>{
     const tree=await page(dialogs,end);
     const ready=!tree.truncated&&tree.nodes.length&&!['unsettled','loading'].includes(tree.postGestureOutcome);
     if(!ready)return {ok:false};
@@ -455,10 +476,34 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
       const timeout=new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(Error('WAIT_TIMEOUT · 等待状态超时')),Math.max(1,end-Date.now()));
       });
-      const ok=await Promise.race([check(tree),timeout])===true;
-      return {ok,value:true};
+      const inspect=async()=>{
+        if(stopWhen?.(tree)===true)throw Error('WAIT_BLOCKED · 页面已进入指定的终止状态');
+        return await check(tree)===true;
+      };
+      const ok=await Promise.race([inspect(),timeout]);
+      return {ok,value:tree};
     } finally {clearTimeout(timer);}
   },timing);
+  async function waitUntil(check,timing) {
+    await waitPage(check,timing);
+    return true;
+  }
+  // The caller explicitly identifies both the destination and safe origins.
+  // A loading or unrelated page never triggers navigation or a blind retry.
+  async function ensurePage(check,{from,navigate,...timing}={}) {
+    if(!navigate)return waitPage(check,timing);
+    if(typeof from!=='function'||typeof navigate!=='function')throw Error('PAGE_ROUTE · 需要出发页面条件和导航方法');
+    let destination=false;
+    const tree=await waitPage(t=>{
+      destination=check(t);
+      const origin=destination===false?from(t):false;
+      if(typeof destination!=='boolean'||typeof origin!=='boolean')throw Error('PAGE_ROUTE · 页面条件应同步返回布尔值');
+      return destination||origin;
+    },timing);
+    if(destination)return tree;
+    await navigate(tree);
+    return waitPage(check,timing);
+  }
   async function scrollTo(locator,{direction='down',maxScrolls=5,...timing}={}) {
     if(!['up','down','left','right'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
     limit(maxScrolls,0,30);
@@ -545,14 +590,14 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
       async back() {await client.command.back(options());return {outcome:'done'};},
       async waitFor(locator,timing) {const {node}=await locate(locator,true,false,timing);return node;},
       async isVisible(locator) {return !!await locate(locator,false);},
-      waitUntil,scrollTo,readFallback,
+      waitUntil,waitPage,ensurePage,scrollTo,readFallback,
       async state(locator) {return summary(match(await snapshot(),locator));},
       screenshot:()=>screenshot(),
     };
     if(runId&&serial===assigned)targets.set(device,{runId,platform,serial,app});
     if(sink){
-      unregister=sink.register(()=>screenshot(5000),allScreens&&'all');
-      for(const [key,label] of Object.entries({tap:'点击',fill:'输入',clear:'清空',waitFor:'等待元素',waitUntil:'等待状态',scrollTo:'滚动定位',readFallback:'辅助读取',returnTo:'返回页面',page:'读取页面',launch:'打开应用',terminate:'关闭应用',dismissKeyboard:'收起键盘',scroll:'滚动',back:'返回',act:'设备操作'})){
+      unregister=sink.register(()=>screenshot(5000),allScreens?'all':screenshots);
+      for(const [key,label] of Object.entries({tap:'点击',fill:'输入',clear:'清空',waitFor:'等待元素',waitUntil:'等待状态',waitPage:'等待页面',ensurePage:'核对页面',scrollTo:'滚动定位',readFallback:'辅助读取',returnTo:'返回页面',page:'读取页面',launch:'打开应用',terminate:'关闭应用',dismissKeyboard:'收起键盘',scroll:'滚动',back:'返回',act:'设备操作'})){
         const call=device[key];
         device[key]=async(...args)=>{
           const started=Date.now();
@@ -576,10 +621,22 @@ export function testAccountTag(id) {
 
 // A live, one-use connection is held until the baseline has been verified.
 // Test code receives no token to reuse or serialize on the next attempt.
-export async function claimTestData(device,accountTag,retry,mode='write') {
+export function preflightTestData(device,retry,mode='write') {
+  return connectGrant(device,undefined,retry,mode,true);
+}
+export function claimTestData(device,accountTag,retry,mode='write') {
+  return connectGrant(device,accountTag,retry,mode,false);
+}
+async function connectGrant(device,accountTag,retry,mode,probe) {
   const target=targets.get(device);
   const path=process.env.TESTLAB_WRITE_SOCKET;
-  const denied=()=>Error('WRITE_NOT_AUTHORIZED · 当前运行、设备、账号或尝试没有有效授权');
+  const reasons=new Map([
+    ['expired\n','WRITE_SCOPE_EXPIRED · 已超过本次写入时限，先核对运行状态'],
+    ['target\n','WRITE_TARGET · 请核对设备、应用、环境、运行和操作模式'],
+    ['identity\n','WRITE_ACCOUNT · 当前设备登录账号与本次绑定不一致'],
+    ['busy\n','WRITE_BUSY · 账号或数据被占用或尚未恢复'],
+  ]);
+  const denied=line=>Error('WRITE_NOT_AUTHORIZED · '+(reasons.get(line)??'当前运行、设备、账号或尝试没有有效授权'));
   if(!target||!path||retry!==0||target.runId!==process.env.TESTLAB_RUN_ID)throw denied();
   const socket=createConnection(path);
   socket.setEncoding('utf8');
@@ -592,7 +649,7 @@ export async function claimTestData(device,accountTag,retry,mode='write') {
       socket.off('data',receive);
       socket.off('close',broken);
       if(ok)resolve();
-      else {socket.destroy();reject(denied());}
+      else {socket.destroy();reject(denied(line));}
     };
     const broken=()=>finish(false);
     const receive=chunk=>{
@@ -604,7 +661,13 @@ export async function claimTestData(device,accountTag,retry,mode='write') {
     socket.on('data',receive);
     socket.write(JSON.stringify(message)+'\n');
   });
-  await exchange({...target,environment:process.env.TESTLAB_ENV,accountTag,retry,mode},'authorized');
+  const context={...target,environment:process.env.TESTLAB_ENV,retry,mode};
+  if(probe) {
+    try {await exchange({...context,op:'preflight'},'available');}
+    finally {socket.destroy();}
+    return;
+  }
+  await exchange({...context,accountTag},'authorized');
   return {
     active:()=>targets.has(device)&&!socket.destroyed,
     begin:()=>exchange({op:'begin'},'begin'),
@@ -621,7 +684,6 @@ export async function reportImage(body) {
   const max=2*1024*1024;
   if(!Buffer.isBuffer(body))return;
   if(body.length<=max)return body;
-  if(process.platform!=='darwin')return;
   const png=body.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'));
   const jpeg=data=>data[0]===0xff&&data[1]===0xd8&&data[2]===0xff;
   if(!png&&!jpeg(body))return;
@@ -636,8 +698,10 @@ export async function reportImage(body) {
     const signal=AbortSignal.timeout(4000);
     for(const [edge,quality] of [[0,90],[1920,86],[1440,82]]){
       const resize=edge?['-Z',String(edge)]:[];
-      await promisify(execFile)('/usr/bin/sips',[...resize,'-s','format','jpeg','-s','formatOptions',String(quality),
+      if(process.platform==='darwin')await promisify(execFile)('/usr/bin/sips',[...resize,'-s','format','jpeg','-s','formatOptions',String(quality),
         input,'--out',output],{signal,env:{TMPDIR:dir},maxBuffer:65536});
+      else await promisify(execFile)('magick',[input,...(edge?['-resize',edge+'x'+edge+'>']:[]),'-quality',String(quality),output],
+        {cwd:dir,signal,maxBuffer:65536});
       const result=await readFile(output);
       if(result.length<=max&&jpeg(result))return result;
     }

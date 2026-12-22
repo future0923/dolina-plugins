@@ -199,6 +199,14 @@ test('saved result', async ({lab}, info) => {
       requestId:'before', projects:['api'], environment:'local',
     });
     assert.equal((await legacy.call('run_status', {runId, waitFor:'completion'})).state, 'passed');
+    // Age only the isolated fixture while the legacy connection still owns it.
+    // It survives default retention and becomes due after the explicit save.
+    const {DatabaseSync} = await import('node:sqlite');
+    const clock = new DatabaseSync(join(store,'runs.sqlite'));
+    try {
+      clock.prepare('UPDATE runs SET started=?,ended=? WHERE id=?').run(
+        new Date(Date.now()-172801000).toISOString(),new Date(Date.now()-172800000).toISOString(),runId);
+    } finally {clock.close();}
     legacyReport = await legacy.call('run_report', {runId});
     assert.equal(legacyReport.summary.passed, 1);
     assert.equal((await handoff('drain')).phase, 'draining');
@@ -269,6 +277,27 @@ test('saved result', async ({lab}, info) => {
     const runs = await service.call('run_list');
     assert.deepEqual(runs.map(r => r.runId), [handle, legacyReport.run.runId]);
     assert.equal(runs[0].planTitle, plan.planTitle);
+    const initial = await service.call('storage_status');
+    assert.equal(initial.items[0].id, handle);
+    const manage = async args => {
+      const reply = await service.rpc('tools/call', {name:'storage_manage',
+        arguments:args,_meta:{'dolina/userGesture':true}});
+      assert.ok(!reply.isError,reply.content[0].text);
+      return JSON.parse(reply.content[0].text);
+    };
+    for (const keep of [true,false]) {
+      const saved = await manage({action:'pin',runId:handle,keep});
+      assert.equal(saved.items[0].keep, keep);
+      assert.equal(!!(await service.call('run_report',{runId:handle})).run.kept,keep);
+    }
+    const due = await manage({action:'save',days:{regression:1,debug:1,files:14}});
+    assert.deepEqual(due.items.filter(r=>r.expired).map(r=>r.id),[legacyReport.run.runId]);
+    const remaining = await manage({action:'clean',token:due.token});
+    assert.deepEqual(remaining.items.map(r=>r.id),[handle]);
+    const archived = await service.call('run_report',{runId:legacyReport.run.runId,brief:true});
+    assert.equal(archived.run.archived,true);
+    assert.deepEqual(archived.summary,legacyReport.summary);
+    assert.equal((await service.rpc('jobs.result', {...plan,handle})).report,handle);
   } finally {
     await service.close();
   }
@@ -277,7 +306,7 @@ test('saved result', async ({lab}, info) => {
   const {inventory} = await handoff('audit');
   assert.equal(inventory.rows.runs, 2);
   assert.equal(inventory.rows.plan_origins, 1);
-  assert.equal(inventory.rows.artifacts, 2);
+  assert.equal(inventory.rows.artifacts, 1);
 });
 
 test('a verified project lesson follows a new MCP conversation but never another project', {timeout:60000}, async t => {
@@ -301,6 +330,7 @@ test('a verified project lesson follows a new MCP conversation but never another
   const draft = await client.call('project_inspect',{draft:true});
   assert.equal(draft.preflight.scope,'draft');
   assert.equal(draft.preflight.gettingStarted.draft,true);
+  assert.match(draft.preflight.authoringPolicy,/沿用已有授权，不重复问/);
   assert.ok(draft.preflight.authoring);
   for(const key of ['readiness','environments','accountFile','agentDevice','simulators','knownIssues'])
     assert.equal(Object.hasOwn(draft.preflight,key),false,key);
@@ -605,6 +635,28 @@ const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>(
 })};
 `;
 
+test('private nested step hides parent tail but not subsequent siblings', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,screenFixture+`
+test('scope',async({lab})=>{
+  process.env.TESTLAB_ANDROID_SERIAL='fake';
+  for (const screenshots of [true,'all','failures']) {
+    const device=await openDevice({sdk,platform:'android',app:'fixture',serial:'fake',screenshots});
+    try {
+      await lab.step('parent',async()=>{
+        await lab.step('identity',()=>lab.sensitive(()=>lab.step('private',()=>device.launch())));
+        await lab.step('public '+screenshots,()=>device.launch());
+        if(screenshots==='failures')await lab.step('public failure',async()=>{throw Error('expected')});
+      });
+    } finally {await device.close();}
+  }
+});
+`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const steps=report.cases[0].attempts[0].steps;
+  assert.deepEqual(steps.filter(x=>x.artifacts?.length).map(x=>x.title),['public true','public all','public failure']);
+});
+
 test('full capture keeps input, authorization, manual steps, individual checks and failure in the local report',{timeout:30000},async t=>{
   const {s,runId,dir,request,signal}=await manualRun(t,screenFixture+`
 import {existsSync} from 'node:fs';
@@ -730,8 +782,11 @@ test('evidence',async({lab})=>{
   const disabled=await openDevice({...options,screenshots:false});
   try {await lab.step('禁用',()=>disabled.launch());}finally{await disabled.close();}
   if(shots!==before)throw Error('disabled camera');
-  const other=await openDevice(options);
-  try {await lab.step('保存商品',()=>lab.check({label:'提交结果',actual:false,expected:true}));}
+  const other=await openDevice({...options,screenshots:'failures'});
+  try {
+    await lab.step('只在失败时留图',async()=>{});
+    if(shots!==before)throw Error('unexpected success capture');
+    await lab.step('保存商品',()=>lab.check({label:'提交结果',actual:false,expected:true}));}
   finally {await other.close();}
 });
 `);
@@ -855,4 +910,201 @@ test('legacy template file launch runs only the selected file without evaluating
   const {runId}=await client.call('run_start',{requestId:'legacy',projects:['api'],catalogKey,environment:'local'});
   assert.equal((await client.call('run_status',{runId,waitFor:'completion'})).state,'passed');
   assert.equal((await client.call('run_report',{runId})).cases.length,1);
+});
+
+test('MCP selects a debug entry or an independent case without contaminating normal discovery', {timeout:30000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'testlab-focus-'));
+  const data=await mkdtemp(join(tmpdir(),'testlab-focus-data-'));
+  await symlink(join(root,'node_modules'),join(dir,'node_modules'),'junction');
+  await writeFile(join(dir,'playwright.config.ts'),"export default {projects:[{name:'api'}],workers:1}");
+  await cp(join(process.env.TESTLAB_STAGED_PLUGIN || 'packages/plugin','templates/project/kit'),join(dir,'kit'),{recursive:true});
+  await writeFile(join(dir,'example.spec.ts'),`
+    import {test,debugStep} from './kit/index';
+    const shared=async lab=>lab.check({label:'shared',actual:2,expected:2});
+    debugStep('review','test one part',async({lab})=>{await shared(lab);});
+    debugStep('other','unrelated',async()=>{throw Error('other step');});
+    test('one @small',async({lab})=>shared(lab));
+    test('two @small-more',async({lab})=>shared(lab));
+  `);
+  const s=await connect(dir,data,process.env.TESTLAB_STAGED_PLUGIN);
+  t.after(async()=>{await s.close();await Promise.all([dir,data].map(path=>rm(path,{force:true,recursive:true})));});
+  const _meta={'dolina/sourceConversation':'scope-a','dolina/completionWaitMs':1};
+  const run=(name,args,meta=_meta)=>s.rpc('tools/call',{name,arguments:args,_meta:meta});
+  const input={projects:['api'],environment:'fixture',purpose:'debug',requestId:'local',select:{step:'review'}};
+  for(const change of [{purpose:'regression'},{select:{step:'.*'}},{select:{step:'review',grep:'.'}},{retries:1}])
+    assert.equal((await run('run_start',{...input,...change})).isError,true);
+  const start=async options=>JSON.parse((await run('run_start',options)).content[0].text);
+  const {runId,nextForResult}=await start(input);
+  assert.equal((await start(input)).runId,runId);
+  const idle=await run('run_status',nextForResult.arguments);
+  assert.equal(idle._meta?.['dolina/pending'],true,JSON.stringify(idle));
+  assert.equal((await run('run_status',{...nextForResult.arguments,waitMs:0}))._meta,undefined);
+  const finish=async id=>{
+    const r=await run('run_status',{runId:id,waitFor:'completion'},{..._meta,'dolina/completionWaitMs':15000});
+    assert.equal(r._meta,undefined);
+    const report=await s.call('run_report',{runId:id});
+    assert.equal(report.run.state,'passed',JSON.stringify(report.errors));
+    return report;
+  };
+  const local=await finish(runId);
+  assert.equal(local.cases.length,1);
+  assert.match(local.cases[0].title,/test one part/);
+  assert.equal(local.acceptance.fullRegression,false);
+  const single=await finish((await start({...input,requestId:'single',purpose:'regression',requiredChecks:['shared'],select:{caseTag:'small'}})).runId);
+  assert.equal(single.acceptance.fullRegression,false);
+  assert.equal(single.cases.length,1);
+  assert.equal(single.cases[0].title,'one @small');
+  const all=await finish((await start({...input,requestId:'all',select:{},purpose:'regression'})).runId);
+  assert.equal(all.cases.length,2);
+  assert.ok(all.cases.every(c=>!c.title.includes('tl-step')));
+});
+
+test('MCP reuses local helpers across conversations, invalidates edits and runs both original cases after extraction', {timeout:60000}, async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-reuse-')));
+  const project=join(dir,'suite'), data=join(dir,'store');
+  let s;
+  t.after(async()=>{await s?.close();await rm(dir,{recursive:true,force:true});});
+  await mkdir(join(project,'pages'),{recursive:true});
+  await cp(join(plugin,'templates/project/kit'),join(project,'kit'),{recursive:true});
+  await symlink(join(root,'node_modules'),join(project,'node_modules'),'junction');
+  await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+  const common=join(project,'pages/common.ts');
+  await writeFile(common,"export const ignored=()=>1;export function units(n:number){return n}");
+  const source=(title)=>`import {test} from './kit/index';
+import {units as count,ignored} from './pages/common'
+function total(q:number){return q*2}
+const bill=(n:number)=>total(count(n))
+test('${title}',async({lab})=>{
+  if(false)ignored();
+  await lab.check({label:'合计',expected:6,actual:bill(3)})
+})`;
+  for(const title of ['cart','order'])await writeFile(join(project,title+'.spec.ts'),source(title));
+  s=await connect(project,data,plugin);
+  const inspect=async(reuse)=> (await s.call('project_inspect',{draft:true,...(reuse?{reuse}:{lessons:{query:'total'}})})).preflight.reuse;
+  const first=await inspect();
+  assert.equal(first.total,2);
+  const {helper,extract:{key}}=first.matches[0];
+  const apply=async()=>s.rpc('tools/call',{name:'helper_extract',arguments:{helper,key},_meta:{'dolina/sourceConversation':'case-reuse'}});
+  await assert.rejects(s.call('helper_extract',{helper,key}),/会话/);
+  await writeFile(join(project,'order.spec.ts'),source('order')+'\n');
+  assert.match((await apply()).content[0].text,/REUSE_CHANGED/);
+  await writeFile(join(project,'order.spec.ts'),source('order'));
+  const result=await apply();
+  assert.ok(!result.isError,result.content[0].text);
+  const change=JSON.parse(result.content[0].text);
+  assert.deepEqual(change.changed,['cart.spec.ts','order.spec.ts']);
+  const detail=async(id=change.helper,extra={})=>(await inspect({helper:id,...extra})).matches[0];
+  assert.equal((await detail()).affectedCount,2);
+  const run=async purpose=>{
+    const {runId}=await s.call('run_start',{requestId:purpose,projects:['api'],purpose,environment:'fixture',requiredChecks:['合计']});
+    const done=await s.call('run_status',{runId,waitFor:'completion',waitMs:20000});
+    assert.equal(done.state,'passed',JSON.stringify(done.errors));
+    assert.equal((await s.call('run_report',{runId})).summary.passed,2);
+  };
+  await run('debug');
+  assert.equal((await detail()).evidence[0]?.state,'debug_passed');
+  await run('regression');
+  await s.close();
+  s=await connect(project,data,plugin);
+  assert.equal((await detail()).evidence[0]?.state,'passed');
+  assert.equal((await detail(undefined,{platform:'ios'})).unverified,true);
+  assert.equal((await detail(undefined,{environment:'elsewhere'})).unverified,true);
+  assert.equal((await detail('pages/common.ts#ignored')).unverified,true);
+  assert.equal((await detail('pages/common.ts#units')).affectedCount,2);
+  assert.equal((await detail('cart.spec.ts#bill')).evidence[0]?.state,'passed');
+  await writeFile(common,(await readFile(common,'utf8'))+'\n');
+  assert.equal((await detail('cart.spec.ts#bill')).evidence[0]?.state,'changed');
+  assert.equal((await detail()).evidence[0]?.state,'passed');
+});
+
+test('index isolates projects and teams, preserves closures and follows page objects without executing project code',async t=>{
+  const pkg=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const {lookup,extract}=await import((await import('node:url')).pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-static-')));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const [a,b]=['a','b'].map(id=>({tests:join(dir,id),team:{scope:'team-1'}}));
+  for(const {tests} of [a,b]){
+    await mkdir(join(tests,'pages'),{recursive:true});
+    await writeFile(join(tests,'pages/reader.ts'),`
+      throw Error("must not run");
+      export class Reader {
+        async load(){await this.fetchRows()}
+        async fetchRows(){await step('读取库存',async()=>{})}
+      }
+      /** @purpose 查询库存
+       * @platform api web */
+      export const findStock=()=>1;
+      export const secretToken=()=>"hidden-value";
+    `);
+    await writeFile(join(tests,'pages/secret.ts'),'export function hidden(){}');
+    for(const file of ['one','two'])await writeFile(join(tests,file+'.spec.ts'),`
+      import {Reader as Panel} from './pages/reader';
+      const factor=3;
+      function local(q:number){return q*factor}
+      const units=(q:number)=>q+1
+      test('仓库',async()=>{const view=new Panel();await view.load();local(units(1))})
+    `);
+  }
+  const result=lookup(a,{query:'读取库存'});
+  assert.equal(result.matches[0].helper,'pages/reader.ts#Reader.fetchRows');
+  assert.equal(result.matches[0].affectedCount,2);
+  assert.doesNotMatch(JSON.stringify(lookup(a)),/secretToken|hidden|must not run/);
+  for(const row of lookup(a,{query:'local'}).matches){
+    assert.equal(row.extract,undefined);
+    assert.deepEqual(row.captures,['factor']);
+  }
+  const [tagged]=lookup(a,{query:'查询库存'}).matches;
+  assert.equal(tagged.helper,'pages/reader.ts#findStock');
+  assert.deepEqual(tagged.platformHints,['api','web']);
+  const row=lookup(a,{query:'units'}).matches[0];
+  const plan={helper:row.helper,key:row.extract.key};
+  assert.throws(()=>extract(b,plan),/REUSE_CHANGED/);
+  assert.throws(()=>extract({...a,team:{scope:'team-2'}},plan),/REUSE_CHANGED/);
+  assert.throws(()=>extract({...a,active:new Set(['busy'])},plan),/运行中/);
+  await mkdir(join(a.tests,'tests'));
+  await symlink(b.tests,join(a.tests,'tests/shared'),'junction');
+  assert.throws(()=>extract(a,plan),/REUSE_CHANGED/);
+  await assert.rejects(readFile(join(b.tests,'units.ts')),/ENOENT/);
+  const second=lookup(b,{query:'units'}).matches[0];
+  const moved=extract(b,{helper:second.helper,key:second.extract.key});
+  assert.match(await readFile(join(b.tests,'tests/shared/units.ts'),'utf8'),/export const units/);
+  assert.equal(lookup(b,{helper:moved.helper}).matches[0].affectedCount,2);
+  await writeFile(join(b.tests,'pages/bad.ts'),'function broken(');
+  assert.equal(lookup(b).incomplete,true);
+  assert.equal(lookup(b,{query:'units'}).matches[0].extract,undefined);
+});
+
+test('index isolates local validation evidence by team, build and experience reset and rejects stale success',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  const pkg=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const {lookup,indexSuite}=await import((await import('node:url')).pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=await realpath(await mkdtemp(join(tmpdir(),'testlab-history-')));
+  t.after(()=>{db.close();return rm(tests,{recursive:true,force:true});});
+  await writeFile(join(tests,'inventory.spec.ts'),"export const inventory=(rows:unknown[])=>rows.length");
+  const [row]=indexSuite(tests).rows;
+  const service={tests,db,team:{scope:'a'}};
+  db.exec('CREATE TABLE runs(id,state,params,ended); CREATE TABLE events(run,seq,body)');
+  const add=(id,state,team,age=0)=>{
+    const params={team:{scope:team},appIds:{ios:'example.app'},environment:'local',source:{commit:'abc'}};
+    db.prepare('INSERT INTO runs VALUES (?,?,?,?)').run(id,state,JSON.stringify(params),new Date(Date.now()-age).toISOString());
+    const event={kind:'case.end',caseId:'inventory',helpers:[[row.key,row.signature]],project:'ios',proven:true,result:'passed'};
+    db.prepare('INSERT INTO events VALUES (?,1,?)').run(id,JSON.stringify(event));
+  };
+  const result=options=>lookup(service,options).matches[0];
+  add('r0','passed','a',31*86400000);
+  assert.equal(result().unverified,true);
+  add('r1','passed','a');
+  add('r2','failed','b');
+  assert.equal(result({caseId:'inventory',revision:'abc',app:'example.app'}).evidence[0].runId,'r1');
+  assert.equal(result({caseId:'other'}),undefined);
+  for(const options of [{app:'elsewhere'},{revision:'def'},{platform:'android'},{after:2}])assert.equal(result(options).unverified,true);
+  service.team={scope:'b'};
+  assert.equal(result().evidence[0].state,'recheck');
+  service.team=undefined;
+  assert.equal(result().unverified,true);
+  service.team={scope:'a'};
+  add('r3','failed','a');
+  assert.equal(result().evidence[0].state,'recheck');
 });

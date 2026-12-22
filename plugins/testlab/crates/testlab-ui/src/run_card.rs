@@ -1,16 +1,54 @@
 use super::*;
-use dolina_gpui::plugin_progress::{Progress, Segment, SegmentedProgress};
+use dolina_gpui::plugin_progress::Progress;
 use dolina_gpui::surface::{CallState, CardDisplay, ToolCall};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use std::collections::BTreeMap;
 
+// Use only a declared debug selector, never a title or an adjacent timestamp.
+fn debug_call(call: ToolCall<'_>) -> Option<(String, String)> {
+    if call.state != CallState::Done {
+        return None;
+    }
+    let data = payload(call.output)?;
+    if data["purpose"] != "debug" {
+        return None;
+    }
+    let id = uuid::Uuid::parse_str(data["runId"].as_str()?)
+        .ok()?
+        .to_string();
+    let series = data["series"].as_str().map(str::to_owned).or_else(|| {
+        let selector = call.args["select"]["grep"]
+            .as_str()
+            .or_else(|| call.args["catalogKey"].as_str())?;
+        Some(json!([selector, call.args["environment"], call.args["file"]]).to_string())
+    })?;
+    Some((id, series))
+}
+fn terminal(call: ToolCall<'_>, id: &str) -> bool {
+    if call.state != CallState::Done || call.args["runId"] != id {
+        return false;
+    }
+    let Some(data) = payload(call.output) else {
+        return false;
+    };
+    if data["runId"].as_str().is_some_and(|other| other != id) {
+        return false;
+    }
+    matches!(
+        data["state"]
+            .as_str()
+            .or_else(|| data["run"]["state"].as_str()),
+        Some("passed" | "failed" | "error" | "cancelled" | "interrupted")
+    )
+}
 /// Only fold progress into a successful receipt for this exact run. The host
 /// restricts previous calls to the same project, service and conversation turn.
 pub(super) fn card_policy<'a>(
     provider: &Provider,
     call: ToolCall<'a>,
     previous: &mut dyn Iterator<Item = ToolCall<'a>>,
+    following: &mut dyn Iterator<Item = ToolCall<'a>>,
 ) -> CardDisplay {
     let decl = declaration::mapping(&provider.declaration);
     let declared = |field: &str, method: &str| decl[field].as_str() == Some(method);
@@ -19,7 +57,56 @@ pub(super) fn card_policy<'a>(
         if declared("inspect", call.method) || declared("explore", call.method) {
             return CardDisplay::Append;
         }
+        if call.method == "explore_act"
+            && let Some(id) = receipt(call.output, "sessionId")
+            && (&mut &mut *previous).any(|p| {
+                p.state == CallState::Done
+                    && declared("explore", p.method)
+                    && receipt(p.output, "sessionId").as_ref() == Some(&id)
+            })
+        {
+            return CardDisplay::Covered;
+        }
         if starts(call.method) {
+            if let Some((id, series)) = debug_call(call) {
+                let finished =
+                    |p: ToolCall| declared("status", p.method) || declared("report", p.method);
+                let mut done = false;
+                for next in following {
+                    if finished(next) && terminal(next, &id) {
+                        done = true
+                    }
+                    if done
+                        && starts(next.method)
+                        && debug_call(next).is_some_and(|(run, key)| run != id && key == series)
+                    {
+                        return CardDisplay::Covered;
+                    }
+                }
+                let mut history = vec![id.clone()];
+                let mut completed = HashSet::new();
+                for prior in previous {
+                    if finished(prior)
+                        && let Some(run) = prior.args["runId"].as_str()
+                        && terminal(prior, run)
+                    {
+                        completed.insert(run);
+                    }
+                    if starts(prior.method)
+                        && let Some((run, key)) = debug_call(prior)
+                        && key == series
+                        && completed.contains(run.as_str())
+                        && !history.contains(&run)
+                    {
+                        history.push(run);
+                    }
+                }
+                if history.len() > 1 {
+                    let mut data = payload(call.output).unwrap();
+                    data["history"] = json!(history);
+                    return CardDisplay::Group(data.to_string());
+                }
+            }
             return CardDisplay::Replace;
         }
     }
@@ -123,6 +210,66 @@ pub(super) fn card_key(target: &Target, kind: &str, id: &str) -> String {
     )
 }
 
+// Virtual rows lose their keyed state as soon as they leave the viewport.
+// Keep a bounded, window-local working set of the actual views (including
+// in-flight reads). A new provider, turn or installation never reuses a view.
+struct Cached<T: 'static> {
+    key: String,
+    seen: Rc<Cell<Instant>>,
+    view: gpui_kit::Entity<T>,
+}
+struct Recent<T: 'static>(std::cell::RefCell<std::collections::VecDeque<Cached<T>>>);
+impl<T: 'static> gpui_kit::Global for Recent<T> {}
+
+pub(super) fn recent<T: Render + 'static>(
+    key: String,
+    limit: usize,
+    w: &mut Window,
+    cx: &mut App,
+    create: impl FnOnce(&mut Window, &mut Context<T>) -> T,
+) -> AnyElement {
+    if !cx.has_global::<Recent<T>>() {
+        cx.set_global(Recent::<T>(Default::default()));
+    }
+    let cached = {
+        let mut rows = cx.global::<Recent<T>>().0.borrow_mut();
+        rows.iter()
+            .position(|r| r.key == key)
+            .and_then(|i| rows.remove(i))
+    };
+    let entry = cached.unwrap_or_else(|| {
+        let seen = Rc::new(Cell::new(Instant::now()));
+        let clock = seen.clone();
+        let view = cx.new(|cx| {
+            cx.spawn(async move |card, cx| {
+                let ttl = Duration::from_secs(120);
+                loop {
+                    cx.background_executor().timer(ttl).await;
+                    let Some(view) = card.upgrade() else { break };
+                    if clock.get().elapsed() >= ttl {
+                        let _ = cx.update(|cx| {
+                            cx.global::<Recent<T>>()
+                                .0
+                                .borrow_mut()
+                                .retain(|r| r.view != view)
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
+            create(w, cx)
+        });
+        Cached { key, seen, view }
+    });
+    entry.seen.set(Instant::now());
+    let result = entry.view.clone().into_any_element();
+    let mut rows = cx.global::<Recent<T>>().0.borrow_mut();
+    rows.push_front(entry);
+    rows.truncate(limit);
+    result
+}
+
 pub(crate) fn conversation_card(
     target: Target,
     key: String,
@@ -135,40 +282,61 @@ pub(crate) fn conversation_card(
     if declared.inspect.as_deref() == Some(method) {
         return project_card::render_card(key, target, output, w, cx);
     }
-    if declared.explore.as_deref() == Some(method) {
-        return Some(explore_card::render_card(
-            target,
-            receipt(output, "sessionId")?,
-            w,
-            cx,
-        ));
-    }
-    if ![declared.start.as_deref(), declared.retry.as_deref()].contains(&Some(method)) {
+    let explore = declared.explore.as_deref() == Some(method);
+    if !explore && ![declared.start.as_deref(), declared.retry.as_deref()].contains(&Some(method)) {
         return None;
     }
-    let id = receipt(output, "runId")?;
-    let key = card_key(&target, method, &id);
-    Some(
-        w.use_keyed_state(key, cx, |w, cx| {
-            let mut card = RunCard {
-                target,
-                online: false,
-                id,
-                receipt_state: payload(output).and_then(|p| p["state"].as_str().map(str::to_owned)),
-                report: None,
-                pending: false,
-                confirm_cancel: false,
-                compact: false,
-                error: None,
-                request: 0,
-            };
-            card.refresh(w, cx);
-            card
+    let id = receipt(output, if explore { "sessionId" } else { "runId" })?;
+    let cache_key = format!(
+        "{:?}:{:p}:{}:{key}",
+        w.window_handle().window_id(),
+        Arc::as_ptr(&target.backend),
+        card_key(&target, method, &id)
+    );
+    if explore {
+        return Some(explore_card::render_card(target, id, cache_key, w, cx));
+    }
+    Some(recent(cache_key, 24, w, cx, |w, cx| {
+        let history = payload(output)
+            .and_then(|p| serde_json::from_value::<Vec<String>>(p["history"].clone()).ok())
+            .unwrap_or_else(|| vec![id.clone()]);
+        let mut card = RunCard {
+            history,
+            disclosure: Default::default(),
+            target,
+            online: false,
+            id,
+            receipt_state: payload(output).and_then(|p| p["state"].as_str().map(str::to_owned)),
+            report: None,
+            pending: false,
+            confirm_cancel: false,
+            compact: false,
+            error: None,
+            request: 0,
+        };
+        cx.observe_global_in::<storage::Cleaned>(w, |card: &mut RunCard, w, cx| {
+            let own = storage::Cleaned::includes(&card.target, &card.id, cx);
+            let sibling = card.report.as_ref().is_some_and(|r| {
+                r.history
+                    .iter()
+                    .any(|h| storage::Cleaned::includes(&card.target, &h.run_id, cx))
+            });
+            if own || sibling {
+                if own {
+                    card.report = None;
+                }
+                card.refresh(w, cx);
+                cx.notify();
+            }
         })
-        .into_any_element(),
-    )
+        .detach();
+        card.refresh(w, cx);
+        card
+    }))
 }
 struct RunCard {
+    history: Vec<String>,
+    disclosure: replay::Disclosure,
     target: Target,
     online: bool,
     id: String,
@@ -415,7 +583,7 @@ fn header_glyph(state: &str) -> AnyElement {
 impl RunCard {
     fn failure(&self, report: &Report, case: &Case, cx: &mut Context<Self>) -> AnyElement {
         let attempt = case.attempts.last();
-        let step = attempt.and_then(Attempt::initial_step);
+        let step = attempt.and_then(Attempt::failed_step);
         let check = attempt.and_then(|a| a.checks.iter().find(|v| v["expected"] != v["actual"]));
         let mut location = dashboard::platform_label(&report.platforms, &case.project).to_string();
         if let (Some(a), Some(i)) = (attempt, step) {
@@ -511,8 +679,145 @@ impl RunCard {
         .into_any_element()
     }
 }
+// The title buffer is bounded, but the colour strip follows the whole attempt.
+// A retry replaces its previous attempt. Earlier attempts remain in the report.
+#[derive(Default)]
+struct LaneSteps {
+    cells: Vec<StepState>,
+    started: usize,
+    current: Option<usize>,
+    total_known: bool,
+}
+
+impl LaneSteps {
+    fn collect(cases: &[&Case], running: bool, planned_cases: usize) -> Self {
+        let mut lane = Self {
+            total_known: !cases.is_empty() && cases.len() == planned_cases,
+            ..Default::default()
+        };
+        for case in cases {
+            let live = running && case.result.is_none();
+            let offset = lane.cells.len();
+            if !case.step_states.is_empty() {
+                lane.cells
+                    .extend(case.step_states.iter().map(|s| s.settled(live)));
+            } else if !case.trace.is_empty() {
+                let omitted = case.step_count.saturating_sub(case.trace.len());
+                lane.cells
+                    .extend(std::iter::repeat_n(StepState::Pending, omitted.min(10000)));
+                lane.cells.extend(case.trace.iter().map(|s| s.state(live)));
+            } else if let Some(attempt) = case.attempts.last() {
+                lane.cells.extend(
+                    attempt
+                        .steps
+                        .iter()
+                        .filter(|s| s.in_tree())
+                        .map(|s| s.state(live)),
+                );
+            }
+            let seen = lane.cells.len() - offset;
+            lane.started += seen;
+            if live && lane.current.is_none() {
+                lane.current = lane.cells[offset..]
+                    .iter()
+                    .rposition(|s| *s == StepState::Running)
+                    .map(|index| offset + index + 1);
+            }
+            // 'plannedByProject' counts cases, never steps. A dynamic script
+            // usually has no denominator until its steps are actually emitted.
+            if case.planned_steps >= seen && (1..=10000).contains(&case.planned_steps) {
+                lane.cells
+                    .resize(offset + case.planned_steps, StepState::Pending);
+            } else if case.result.is_none() || case.planned_steps > 0 {
+                lane.total_known = false;
+            }
+        }
+        lane
+    }
+
+    fn counter(&self) -> String {
+        let step = self.current.unwrap_or(self.started);
+        if self.total_known {
+            format!("第 {step} / {} 步", self.cells.len())
+        } else {
+            format!("第 {step} 步")
+        }
+    }
+}
+
+fn step_ink(state: StepState) -> gpui_kit::Hsla {
+    color(match state {
+        StepState::Passed => theme::GREEN,
+        StepState::Failed => theme::RED,
+        StepState::Running => theme::ACCENT,
+        StepState::Pending | StepState::Skipped => theme::TRACK,
+    })
+}
+
+// A long history must paint in one frame on re-entry, without replaying
+// the SDK case strip's staggered entrance for every recorded step.
+fn step_strip(id: String, cells: Vec<StepState>, w: &mut Window, cx: &mut App) -> impl IntoElement {
+    let memory = w.use_keyed_state(id, cx, |_, _| {
+        (
+            Vec::<StepState>::new(),
+            Vec::<StepState>::new(),
+            Instant::now(),
+        )
+    });
+    if memory.read(cx).0 != cells {
+        memory.update(cx, |(current, previous, changed), _| {
+            *previous = std::mem::replace(current, cells);
+            *changed = Instant::now();
+        });
+    }
+    gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, _, w, cx| {
+            if !w.content_mask().bounds.intersects(&bounds) {
+                return;
+            }
+            let (states, previous, changed) = memory.read(cx);
+            let count = states.len() as f32;
+            if count == 0. || bounds.size.width <= px(0.) {
+                return;
+            }
+            let available = f32::from(bounds.size.width);
+            let gap = 3f32.min(available / count * 0.45);
+            let width = (available - (count - 1.) * gap) / count;
+            let age = changed.elapsed().as_secs_f32();
+            let fade = !cx.reduce_motion() && !previous.is_empty() && age < 0.3;
+            let mut animate = fade;
+            for (index, &state) in states.iter().enumerate() {
+                let mut ink = step_ink(state);
+                if fade
+                    && let Some(&old) = previous.get(index)
+                    && old != state
+                {
+                    ink = step_ink(old)
+                        .blend(ink.opacity(theme::ease(age / 0.3, [0.25, 0.1, 0.25, 1.])));
+                }
+                if state == StepState::Running && !cx.reduce_motion() {
+                    let cycle = 1. - (age.fract() * 2. - 1.).abs();
+                    ink = ink.opacity(1. - 0.6 * theme::ease(cycle, [0.42, 0., 0.58, 1.]));
+                    animate = true;
+                }
+                let mut cell = bounds;
+                cell.origin.x += px(index as f32 * (width + gap));
+                cell.size.width = px(width);
+                w.paint_quad(gpui_kit::fill(cell, ink).corner_radii(px(2.)));
+            }
+            if animate {
+                w.request_animation_frame();
+            }
+        },
+    )
+    .w_full()
+    .h(px(8.))
+    .flex_none()
+}
+
 impl Render for RunCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.compact;
         let r = self.report.as_ref();
         let state = r.map_or("", |r| r.run.state.as_str());
@@ -524,6 +829,15 @@ impl Render for RunCard {
             state
         };
         let busy = matches!(state, "running" | "building" | "queued");
+        let display = r
+            .and_then(|r| r.run.outcome.as_deref())
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "blocked" | "not_run" | "assertion_failed" | "case_error"
+                )
+            })
+            .unwrap_or(state);
         let mut head = h_flex()
             .min_w_0()
             .gap(px(8.))
@@ -548,20 +862,18 @@ impl Render for RunCard {
                     .truncate()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!(
-                        "运行 {} · {}",
-                        &self.id[..8],
-                        r.map(|r| r.run.title.as_str())
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or("运行报告")
-                    )),
+                    .child(
+                        r.and_then(|r| {
+                            r.cases
+                                .first()
+                                .filter(|first| r.cases.iter().all(|c| c.title == first.title))
+                                .map(|c| c.title.clone())
+                                .or_else(|| (!r.run.title.is_empty()).then(|| r.run.title.clone()))
+                        })
+                        .unwrap_or_else(|| format!("运行 {}", &self.id[..8])),
+                    ),
             );
-        let mut body = v_flex()
-            .px(px(14.))
-            .pt(px(12.))
-            .pb(px(6.))
-            .gap(px(8.))
-            .min_w_0();
+        let mut body = v_flex().px(px(14.)).py(px(5.)).gap(px(4.)).min_w_0();
         if let Some(r) = r {
             let total = r.planned.max(r.summary.total);
             let done = r
@@ -575,21 +887,10 @@ impl Render for RunCard {
                 (r.run.ended_at.unwrap_or_else(chrono::Utc::now) - r.run.started_at)
                     .num_milliseconds(),
             );
-            let display = r
-                .run
-                .outcome
-                .as_deref()
-                .filter(|s| {
-                    matches!(
-                        *s,
-                        "blocked" | "not_run" | "assertion_failed" | "case_error"
-                    )
-                })
-                .unwrap_or(state);
             let label = match display {
                 "failed" if r.summary.failed > 0 => format!("{} 项失败", r.summary.failed),
                 "failed" => "出错".into(),
-                "running" if total > 0 => format!("运行中 · {done}/{total}"),
+                "running" => "运行中".into(),
                 "passed" => "全部通过".into(),
                 _ => status(display).0.into(),
             };
@@ -662,7 +963,10 @@ impl Render for RunCard {
             });
             for (row, (name, cases)) in groups
                 .into_iter()
-                .filter(|_| !matches!(state, "queued" | "building" | "error"))
+                .filter(|(_, cases)| {
+                    !matches!(state, "queued" | "building")
+                        && (state != "error" || !cases.is_empty())
+                })
                 .enumerate()
             {
                 let planned = r
@@ -680,85 +984,161 @@ impl Render for RunCard {
                     .iter()
                     .filter(|case| case.result.as_deref() == Some("failed"))
                     .count();
-                let lane = h_flex().min_w_0().flex_1();
-                let lane = if planned == 0 {
-                    lane.child(detail("未开始").text_color(color(theme::FAINT)))
-                } else {
-                    let segments = (0..planned.min(32))
-                        .map(|index| {
-                            let phase = cases.get(index).and_then(|case| case.result.as_deref());
-                            let pulsing =
-                                phase.is_none() && index < cases.len() && state == "running";
-                            let tone = match phase {
-                                Some("passed" | "flaky") => theme::GREEN,
-                                Some("failed") => theme::RED,
-                                _ if pulsing => theme::ACCENT,
-                                _ if state == "running" && phase.is_none() => theme::RAISED_2,
-                                _ => theme::TRACK,
-                            };
-                            Segment {
-                                color: color(tone),
-                                pulsing,
-                            }
-                        })
-                        .collect();
-                    lane.child(SegmentedProgress {
-                        id: format!("tl-card-lane-{}-{name}", self.id),
-                        segments,
-                    })
-                };
-                let count = if failed > 0 {
-                    format!("{failed} 失败")
-                } else {
-                    passed.to_string()
-                };
-                let device = cases
+                let active = cases
                     .iter()
-                    .find_map(|case| case.device_label.as_ref())
-                    .filter(|_| !compact);
+                    .find(|c| c.result.is_none())
+                    .or_else(|| cases.iter().find(|c| c.result.as_deref() == Some("failed")))
+                    .or_else(|| cases.last());
+                let steps = LaneSteps::collect(&cases, state == "running", planned);
+                let step_count = steps.started;
+                let active_failed = active.is_some_and(|c| c.result.as_deref() == Some("failed"));
+                let selected = active.and_then(|c| c.attempts.last()).and_then(|a| {
+                    if active_failed {
+                        a.failed_step()
+                            .map(|n| (a.displayed_step_number(n), a.steps[n].label()))
+                    } else {
+                        a.steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.business())
+                            .map(|s| (step_count, s.label()))
+                    }
+                });
+                let label = match (active, selected) {
+                    (Some(_), Some((n, step))) if active_failed => format!("第 {n} 步 · {step}"),
+                    (Some(c), _) if c.result.is_none() => selected
+                        .map(|(_, s)| s)
+                        .or(c.last_step.as_deref())
+                        .unwrap_or(&c.title)
+                        .to_owned(),
+                    _ if step_count > 0
+                        && passed == planned
+                        && steps.cells.iter().all(|s| *s == StepState::Passed) =>
+                    {
+                        format!("{step_count} 步全部通过")
+                    }
+                    _ if failed > 0 => format!("{failed} 项失败"),
+                    _ if planned == 0 || cases.is_empty() => "未开始".into(),
+                    _ => format!("{passed}/{planned} 项通过"),
+                };
+
+                let count = if busy && step_count > 0 && active.is_some_and(|c| c.result.is_none())
+                {
+                    steps.counter()
+                } else {
+                    let ms = cases
+                        .iter()
+                        .flat_map(|c| &c.attempts)
+                        .filter_map(|a| a.duration_ms)
+                        .sum::<u64>();
+                    if ms == 0 {
+                        String::new()
+                    } else {
+                        dashboard::elapsed(ms as i64)
+                    }
+                };
+                let platform = name.to_owned();
+                let phase = if busy && active.is_some_and(|c| c.result.is_none()) {
+                    "running"
+                } else if failed > 0 {
+                    "failed"
+                } else if passed > 0 && passed == planned {
+                    "passed"
+                } else if busy {
+                    "running"
+                } else {
+                    state
+                };
+                let open = move |s: &RunCard, w: &mut Window, cx: &mut App| {
+                    s.target.navigate(
+                        Navigation::Page {
+                            project: s.target.project.clone(),
+                            route: json!({"run":s.id,"platform":platform}),
+                        },
+                        w,
+                        cx,
+                    );
+                };
+                let key = open.clone();
+                let os = dashboard::platform_label(&r.platforms, name);
+                let line = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(9.))
+                    .child(header_glyph(phase))
+                    .child(
+                        detail(os.clone())
+                            .w(px(if compact { 58. } else { 68. }))
+                            .flex_none()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme::TEXT)),
+                    )
+                    .child(if compact {
+                        div().flex_1().into_any_element()
+                    } else {
+                        detail(label.clone())
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(color(theme::TEXT_2))
+                            .into_any_element()
+                    })
+                    .child(detail(count).flex_none())
+                    .when(phase != "running", |line| {
+                        line.child(
+                            Icon::new(Lucide::ChevronRight)
+                                .size(px(13.))
+                                .text_color(color(theme::FAINT)),
+                        )
+                    });
                 body = body.child(
-                    h_flex()
+                    v_flex()
+                        .id(("tl-lane", row))
+                        .test_support()
                         .min_w_0()
-                        .when(row == 0, |line| line.mt(px(2.)))
-                        .gap(px(if compact { 10. } else { 14. }))
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .w(px(if compact { 90. } else { 170. }))
+                        .w_full()
+                        .min_h(px(36.))
+                        .gap(px(9.))
+                        .px(px(4.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(format!("{os} · 查看报告"))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(color(theme::RAISED_2)))
+                        .child(if compact {
+                            v_flex()
                                 .min_w_0()
+                                .gap(px(3.))
+                                .child(line)
                                 .child(
-                                    detail(dashboard::platform_label(&r.platforms, name))
-                                        .max_w_full()
+                                    detail(label)
+                                        .ml(px(24.))
                                         .truncate()
-                                        .text_size(px(12.5))
                                         .text_color(color(theme::TEXT_2)),
                                 )
-                                .when_some(device, |label, device| {
-                                    label.child(
-                                        detail(device.clone())
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .text_color(color(theme::FAINT)),
-                                    )
-                                }),
-                        )
-                        .child(lane)
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .justify_end()
-                                .font_family(theme::mono(cx))
-                                .w(px(if compact { 56. } else { 64. }))
-                                .child(detail(count).font_weight(FontWeight::MEDIUM).text_color(
-                                    color(if failed > 0 {
-                                        theme::RED
-                                    } else {
-                                        theme::TEXT_2
-                                    }),
-                                ))
-                                .child(detail(format!("/{planned}"))),
-                        ),
+                                .into_any_element()
+                        } else {
+                            line.into_any_element()
+                        })
+                        .when(!steps.cells.is_empty(), |el| {
+                            el.child(step_strip(
+                                format!("tl-steps-{}-{name}", self.id),
+                                steps.cells,
+                                w,
+                                cx,
+                            ))
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| open(s, w, cx)))
+                        .on_key_down(cx.listener(move |s, e: &gpui_kit::KeyDownEvent, w, cx| {
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                key(s, w, cx);
+                            }
+                        })),
                 );
             }
             if state == "failed"
@@ -768,39 +1148,6 @@ impl Render for RunCard {
                     .find(|c| c.result.as_deref() == Some("failed"))
             {
                 body = body.child(self.failure(r, case, cx));
-            } else if state == "running"
-                && let Some(case) = r.cases.iter().find(|c| c.result.is_none())
-            {
-                let mut title = format!(
-                    "{} · {}",
-                    dashboard::platform_label(&r.platforms, &case.project),
-                    case.title
-                );
-                if let Some(step) = case.attempts.last().and_then(|a| a.steps.last()) {
-                    title.push_str(&format!(" · {}", step.label()));
-                }
-                let rule = case
-                    .attempts
-                    .last()
-                    .and_then(|a| a.steps.last())
-                    .and_then(|step| {
-                        step.evidence.iter().find_map(|item| {
-                            (item.kind == "check")
-                                .then(|| item.data["rule"].as_str())
-                                .flatten()
-                        })
-                    });
-                body = body.child(
-                    h_flex()
-                        .mt(px(2.))
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(dolina_gpui::running_feedback::running_mark(12.))
-                        .when_some(rule, |row, rule| row.child(badge(rule, cx)))
-                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(
-                            dolina_gpui::running_feedback::running_label("tl-card-current", title),
-                        )),
-                );
             }
             let summary = match display {
                 "blocked" if r.cases.is_empty() => Some("环境阻塞，未执行用例。".into()),
@@ -868,7 +1215,28 @@ impl Render for RunCard {
                 );
             }
         } else if self.error.is_none() {
-            body = body.child(detail("正在读取运行状态…"));
+            body = body.child(detail(format!(
+                "已受理 · {} · 正在同步",
+                self.receipt_state
+                    .as_deref()
+                    .map(|v| status(v).0)
+                    .unwrap_or("运行报告")
+            )));
+        }
+        let archived = r.is_some_and(|r| r.run.archived);
+        if let Some(r) = r.filter(|r| r.run.archived) {
+            body = v_flex()
+                .px(px(14.))
+                .pt(px(10.))
+                .gap(px(8.))
+                .child(
+                    detail(format!(
+                        "{} 项检查 · {} 项通过 · {} 项失败",
+                        r.summary.total, r.summary.passed, r.summary.failed
+                    ))
+                    .text_color(color(theme::TEXT)),
+                )
+                .child(detail("详细记录已清理，保留当时的结论。"));
         }
         if let Some(e) = &self.error {
             if !self.online {
@@ -891,9 +1259,44 @@ impl Render for RunCard {
             .flex_wrap()
             .gap(px(8.))
             .px(px(14.))
-            .pt(px(10.))
-            .pb(px(12.));
-        if self.online {
+            .border_t_1()
+            .border_color(color(theme::LINE_SOFT))
+            .min_h(px(44.))
+            .py(px(6.));
+        if let Some(r) = r.filter(|r| r.run.purpose.as_deref() == Some("debug")) {
+            let total = r.history.len().max(self.history.len());
+            let gone = r.history.iter().filter(|h| h.archived).count();
+            let title = if gone > 0 {
+                if total == gone {
+                    format!("调试 {total} 次 · 详情已清理")
+                } else {
+                    format!("调试 {total} 次 · 可查 {} 份", total - gone)
+                }
+            } else {
+                format!("调试记录 · {total} 次")
+            };
+            foot = foot.child(
+                small_button("tl-history")
+                    .ghost()
+                    .icon(Lucide::Clock)
+                    .label(title)
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if let Some(r) = &s.report {
+                            replay::history(s.target.clone(), r, &s.history, w, cx)
+                        }
+                    })),
+            );
+        }
+        if archived && self.online {
+            foot = foot.child(
+                small_button("tl-card-storage")
+                    .outline()
+                    .label("存储与清理")
+                    .on_click(cx.listener(|card, _, w, cx| {
+                        storage::open(card.target.clone(), None, w, cx)
+                    })),
+            );
+        } else if self.online {
             let target = &self.target;
             let open = small_button("tl-card-open")
                 .icon(Icon::new(Lucide::ExternalLink).size(px(13.)))
@@ -914,6 +1317,21 @@ impl Render for RunCard {
                         .outline()
                         .disabled(true)
                         .label("正在取消…"),
+                );
+            }
+            if !compact
+                && r.is_some_and(|r| {
+                    r.run.ended_at.is_some() && r.run.purpose.as_deref() == Some("debug")
+                })
+                && target.source.storage_status.is_some()
+            {
+                foot = foot.child(
+                    small_button("tl-card-storage")
+                        .outline()
+                        .label("存储与清理")
+                        .on_click(cx.listener(|card, _, w, cx| {
+                            storage::open(card.target.clone(), None, w, cx)
+                        })),
                 );
             }
             let retry = matches!(state, "failed" | "interrupted" | "cancelled" | "error");
@@ -979,17 +1397,41 @@ impl Render for RunCard {
             .child(head)
             .child(body)
             .child(
-                foot.child(div().flex_1()).child(
-                    detail(if !self.online && self.error.is_some() {
-                        "服务恢复后可以重新读取"
-                    } else {
-                        "回归运行不调用模型"
-                    })
-                    .text_size(px(11.5))
-                    .text_color(color(theme::FAINT)),
-                ),
+                foot.child(div().flex_1())
+                    .when(!compact && self.error.is_some(), |row| {
+                        row.child(
+                            detail(if !self.online && self.error.is_some() {
+                                "服务恢复后可以重新读取"
+                            } else {
+                                "回归运行不调用模型"
+                            })
+                            .text_size(px(11.5))
+                            .text_color(color(theme::FAINT)),
+                        )
+                    }),
             );
-        enter(card.into_any_element(), "tl-run-enter")
+        let trace = r.filter(|report| !report.run.archived).map(|r| {
+            let ms = (r.run.ended_at.unwrap_or_else(chrono::Utc::now) - r.run.started_at)
+                .num_milliseconds()
+                .max(0) as u64;
+            replay::trace(
+                &self.target,
+                replay::rows(&self.target, r),
+                display,
+                ms,
+                |s: &mut RunCard| &mut s.disclosure,
+                &self.disclosure,
+                cx,
+            )
+        });
+        enter(
+            v_flex()
+                .gap(px(6.))
+                .children(trace)
+                .child(card)
+                .into_any_element(),
+            "tl-run-enter",
+        )
     }
 }
 
@@ -1109,4 +1551,59 @@ fn build_complete(
                 .child(Icon::new(Lucide::Check).size(px(12.)))
                 .child(div().min_w_0().truncate().child(message)),
         )
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+    use StepState::*;
+
+    fn case(fields: Value) -> Case {
+        let mut c = json!({"title":"flow","project":"ios","file":"spec","line":1,"attempts":[]});
+        c.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(c).unwrap()
+    }
+
+    #[test]
+    fn dynamic_steps_are_not_case_counts_and_interruption_does_not_pulse() {
+        let c = case(json!({"stepStates":["passed","skipped","failed","running"]}));
+        let lane = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(lane.counter(), "第 4 步");
+        assert_eq!(lane.cells, [Passed, Skipped, Failed, Running]);
+        assert_eq!(
+            LaneSteps::collect(&[&c], false, 1).cells,
+            [Passed, Skipped, Failed, Pending]
+        );
+    }
+
+    #[test]
+    fn independent_devices_keep_their_own_step_counts_and_remaining_cells() {
+        let ios = case(json!({"plannedSteps":5,"stepStates":["passed","running"]}));
+        let android = case(json!({"plannedSteps":4,"stepStates":["passed","passed","running"]}));
+        let lane = LaneSteps::collect(&[&ios], true, 1);
+        assert_eq!(lane.counter(), "第 2 / 5 步");
+        assert_eq!(lane.cells, [Passed, Running, Pending, Pending, Pending]);
+        assert_eq!(
+            LaneSteps::collect(&[&android], true, 1).counter(),
+            "第 3 / 4 步"
+        );
+    }
+
+    #[test]
+    fn history_uses_latest_attempt_report_order_and_leaves_incomplete_steps_grey() {
+        let c = case(json!({"result":"failed","attempts":[
+            {"steps":[{"title":"retry","error":"fail"}],"checks":[],"observations":[]},
+            {"steps":[{"title":"setup","category":"hook"},{"title":"entry","durationMs":0},
+            {"title":"assertion","error":"failure"},{"title":"unknown"}],"checks":[],"observations":[]}
+        ]}));
+        let lane = LaneSteps::collect(&[&c], false, 1);
+        assert_eq!(lane.cells, [Passed, Failed, Pending]);
+        let a = c.attempts.last().unwrap();
+        assert_eq!(
+            lane.cells[a.displayed_step_number(a.failed_step().unwrap()) - 1],
+            Failed
+        );
+    }
 }
