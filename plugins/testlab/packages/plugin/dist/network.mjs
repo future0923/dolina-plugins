@@ -1,11 +1,11 @@
 // Local settings and one explicitly armed device per project daemon. The
 // proxy has no access to the run database, project code, or user credentials.
 import {execFile,spawn} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {isIPv4} from 'node:net';
 import {join} from 'node:path';
-import {readFileSync,writeFileSync,renameSync} from 'node:fs';
+import {readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs';
 import {bundledBinary} from './writer.mjs';
 
 import {networkInterfaces,tmpdir} from 'node:os';
@@ -130,10 +130,40 @@ function keyOf({platform,id}){
   if(!['ios','android'].includes(platform)||typeof id!=='string'||!id.trim())throw Error('请指定测试设备');
   return platform+':'+id;
 }
-function saved(s,key){try{return JSON.parse(readFileSync(name(s,key),'utf8'));}catch{return null;}}
+function readConfig(file){try{return JSON.parse(readFileSync(file,'utf8'));}catch{return null;}}
+const saved=(s,key)=>readConfig(name(s,key));
+function writeConfig(file,data){
+  const tmp=file+'.'+randomUUID()+'.tmp';
+  try{
+    writeFileSync(tmp,JSON.stringify(data),{flag:'wx',mode:0o600});
+    renameSync(tmp,file);
+  }finally{rmSync(tmp,{force:true});}
+}
+// Local relay receipts never attest to the Wi-Fi proxy on the phone.
+// Use the original scoped path even if the project has since changed teams.
+const stopReasons=['manual','timeout','scope_changed','relay_exit','storage_error'];
+function stopReceipt(n,reason){
+  if(!n.file)return;
+  const config=readConfig(n.file);
+  if(config?.relay?.session!==n.session)return;
+  try{writeConfig(n.file,{...config,relay:{reason,at:Date.now()}});}
+  catch{} // A stale start receipt remains unverified. Always close the proxy.
+}
+function pacStatus(n,config){
+  const receipt=config?.relay;
+  const relay=n?.file?'active':receipt?.session?'no_stop_receipt':
+    stopReasons.includes(receipt?.reason)?receipt.reason:'unknown';
+  const address=config&&(privateIP(config.bind)||config.bind==='127.0.0.1')?
+    'http://'+config.bind+':8879/proxy.pac':undefined;
+  return {wifi:'unverified',relay,address,
+    ...(Number.isSafeInteger(receipt?.at)&&{at:receipt.at}),
+    next:relay==='active'
+      ?'停采前核对本机、目标手机、当前 Wi-Fi 和完整 PAC 地址，按授权恢复并回读原代理。连接检查不能证明应用已走代理。'
+      :'电脑停采不会恢复手机代理。核对目标手机当前 Wi-Fi、完整 PAC 地址和原设置。只恢复已确认属于本次采集的配置，再回读并复查只读页面。'};
+}
 export function checkScope(s){
   const n=s.network;
-  if(n&&n.scope!==s.team?.scope)stop(s,n);
+  if(n&&n.scope!==s.team?.scope)stop(s,n,'scope_changed');
 }
 function active(s,key){checkScope(s);return s.network?.key===key?s.network:null;}
 export function proxyTag(s,key,serial){
@@ -146,14 +176,18 @@ export function proxyTag(s,key,serial){
 }
 export function status(s,options){
   const key=keyOf(options),n=active(s,key);
-  return {visited:!!(n?.visited||n?.connected||n?.tlsFailure),state:proxyTag(s,key)??'unconfigured',port:8879,fingerprint:n?.fingerprint,
-    tlsError:!!n?.tlsFailure,tlsFailure:n?.tlsFailure,recording:!!n?.run,settings:saved(s,key)};
+  const config=saved(s,key);
+  const settings=config?{bind:config.bind,peer:config.peer,domains:config.domains}:null;
+  return {visited:!!(n?.visited||n?.connected||n?.tlsFailure),state:n?(n.connected?'connected':'waiting'):settings?'off':'unconfigured',
+    port:8879,fingerprint:n?.fingerprint,tlsError:!!n?.tlsFailure,tlsFailure:n?.tlsFailure,
+    recording:!!n?.run,settings,pac:pacStatus(n,config)};
 }
-function stop(s,n){
+function stop(s,n,reason='relay_exit'){
   if(s.network!==n)return;
   clearTimeout(n.timer);
   s.network=null;
-  if(n.run) n.notify('disconnected');
+  stopReceipt(n,reason);
+  if(n.run) n.notify('disconnected',reason);
   n.child.stdin.end();
   n.child.kill();
   s.changes.emit('finished');
@@ -163,7 +197,7 @@ export async function configure(s,options,gesture){
   checkScope(s);
   const {action,bind,peer,domains}=options,key=keyOf(options);
   if(action==='stop'){
-    const n=active(s,key);if(n)stop(s,n);
+    const n=active(s,key);if(n)stop(s,n,'manual');
     return status(s,options);
   }
   if(action!=='start'||!s.db.prepare('SELECT 1 FROM devices WHERE key=?').get(key))throw Error('请先登记测试设备');
@@ -222,11 +256,11 @@ export async function configure(s,options,gesture){
       child.stdin.write(JSON.stringify({bind,peer,hosts})+'\n');
     });
     if(n.scope!==s.team?.scope||n!==s.network)throw Error('设备或团队已切换');
-    const file=name(s,key);
-    writeFileSync(file+'.tmp',JSON.stringify({bind,peer,domains:hosts.join(',')}),{mode:0o600});
-    renameSync(file+'.tmp',file);
+    n.file=name(s,key);
+    n.session=randomUUID();
+    writeConfig(n.file,{bind,peer,domains:hosts.join(','),relay:{session:n.session,at:Date.now()}});
     // No permanent listener. The relay also exits immediately on parent EOF.
-    n.timer=setTimeout(()=>stop(s,n),2*3600000);n.timer.unref();
+    n.timer=setTimeout(()=>stop(s,n,'timeout'),2*3600000);n.timer.unref();
     return status(s,options);
   }catch(err){stop(s,n);throw err;}
 }
@@ -234,14 +268,14 @@ export async function configure(s,options,gesture){
 // A capture failure must not take down the runner or change an assertion.
 function record(s,n,event){
   try{s.append(n.run,event);}
-  catch{n.run=null;n.notify=null;stop(s,n);}
+  catch{n.run=null;n.notify=null;stop(s,n,'storage_error');}
 }
 export function beginCapture(s,run,ids,scope){
   checkScope(s);
   const n=s.network;
   if(!n||n.run||!n.fingerprint||n.scope!==scope||s.team?.scope!==scope||!ids.includes(n.platform+':'+n.serial))return;
   n.run=run;n.count=0;n.epoch++;
-  n.notify=state=>record(s,n,{kind:'network.state',state,platform:n.platform,...(state==='tls_error'&&{tlsFailure:n.tlsFailure})});
+  n.notify=(state,reason)=>record(s,n,{kind:'network.state',state,platform:n.platform,...(reason&&{reason}),...(state==='tls_error'&&{tlsFailure:n.tlsFailure})});
   if(n.tlsFailure?.endpoint==='app')n.tlsFailure=undefined;
   n.notify(n.tlsFailure?'tls_error':n.connected?'connected':'waiting');
   if(n.run)n.child.stdin.write(n.epoch+'\n');
@@ -261,6 +295,7 @@ export function correlate(cases,events){
     net.platform=event.platform;
     if(event.kind==='network.state'){
       if(event.tlsFailure)net.lastTlsFailure=event.tlsFailure;
+      if(event.state==='disconnected'&&stopReasons.includes(event.reason))net.stopReason=event.reason;
       if(event.state==='truncated')net.truncated=true;else net.state=event.state;
       continue;
     }
@@ -297,10 +332,17 @@ export function reportView(report,desktop=false){
 }
 export function queryNetwork(s,{runId,id,caseId,stepId,attempt,offset=0},detail=false){
   const row=s.row(runId);
-  if(JSON.parse(row.params).team?.scope!==s.team?.scope)throw Error('RUN_NOT_FOUND');
+  const params=JSON.parse(row.params);
+  if(params.team?.scope!==s.team?.scope)throw Error('RUN_NOT_FOUND');
   const net=s.report(runId).network;
   const rows=(net?.requests??[]).filter(x=>(caseId===undefined||x.caseId===caseId)&&(stepId===undefined||x.stepId===stepId)&&(attempt===undefined||x.attempt===attempt));
   if(detail){const row=rows.find(x=>x.id===id);if(!row)throw Error('REQUEST_NOT_FOUND');return row;}
   if(!Number.isInteger(offset)||offset<0)throw Error('无效的分页位置');
-  return {state:net?.state??'off',lastTlsFailure:net?.lastTlsFailure,total:rows.length,truncated:net?.truncated,requests:rows.slice(offset,offset+50).map(({request,response,...x})=>x)};
+  const captureSkipped=params.skipCapture===true;
+  // Historical evidence only. Never attach current settings to an older run.
+  const disconnected=net?.state==='disconnected';
+  const pac=disconnected||captureSkipped&&params.projects?.some(p=>['ios','android'].includes(p))?
+    {wifi:'unverified',...(disconnected&&{relay:net.stopReason??'unknown'}),
+     next:'跳过或中断采集不会恢复手机代理。按原设备分别查 network_status，核对当前 Wi-Fi 和原代理，不能凭空列表判断应用没有发请求。'}:undefined;
+  return {state:net?.state??'off',captureSkipped,...(pac&&{pac}),lastTlsFailure:net?.lastTlsFailure,total:rows.length,truncated:net?.truncated,requests:rows.slice(offset,offset+50).map(({request,response,...x})=>x)};
 }

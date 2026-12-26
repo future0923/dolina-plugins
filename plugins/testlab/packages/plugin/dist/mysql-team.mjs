@@ -182,7 +182,7 @@ function importLocal(service) {
   team.use(suite);
   const modules=join(source,'node_modules');
   if (existsSync(modules) && !lstatSync(join(team.directory,'node_modules'),{throwIfNoEntry:false}))
-    symlinkSync(realpathSync(modules),join(team.directory,'node_modules'),'dir');
+    symlinkSync(realpathSync(modules),join(team.directory,'node_modules'),'junction');
 }
 export async function mysqlAction(service,input) {
   const {op}=input;

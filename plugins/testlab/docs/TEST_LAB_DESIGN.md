@@ -2,7 +2,9 @@
 
 2026-12-13 · Rust + GPUI 目标设计。[桌面模块](../desktop-module.json)与 Node 服务由[发行脚本](../script/package-desktop.sh)装配为独立签名的 `.dolina` 包。宿主通过共享 SDK 加载本仓库的页面。独立 Rust 库已通过宿主读取隔离报告、按引用找回断言和截图，并按仓库分别锁定提交。本文定义产品与服务边界，[实施规格](TEST_LAB_IMPLEMENTATION.md) 定义迁移任务，[原生 SDK](../../../../Dolina/docs/PLUGIN_NATIVE_SDK.md) 定义通用能力。折叠的旧版设计只作兼容参考。
 
-Test Lab 让项目 Agent 主导测试工作。用户用自然语言说明要测什么，Agent 读需求和 App 源码，在真实设备上探索，把测试写成项目里可审查、可独立运行的代码，再启动运行、读报告、诊断失败。插件负责 Agent 做不了或不该每次重做的部分，包括设备与 agent-device 管理、测试运行、证据采集、历史记录、报告和权限。回归运行只执行已保存的代码，不调用模型。
+Test Lab 让项目 Agent 主导测试工作。用户用自然语言说明要测什么，Agent 读需求和 App 源码，在真实设备上探索，把测试写成项目里可审查、可独立运行的代码，再启动运行、读报告、诊断失败。插件负责设备与 agent-device 管理、测试运行、证据采集、历史记录、报告和权限。当前独立回归只执行已保存的代码，不调用模型。
+
+**核心产品原则**　遇到意外时，分别判断是否存在产品缺陷、能否恢复现场、哪些检查可以继续。主动处理可恢复的阻塞，保留产品问题的证据，继续独立检查，验证并沉淀用例改进。完整流程和分工见[智能执行、异常恢复与用例完善总览](TEST_LAB_RECOVERY_OVERVIEW.md)。当前能力边界、运行中引入 Agent 的条件和验收场景见[异常判断、恢复与用例完善](TEST_LAB_RECOVERY.md)。开发接续见[实施路线与进度表](TEST_LAB_RECOVERY_PLAN.md)。
 
 ## 0. 读者先看这里
 
@@ -46,7 +48,7 @@ Test Lab 让项目 Agent 主导测试工作。用户用自然语言说明要测�
 | 探索 | 对话里出现探索卡片，显示当前设备截图、Agent 的每步动作和页面变化 | `explore_start` 占用 iOS 模拟器，安装构建产物，建立 agent-device 会话。Agent 读快照，按元素引用点按、输入，核对页面 |
 | 写代码 | 工作副本出现 `tests/flows/first-order-coupon.spec.ts`、`pages/checkout.ts` 和数据工厂的 diff | `explore_export` 把探索轨迹整理成带定位器和等待条件的代码草稿，Agent 加上数据准备、断言和清理 |
 | 独立运行 | 同一运行卡显示 iOS 和 Android 的独立进度 | `run_start` 返回 runId。执行器准备设备、启动 Playwright Test，报告器传回事件和附件。回归不调用模型 |
-| 看到失败 | 卡片显示 Android 通过，iOS 失败。规则期望 1000 分，接口返回 1000 分，iOS 页面显示 ¥9.00 | 页面值和接口值都作为观察值保存。一条断言失败时其余断言照常执行和记录 |
+| 看到失败 | 卡片显示 Android 通过，iOS 失败。规则期望 1000 分，接口返回 1000 分，iOS 页面显示 ¥9.00 | 页面值和接口值都作为观察值保存。继续执行前提仍成立的独立检查，标记受影响的未执行项 |
 | 追问 | 用户点失败步骤的“从这里追问”，问“差异从哪来” | 输入框带上 runId、stepId 和证据引用。Agent 读截图、页面树、iOS 金额格式化代码，按订单号查 Splunk 日志，结论区分已验证事实和推断 |
 | 处理 | Agent 生成缺陷摘要或已有 Bug 的备注草稿 | 写禅道前必须经用户确认。新建 Bug 需要另外的提供方能力。新运行可引用旧运行作为对比基准 |
 
@@ -144,7 +146,7 @@ flowchart LR
 | 可测性改造 | 待测页面源码、探索快照 | App 仓库里补 accessibility identifier / testTag 的 diff |
 | 探索转代码 | 探索轨迹 | 页面定义、用例代码、数据工厂 |
 | 接口用例生成 | OpenAPI / 已有客户端 / 抓到的请求样例 | 类型化客户端、参数化用例 |
-| 定位修复建议 | 失败时的页面树和候选元素 | 定位器修改 diff，等用户审查 |
+| 定位修复 | 失败时的页面树、原操作意图和候选元素 | 在授权范围内验证并保存测试代码改动，用户要求先审时先交审。保留变更和复验依据 |
 | 影响分析 | App 仓库 diff、用例与页面和规则的映射 | 最小复跑集合 |
 | 覆盖缺口 | 规则 × 平台 × 用例矩阵 | 缺失用例清单和补写建议 |
 | 失败诊断 | 报告、截图、页面树、设备日志、接口记录、Splunk、数据库 | 分类结论、证据引用、Bug 草稿 |
@@ -465,8 +467,8 @@ Dolina 选中的测试工程决定从哪里读取配置。若测试和业务代�
 | 声明类别 | 工具 |
 |---|---|
 | `read` | `workspace_snapshot`、`network_status`、`network_list`、`network_detail`、`device_options`、`app_check`、`device_list`、`doctor`、`app_prepare_status`、`project_inspect`、`team_status`、`team_history`、`team_preview`、`team_reports`、`team_report`、`run_status`、`environment_check`、`artifact_get`、`run_report`、`run_list`、`explore_status`、`explore_export`、`project_list` |
-| `execute` | `agent_device_prepare`、`app_prepare`、`app_prepare_cancel`、`project_init`、`source_target`、`source_bind`、`team_bind`、`case_discover`、`run_start`、`runtime_configure`、`environment_repair`、`project_lesson_save`、`diagnosis_save`、`run_retry`、`run_cancel`、`project_forget` |
-| `device` | `network_configure`、`device_manage`、`explore_start`、`explore_act`、`explore_control` |
+| `execute` | `agent_device_prepare`、`app_prepare`、`app_prepare_cancel`、`project_init`、`source_target`、`source_bind`、`team_bind`、`case_discover`、`run_start`、`run_assist`、`runtime_configure`、`environment_repair`、`project_lesson_save`、`diagnosis_save`、`run_retry`、`run_cancel`、`project_forget` |
+| `device` | `network_configure`、`device_manage`、`explore_start`、`explore_act`、`explore_control`、`run_navigate` |
 | `external` | `http_mutate`、`http_request` |
 | `destructive` | `diagnosis_delete`、`experience_clear`、`device_unregister`、`simulator_delete`、`iphone_prepare`、`artifact_purge`，另有 `device_manage` 的重置操作按参数提升风险 |
 

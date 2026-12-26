@@ -31,6 +31,8 @@
   "preview": "UPDATE devices SET preview=?,captured=? WHERE key=?",
   "register": "INSERT INTO devices(key,model,managed) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
   "unregisterPhone": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.kind')='device' AND json_extract(model,'$.platform')=? AND json_extract(model,'$.id')=?",
+  "rememberSimulatorOwner": "INSERT OR IGNORE INTO runtime_options(name,value) SELECT 'simulatorOwner:'||key,1 FROM devices WHERE key=? AND managed=1 AND json_extract(model,'$.kind') IN ('simulator','emulator')",
+  "unregisterSimulator": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.platform')=? AND json_extract(model,'$.id')=? AND json_extract(model,'$.kind')=? AND json_extract(model,'$.kind') IN ('simulator','emulator')",
   "removeSimulator": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.kind')='simulator' AND json_extract(model,'$.platform')='ios'",
   "reset": "UPDATE devices SET preview=NULL, captured=NULL, build=NULL WHERE key=?",
   "install": "UPDATE devices SET build=?,captured=NULL WHERE key=?",

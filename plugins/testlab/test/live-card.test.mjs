@@ -4,7 +4,12 @@ import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {Runs} from '../packages/plugin/dist/runs.mjs';
+import {pathToFileURL} from 'node:url';
+
+const dist=process.env.TESTLAB_STAGED_PLUGIN
+  ?pathToFileURL(join(process.env.TESTLAB_STAGED_PLUGIN,'dist')+'/'):new URL('../packages/plugin/dist/',import.meta.url);
+const {Runs}=await import(new URL('runs.mjs',dist));
+const {sharedReport}=await import(new URL('team-report.mjs',dist));
 
 async function session(t, params) {
   const dir=await mkdtemp(join(tmpdir(),'testlab-live-card-'));
@@ -56,6 +61,47 @@ test('live card projects active business steps, nested rules and device names wi
   service.finish(id,'passed');
   assert.equal(read(),undefined);
   assert.equal(service.progressCache.has(id),false);
+});
+
+test('device display is per run and platform, survives driver updates, source install and live cache eviction',async t=>{
+  const spec={appId:'org.example.app',revision:'main',commit:'c'.repeat(40)};
+  const {service,id,emit,read}=await session(t,{projects:['ios','android','api'],source:{app:'test',platforms:{android:spec}}});
+  emit({kind:'device.target',platform:'android',device:'private-avd',deviceLabel:'Pixel 7',deviceKind:'emulator'});
+  emit({kind:'device.target',platform:'ios',device:'private-udid',deviceLabel:'iPhone 16',deviceKind:'device'});
+  assert.equal(read().cases.length,0);
+  emit({kind:'device.target',platform:'ios',device:'private-udid',snapshot:'verified'});
+  emit({kind:'source.install',platform:'android',device:'emulator-5554',...spec,version:'1.0 (23)',sha256:'a'.repeat(64)});
+  emit({kind:'case.begin',caseId:'a',project:'android',deviceLabel:'private-avd'});
+  emit({kind:'case.begin',caseId:'b',project:'ios',deviceKind:'simulator'});
+  emit({kind:'case.begin',caseId:'c',project:'android',deviceLabel:'Checkout phone'});
+  emit({kind:'case.begin',caseId:'d',project:'api'});
+  const verify=({cases})=>assert.deepEqual(cases.map(c=>[c.deviceLabel,c.deviceKind]),
+    [['Pixel 7','emulator'],['iPhone 16','device'],['Checkout phone','emulator'],[undefined,undefined]]);
+  verify(read());
+  service.progressCache.clear();
+  verify(read());
+  assert.doesNotMatch(JSON.stringify(read()),/private-|emulator-5554/);
+  service.finish(id,'passed');
+  const report=service.report(id);
+  verify(report);
+  assert.equal(report.run.targets.android.deviceLabel,'Pixel 7');
+  assert.equal(report.run.targets.android.revisionVerified,true);
+  assert.equal(report.run.targets.android.device,'private-avd');
+  assert.equal(report.run.targets.android.sha256,'a'.repeat(64));
+  assert.doesNotMatch(JSON.stringify(sharedReport(report,{})),/deviceKind|deviceLabel|Checkout phone|iPhone|Pixel|private-|emulator-5554/);
+});
+
+test('legacy reports never infer device type from an id or accept credentials as display labels',async t=>{
+  const {service,id,emit,read}=await session(t,{projects:['ios','android']});
+  emit({kind:'device.target',platform:'ios',device:'private-id'});
+  for(const deviceLabel of ['private-id','00000000-1234567890ABCDEF','Bearer xyz','abc@example.org','emulator-5554']) {
+    emit({kind:'case.begin',caseId:randomUUID(),project:'ios',deviceLabel});
+  }
+  emit({kind:'case.begin',caseId:'other',project:'android'});
+  for(const {cases} of [read(),service.report(id)])for(const c of cases){
+    assert.equal(c.deviceLabel,undefined);
+    assert.equal(c.deviceKind,undefined);
+  }
 });
 
 test('live source receipts expose only completed installs and omit commands, local paths and device ids',async t=>{
@@ -207,4 +253,182 @@ test('opening history projects each platform separately, drops old attempts and 
   emit({...retry,kind:'step.end',stepId:'3',durationMs:0});
   emit({...retry,kind:'case.end',outcome:'expected'});
   assert.deepEqual(service.debugHistory(id,true)[0].lanes[0],{project:'ios',steps:1,state:'passed'});
+});
+
+test('late and case images never borrow the last step, even after title eviction',async t=>{
+  const {service,emit,read}=await session(t,{projects:['android']});
+  const send=(kind,stepId,extra={})=>emit({caseId:'a',kind,stepId,...extra});
+  send('case.begin',undefined,{title:'Case',project:'android'});
+  const image={name:'capture.png',contentType:'image/png',body:Buffer.from('frame').toString('base64')};
+  for(let i=1;i<=131;i++){
+    send('step.begin',String(i),{title:'Step '+i,category:'test.step'});
+    send('step.end',String(i));
+    if(i===2)send('artifact','1',image);
+  }
+  send('artifact','129',image);
+  send('artifact',undefined,image);
+  for(let i=0;i<2;i++){
+    const item=read().cases[0];
+    assert.equal(item.frameCount,3);
+    assert.deepEqual(item.frames.map(f=>[f.stepNumber,f.title]),[[1,'Step 1'],[129,'Step 129'],[undefined,'Case']]);
+    service.progressCache.clear();
+  }
+});
+
+test('named plans stay aligned across nested failures, retries, skipped phases, platforms and cold reads',async t=>{
+  const {default:Reporter}=await import('../packages/plugin/dist/reporter.mjs');
+  const {service,id,emit,read}=await session(t,{projects:['ios','android']});
+  const reporter=new Reporter();
+  reporter.root='/fixture';
+  reporter.emit=(kind,data)=>emit({kind,...data});
+  const begin=(project,titles,attempt=0)=>reporter.onTestBegin({
+    id:project,title:'flow',parent:{project:()=>({name:project})},location:{file:'/fixture/tests.ts',line:1},
+    annotations:[{type:'testlab.steps',description:JSON.stringify(titles)}]},{retry:attempt,startTime:new Date()});
+  const titles=['Open','Login','Checkout','Save'];
+  begin('ios',titles);
+  begin('android',['Open','Save']);
+  assert.deepEqual(read().cases.map(c=>c.plannedSteps),[4,2]);
+  const verify=(states,ids)=>{
+    service.progressCache.clear();
+    for(const {cases} of [read(),service.report(id)]){
+      assert.deepEqual(cases[0].stepPlan,titles.map((title,i)=>({
+        title,state:states[i],...(ids[i]&&{stepId:ids[i]})
+      })));
+      assert.equal(cases[1].stepPlan.length,2);
+      assert.ok(cases[1].stepPlan.every(s=>s.state==='pending'));
+    }
+  };
+  verify(Array(4).fill('pending'),[]);
+  const send=(kind,stepId,extra={})=>emit({kind,caseId:'ios',stepId,category:'test.step',...extra});
+  send('step.begin','a',{title:'Open'});
+  send('step.end','a');
+  send('step.begin','b',{title:'Checkout'});
+  send('step.begin','c',{title:'Save',parentId:'b'});
+  send('step.end','c',{error:'nested failure'});
+  verify(['passed','pending','running','pending'],['a',null,'b']);
+  send('step.end','b',{error:'parent error'});
+  send('case.end',undefined,{outcome:'unexpected',result:'failed'});
+  verify(['passed','pending','failed','pending'],['a',null,'b']);
+  begin('ios',titles,1);
+  send('step.begin','late',{title:'Login',attempt:0});
+  send('case.end',undefined,{outcome:'unexpected',attempt:0});
+  const retry=service.report(id).cases[0];
+  assert.equal(retry.result,undefined);
+  assert.deepEqual(retry.attempts[1].steps,[]);
+  send('step.begin','d',{title:'Open',attempt:1});
+  send('step.end','d',{attempt:1,skipped:true});
+  send('step.begin','e',{title:'Checkout',attempt:1});
+  send('step.end','e',{attempt:1,error:'transient'});
+  send('step.begin','f',{title:'Checkout',attempt:1});
+  send('step.end','f',{attempt:1,durationMs:0});
+  verify(['skipped','pending','passed','pending'],['d',null,'f']);
+  send('step.begin','g',{title:'Save',attempt:1});
+  send('case.end',undefined,{attempt:1,outcome:'unexpected',result:'timedOut'});
+  verify(['skipped','pending','passed','failed'],['d',null,'f','g']);
+});
+
+test('saved check plans stay pending before launch, follow evidence by platform and reset on retry',async t=>{
+  const projects=['ios','android','api'];
+  const {service,id,emit,read}=await session(t,{projects});
+  const views=()=>[read(),service.report(id)];
+  emit({kind:'run.stepPlans',projects,requiredChecks:['One','Two'],
+    requiredChecksByProject:{android:['Two','Three'],ios:['Four']}});
+  for(const view of views()) {
+    assert.deepEqual(view.cases,[]);
+    assert.equal(view.summary.total,0);
+    assert.deepEqual(view.stepPlansByProject.android.map(s=>s.title),['One','Two','Three']);
+    assert.deepEqual(view.stepPlansByProject.ios.map(s=>s.title),['One','Two','Four']);
+    assert.ok(Object.values(view.stepPlansByProject).flat().every(s=>s.state==='pending'&&!s.stepId));
+    assert.equal(view.stepPlanKindsByProject.android,'checks');
+  }
+  emit({kind:'run.begin',total:4,plannedByProject:{ios:1,android:1,api:2}});
+  for(const view of views())assert.equal(view.stepPlansByProject.api,undefined);
+  const send=(kind,data={})=>emit({kind,project:'ios',caseId:'ios',...data});
+  for(const project of projects)send('case.begin',{caseId:project,project,title:'Flow'});
+  send('step.begin',{title:'One',category:'test.step',stepId:'setup',atMs:100});
+  for(const view of views()){
+    assert.equal(view.cases[0].stepPlanKind,'checks');
+    assert.equal(view.cases[0].stepPlan[0].state,'pending');
+    assert.equal(view.cases[0].attempts[0].steps[0].atMs,100);
+    assert.equal(view.cases[2].stepPlan,undefined);
+  }
+  send('step.begin',{title:'Nested',category:'test.step',stepId:'assert',parentId:'setup',atMs:120});
+  send('step.end',{stepId:'attach',evidenceStepId:'assert',evidence:[
+    {kind:'check',data:{label:'Two',actual:{n:1},expected:{n:1}}},
+    {kind:'check',data:{label:'Other',actual:0,expected:0}}]});
+  send('step.end',{stepId:'assert'});
+  send('step.end',{stepId:'setup',error:'not a failed check'});
+  send('check',{data:{label:'Two',actual:{n:1},expected:{n:1}}});
+  send('check',{data:{label:'Four',actual:false,expected:true}});
+  send('check',{data:{label:'Four',actual:true,expected:true}});
+  send('case.end',{result:'failed',outcome:'unexpected'});
+  service.progressCache.clear();
+  for(const view of views()){
+    assert.deepEqual(view.cases[0].stepPlan,[{title:'One',state:'pending'},
+      {title:'Two',stepId:'assert',state:'passed'},{title:'Four',state:'failed'}]);
+    assert.ok(view.cases[1].stepPlan.every(s=>s.state==='pending'));
+  }
+  assert.equal(read().cases[0].trace[1].atMs,120);
+  send('case.begin',{attempt:1});
+  send('check',{attempt:0,data:{label:'One',actual:true,expected:true}});
+  send('check',{attempt:1,data:{label:'One',actual:true,expected:true}});
+  for(const view of views())assert.deepEqual(view.cases[0].stepPlan.map(s=>s.state),['passed','pending','pending']);
+});
+
+test('parallel worker discoveries do not discard a companion platform plan before its case starts',async t=>{
+  const projects=['ios','android'];
+  const {service,id,emit,read}=await session(t,{projects});
+  emit({kind:'run.stepPlans',projects,requiredChecks:['Common']});
+  emit({kind:'run.begin',unitProject:'ios',total:1,plannedByProject:{ios:1},
+    singlePlans:{ios:{plannedSteps:1,plannedStepTitles:['Open']}}});
+  emit({kind:'run.begin',unitProject:'android',total:2,plannedByProject:{android:1,ios:1}});
+  for(const view of [read(),service.report(id)]){
+    assert.deepEqual(view.stepPlansByProject.ios,[{title:'Open',state:'pending'}]);
+    assert.deepEqual(view.stepPlansByProject.android,[{title:'Common',state:'pending'}]);
+    assert.deepEqual(view.stepPlanKindsByProject,{android:'checks'});
+  }
+});
+
+test('runner declarations precede cases, take priority and do not backfill historic runs',async t=>{
+  const {default:Reporter}=await import('../packages/plugin/dist/reporter.mjs');
+  const {service,id,emit,read}=await session(t,{projects:['api','web'],requiredChecks:['Legacy']});
+  const reporter=new Reporter();
+  reporter.emit=(kind,data)=>emit({kind,...data});
+  const entry=(project,titles)=>({id:project,parent:{project:()=>({name:project})},location:{file:'/fixture/tests.ts',line:1},
+    annotations:titles?[{type:'testlab.steps',description:JSON.stringify(titles)}]:[]});
+  const tests=[entry('api',['Open','Close']),entry('web')];
+  reporter.onBegin({rootDir:'/fixture',projects:[]},{allTests:()=>tests});
+  for(const view of [read(),service.report(id)]){
+    assert.deepEqual(view.stepPlansByProject.api.map(s=>s.title),['Open','Close']);
+    assert.equal(view.stepPlansByProject.web,undefined);
+    assert.equal(view.cases.length,0);
+  }
+  for(const item of tests)reporter.onTestBegin(item,{retry:0,startTime:new Date()});
+  for(const view of [read(),service.report(id)]){
+    assert.equal(view.cases[0].plannedSteps,2);
+    assert.equal(view.cases[1].stepPlan,undefined);
+  }
+});
+
+test('numeric totals count outer steps only, invalid declarations and overruns stay indeterminate',async t=>{
+  const {service,id,emit,read}=await session(t,{projects:['ios']});
+  const send=(kind,stepId,extra={})=>emit({kind,stepId,caseId:'a',project:'ios',category:'test.step',title:'Title',...extra});
+  send('case.begin',undefined,{plannedSteps:1});
+  send('step.begin','outer');
+  send('step.begin','inner',{parentId:'outer'});
+  send('step.end','inner');
+  send('step.end','outer');
+  assert.deepEqual(read().cases[0].stepPlan,[{stepId:'outer',state:'passed',title:'Title'}]);
+  send('step.begin','second');
+  const unknown=()=>{
+    for(const {cases} of [read(),service.report(id)]){
+      assert.equal(cases[0].plannedSteps,undefined);
+      assert.equal(cases[0].stepPlan,undefined);
+    }
+  };
+  unknown();
+  for(const plannedStepTitles of [['A','A'],['A'],['','B'],[42,'A']]){
+    send('case.begin',undefined,{plannedSteps:2,plannedStepTitles});
+    unknown();
+  }
 });

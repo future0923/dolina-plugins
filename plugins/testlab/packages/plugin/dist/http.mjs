@@ -1,8 +1,8 @@
-import { open } from 'node:fs/promises';
-import {execFileSync} from 'node:child_process';
-import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {privatePath} from './location.mjs';
 import { join } from 'node:path';
-import {readFileSync,lstatSync} from 'node:fs';
 
 // Keep per-user credentials and synthetic fixture inputs outside the shared suite.
 // A new project, team account, or destination never inherits another grant.
@@ -11,31 +11,13 @@ export function accountFile(service) {
   return join(service.dir,'accounts-'+scope+'.json');
 }
 const validAlias=name=>typeof name==='string'&&/^[a-zA-Z][a-zA-Z0-9_-]{0,39}$/.test(name);
-// Windows emulates POSIX mode bits. Require a user-owned file with no
-// allow entries for other principals besides SYSTEM and Administrators.
-function privateFile(file,info) {
-  if(process.platform!=='win32')return info.uid===process.getuid()&&!(info.mode&0o077);
-  const script=`
-    $ErrorActionPreference='Stop'
-    $sid=[Security.Principal.SecurityIdentifier]
-    $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $acl=Get-Acl -LiteralPath $env:TESTLAB_ACL_PATH
-    if ($acl.GetOwner($sid).Value -ne $me) {exit 1}
-    foreach ($entry in $acl.GetAccessRules($true,$true,$sid)) {
-      if ($entry.AccessControlType -eq 'Allow' -and $entry.IdentityReference.Value -notin @($me,'S-1-5-18','S-1-5-32-544')) {exit 1}
-    }
-    'ok'`;
-  const shell=join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
-  return execFileSync(shell,['-NoProfile','-NonInteractive','-Command',script],
-    {env:{...process.env,TESTLAB_ACL_PATH:file},encoding:'utf8',windowsHide:true,timeout:5000,stdio:['ignore','pipe','ignore']}).trim()==='ok';
-}
 
 function localAccounts(service,environment,baseURL) {
   if(!service?.dir)return;
   const file=accountFile(service);
   try {
     const info=lstatSync(file);
-    if(!info.isFile() || info.size>65536 || !privateFile(file,info))return;
+    if(!info.isFile() || info.size>65536 || !privatePath(file,info))return;
     const accounts=JSON.parse(readFileSync(file,'utf8'));
     if(!Object.hasOwn(accounts,environment))return;
     const entry=accounts[environment];
@@ -68,7 +50,7 @@ export function accountPool(service,environment,names,api=false) {
     throw Error('WRITE_SCOPE_INVALID · 请提供本次可用的账号别名列表');
   let url;
   try {
-    const entries=JSON.parse(readFileSync(join(service.tests,'testlab.environments.json'),'utf8'));
+    const entries=readEnvironmentsSync(service.tests);
     if(Object.hasOwn(entries,environment))url=entries[environment]?.baseURL;
   } catch {}
   const entry=url&&localAccounts(service,environment,url);
@@ -79,26 +61,92 @@ export function accountPool(service,environment,names,api=false) {
     return {name,accountTag:item.accountTag,dataTag:item.dataTag,platform:item.platform};
   });
 }
-import { createHash } from 'node:crypto';
+
+// Strict batches use three distinct, locally provisioned mobile identities.
+// No HTTP authorization, alias, phone or code goes into run params or env.
+export function accountSequence(service,environment,names,round,device,appId) {
+  const invalid=()=>{throw Error('ROUNDTRIP_ACCOUNTS · 请核对本机测试环境、已授权的三个独立账号、登录方式、设备和应用版本');};
+  if(service.team||!Array.isArray(names)||names.length!==3||new Set(names).size!==3||
+    !names.every(validAlias)||!Number.isInteger(round)||round<1||round>5||!device||!appId)invalid();
+  const entry=localAccounts(service,environment);
+  const target=entry?.mobileTarget;
+  const field=(v,max)=>typeof v==='string'&&!!v&&v===v.trim()&&v.length<=max&&!/[\x00-\x1f\x7f]/.test(v);
+  if(!target||target.appId!==appId||target.device!==device||target.testOnly!==true||
+     ![target.version,target.build,target.channel].every(s=>field(s,120)))invalid();
+  let configured;
+  try{configured=readEnvironmentsSync(service.tests);}
+  catch{invalid();}
+  if(!configured||typeof configured!=='object'||Array.isArray(configured))invalid();
+  if(Object.hasOwn(configured,environment)){
+    try{if(new URL(configured[environment]?.baseURL).href!==entry.baseURL)invalid();}catch{invalid();}
+  }else if(target.localOnly!==true||Object.keys(configured).length!==0)invalid();
+  const entries=names.map(name=>{
+    const p=profile(entry,environment,name);
+    const login=entry.profiles?.[name]?.mobileLogin;
+    if(!p||p.platform!=='android'||typeof p.accountTag!=='string'||!/^[a-f0-9]{16}$/.test(p.accountTag)||p.dataTag!==undefined||
+       login?.consent!==true||![login.user,login.code].every(s=>field(s,256)))invalid();
+    return {tag:p.accountTag,login:{user:login.user,code:login.code,channel:target.channel,consent:true}};
+  });
+  if(new Set(entries.map(p=>p.tag)).size!==3||new Set(entries.map(p=>p.login.user)).size!==3)invalid();
+  const tags=entries.map(p=>p.tag);
+  const contract=createHash('sha256').update(JSON.stringify([names,tags,target.channel,target.version,target.build,entry.baseURL])).digest('hex');
+  const selected=entries[[0,1,2,0,2][round-1]];
+  return {home:entries[0],selected,tags,contract,version:target.version,build:target.build,current(){
+    const now=accountSequence(service,environment,names,round,device,appId);
+    if(now.contract!==contract||now.home.login.user!==entries[0].login.user||now.selected.login.user!==selected.login.user)invalid();
+    return now;
+  }};
+}
+
+const manifestFile=project=>join(project,'testlab.environments.json');
+const manifestFlags=constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+function manifestBuffer(info,before) {
+  if (!info.isFile() || info.size > 65536) throw Error('环境清单必须是 64 KiB 以内的普通文件');
+  // Windows lacks O_NOFOLLOW. Compare the opened handle with the entry
+  // inspected before opening it, and never accept a symbolic link.
+  if (before && (!before.isFile() || before.dev!==info.dev || before.ino!==info.ino))
+    throw Error('环境清单已发生变化');
+  return Buffer.alloc(info.size + 1);
+}
+function parseManifest(bytes,offset,binding) {
+  if (offset !== bytes.length-1) throw Error('环境清单已发生变化');
+  const config=bytes.subarray(0,offset);
+  if (binding && createHash('sha256').update(config).digest('hex') !== binding) throw Error('审批后环境配置已变化');
+  return JSON.parse(config);
+}
+
+// Guard decisions are synchronous. Use the same bounded descriptor read as
+// the async API without yielding between the identity check and reservation.
+function readEnvironmentsSync(project) {
+  const path=manifestFile(project);
+  const before=constants.O_NOFOLLOW?undefined:lstatSync(path);
+  const file=openSync(path,manifestFlags);
+  try {
+    const bytes=manifestBuffer(fstatSync(file),before);
+    let offset=0;
+    while (offset<bytes.length) {
+      const n=readSync(file,bytes,offset,bytes.length-offset,offset);
+      if (!n) break;
+      offset+=n;
+    }
+    return parseManifest(bytes,offset);
+  } finally { closeSync(file); }
+}
 
 export async function readEnvironments(project,binding) {
-  const file = await open(join(project, 'testlab.environments.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let config;
+  const path=manifestFile(project);
+  const before=constants.O_NOFOLLOW?undefined:await lstat(path);
+  const file = await open(path,manifestFlags);
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size > 65536) throw Error('环境清单必须是 64 KiB 以内的普通文件');
-    const bytes = Buffer.alloc(info.size + 1);
+    const bytes=manifestBuffer(await file.stat(),before);
     let offset = 0;
     while (offset < bytes.length) {
       const {bytesRead} = await file.read(bytes, offset, bytes.length - offset, offset);
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    if (offset !== info.size) throw Error('环境清单已发生变化');
-    config = bytes.subarray(0, offset);
+    return parseManifest(bytes,offset,binding);
   } finally { await file.close(); }
-  if (binding && createHash('sha256').update(config).digest('hex') !== binding) throw Error('审批后环境配置已变化');
-  return JSON.parse(config);
 }
 
 export async function environmentSummary(project,service) {
@@ -123,15 +171,21 @@ export async function environmentSummary(project,service) {
   } catch(e) {return {state:e.code==='ENOENT'?'missing':'invalid',names:[]};}
 }
 
-export async function httpRequest(project, {environment, path, method = 'GET',body,authenticated=false,account:alias}, binding,account) {
-  if (!['GET', 'HEAD','POST','PUT','PATCH','DELETE'].includes(method)) throw Error('请求方法无效');
-  const entries=await readEnvironments(project,binding);
-  if (!Object.hasOwn(entries, environment)) throw Error('环境未配置');
-  const base = new URL(entries[environment].baseURL);
+function environmentURL(baseURL,path){
+  const base = new URL(baseURL);
   if (!['https:', 'http:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw Error('无效的环境地址');
   if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\\x00-\x1f#]/.test(path)) throw Error('请提供环境内的接口路径');
   const url = new URL(base.pathname.replace(/\/$/, '') + path, base.origin);
   if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/$/, '') + '/')) throw Error('接口超出环境范围');
+  return url;
+}
+
+export async function httpRequest(project, {environment, path, method = 'GET',body,authenticated=false,account:alias}, binding,account,guard) {
+  if (!['GET', 'HEAD','POST','PUT','PATCH','DELETE'].includes(method)) throw Error('请求方法无效');
+  const entries=await readEnvironments(project,binding);
+  if (!Object.hasOwn(entries, environment)) throw Error('环境未配置');
+  const base = new URL(entries[environment].baseURL);
+  const url=environmentURL(base,path);
   const headers={};
   if(alias!==undefined&&(!validAlias(alias)||authenticated!==true))throw Error('AUTH_REQUIRED · 指定账号时请启用认证');
   if(authenticated) {
@@ -144,7 +198,10 @@ export async function httpRequest(project, {environment, path, method = 'GET',bo
     if(['GET','HEAD'].includes(method)||Buffer.byteLength(payload)>32768)throw Error('请求体不适用或超过 32 KiB');
     headers['content-type']='application/json';
   }
-  const response = await fetch(url, {method,headers,body:payload,redirect:'manual', signal:AbortSignal.timeout(10000)});
+  if(guard?.id)headers['Idempotency-Key']=guard.id;
+  if(guard&&!guard.id)headers['Cache-Control']='no-cache';
+  guard?.beforeSend();
+  const response = await fetch(url, {method,headers,body:payload,redirect:'manual', signal:AbortSignal.timeout(guard?7000:10000)});
   const chunks=[]; let size=0,truncated=false;
   for await (const chunk of response.body ?? []) {
     const left=65536-size; chunks.push(chunk.subarray(0,left));size+=Math.min(chunk.length,left);

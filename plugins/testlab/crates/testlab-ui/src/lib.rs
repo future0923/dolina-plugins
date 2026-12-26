@@ -39,6 +39,7 @@ mod report_menu;
 #[cfg(test)]
 mod contract_tests;
 mod declaration;
+mod definition;
 mod explore_card;
 mod project_card;
 mod replay;
@@ -161,6 +162,9 @@ impl Target {
             if let Ok(Some(data)) = result
                 && let Ok(mut report) = serde_json::from_value::<Report>(data)
                 && report.run.run_id == id
+                // The shared progress feed is bounded. Fetch the metadata-only
+                // card projection if its history or gallery would be incomplete.
+                && !report.cases.iter().any(|c| c.step_count > c.trace.len() || c.frame_count > c.frames.len())
                 && report.run.ended_at.is_none()
                 && matches!(
                     report.run.state.as_str(),
@@ -683,6 +687,12 @@ struct Run {
 }
 #[derive(Deserialize)]
 struct Report {
+    #[serde(default, rename = "stepPlansByProject")]
+    step_plans_by_project: HashMap<String, Vec<PlannedStep>>,
+    #[serde(default, rename = "stepPlanKindsByProject")]
+    step_plan_kinds_by_project: HashMap<String, String>,
+    #[serde(default, rename = "projectStates")]
+    project_states: HashMap<String, String>,
     #[serde(default)]
     history: Vec<Run>,
     retention: Option<u32>,
@@ -733,7 +743,22 @@ struct Summary {
     total: usize,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlannedStep {
+    title: String,
+    state: StepState,
+    step_id: Option<String>,
+}
+#[derive(Default, Deserialize)]
 struct Case {
+    #[serde(rename = "stepPlanKind")]
+    step_plan_kind: Option<String>,
+    #[serde(rename = "stepPlan", default)]
+    step_plan: Vec<PlannedStep>,
+    #[serde(rename = "frameCount", default)]
+    frame_count: usize,
+    #[serde(rename = "deviceKind")]
+    device_kind: Option<String>,
     #[serde(rename = "stepStates", default)]
     step_states: Vec<StepState>,
     #[serde(rename = "plannedSteps", default)]
@@ -759,7 +784,7 @@ struct Case {
     result: Option<String>,
     attempts: Vec<Attempt>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Attempt {
     #[serde(default)]
     artifacts: Vec<artifacts::Artifact>,
@@ -802,6 +827,14 @@ impl Attempt {
 
     fn initial_step(&self) -> Option<usize> {
         self.failed_step()
+            .or_else(|| {
+                self.steps.iter().rposition(|s| {
+                    self.duration_ms.is_none()
+                        && s.at_ms.is_some()
+                        && s.business()
+                        && s.state(true) == StepState::Running
+                })
+            })
             .or_else(|| self.steps.iter().position(Step::business))
             .or_else(|| self.steps.iter().position(Step::in_tree))
     }
@@ -838,9 +871,10 @@ impl StepState {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Step {
+    at_ms: Option<u64>,
     #[serde(default)]
     skipped: bool,
     #[serde(default)]
@@ -874,6 +908,13 @@ impl Step {
     // Standalone Playwright attachments have a transport-generated title.
     // Keep the recorded title and step ID intact for matching and replay.
     fn label(&self) -> &str {
+        if let Some(question) = self.title.strip_prefix("人工操作 · ") {
+            return if question.starts_with("请在设备上登录测试账号") {
+                "等待登录测试账号"
+            } else {
+                question
+            };
+        }
         if self.category.as_deref() == Some("test.attach") {
             for record in &self.evidence {
                 if let Some(label) = record.data["label"]
@@ -947,10 +988,9 @@ pub(crate) struct Page {
     tab: usize,
     loaded: bool,
     tab_focus: Vec<FocusHandle>,
+    definition: Option<definition::Definition>,
     catalog_query: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
-    catalog_selection: HashMap<String, String>,
-    catalog_focus: Option<FocusHandle>,
-    catalog_cursor: Rc<Cell<Option<usize>>>,
+    catalog_selection: HashMap<String, Vec<String>>,
     project_anchor: ScrollHandle,
     team: Option<Arc<team::Status>>,
     team_focus: Option<FocusHandle>,
@@ -989,6 +1029,7 @@ pub(crate) struct Page {
     tree_folds: HashMap<String, evidence::TreeFold>,
     step_focus: Option<FocusHandle>,
     report_scroll: ScrollHandle,
+    tree_scroll: ScrollHandle,
     evidence_anchor: Option<gpui_kit::ScrollAnchor>,
     evidence_heading: Option<FocusHandle>,
     compare_focus: Option<FocusHandle>,
@@ -1027,7 +1068,6 @@ impl Page {
             evidence_focus: (0..4).map(|_| cx.focus_handle()).collect(),
             tab: 4,
             tab_focus: (0..5).map(|_| cx.focus_handle()).collect(),
-            catalog_focus: Some(cx.focus_handle()),
             ..Default::default()
         }
     }
@@ -1079,6 +1119,7 @@ enum Select {
     Source(uuid::Uuid),
     Agent,
     RunMenu,
+    Definition(String),
     Launch(String),
     Devices,
     DeviceAction(String, String, String),
@@ -1127,6 +1168,7 @@ fn trigger(
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
     let deleting = matches!(choice, Select::DiagnosisConfirm(Some(_)));
+    let case_title = matches!(choice, Select::Definition(_));
     let retry = matches!(choice, Select::Reload);
     let key = choice.clone();
     element
@@ -1135,7 +1177,9 @@ fn trigger(
         .tab_index(0)
         .cursor_pointer()
         .hover(move |el| {
-            if deleting {
+            if case_title {
+                el
+            } else if deleting {
                 el.text_color(color(theme::RED))
             } else if retry {
                 el.bg(color(theme::RAISED_2)).border_color(color(0x3a3a40))
@@ -1520,6 +1564,7 @@ impl Dashboard {
                         }
                     }
                     Ok(Loaded::Report(report)) => {
+                        state.definition = None;
                         let platform = state.initial_platform.take();
                         let case = report
                             .cases
@@ -1554,6 +1599,7 @@ impl Dashboard {
                         }
                         state.report = Some(Arc::from(report));
                         if !same {
+                            state.tree_scroll = ScrollHandle::new();
                             if let Some(query) = &state.http_query {
                                 query.update(cx, |input, cx| input.set_value("", window, cx));
                             }
@@ -1801,20 +1847,14 @@ impl Dashboard {
                 self.fleet_select(action, platform, id, window, cx)
             }
             Select::RunMenu => self.test_run_menu(window, cx),
+            Select::Definition(key) => {
+                state.open_definition(key, &page.target.source.platforms);
+                window.focus(&self.plugin_surface.focus, cx);
+            }
             Select::Launch(key) => {
-                let Some(args) = state.catalog_args(&key) else {
-                    return;
-                };
-                let notice = state.launch_notice(&key, &page.target.source.platforms);
-                let target = page.target.clone();
-                self.start_desktop_tests(
-                    &target,
-                    target.source.start.clone(),
-                    args,
-                    Some(notice),
-                    window,
-                    cx,
-                );
+                if !state.starting {
+                    dashboard::launch_dialog(state, &page.target, &key, window, cx);
+                }
             }
             Select::ClearExperience(id) => self.confirm_experience(id, window, cx),
             Select::Tab(tab) => {
@@ -1835,6 +1875,10 @@ impl Dashboard {
             Select::Reload => {
                 let run = state.requested.clone();
                 self.load_test_reports(run, window, cx);
+            }
+            Select::Back if state.definition.is_some() => {
+                state.definition = None;
+                window.focus(&self.plugin_surface.focus, cx);
             }
             Select::Back => {
                 state.comparing = None;
@@ -1914,7 +1958,8 @@ impl Dashboard {
             Select::OpenSource => {
                 if let (Some(root), Some(case)) = (
                     page.project.clone(),
-                    state.report.as_ref().and_then(|r| r.cases.get(state.case)),
+                    state.definition.as_ref().and_then(|d| d.cases.get(state.case))
+                        .or_else(|| state.report.as_ref().and_then(|r| r.cases.get(state.case))),
                 ) {
                     open_code(
                         CodeFile::Project {
@@ -1955,6 +2000,11 @@ impl Dashboard {
             }
             Select::Artifact(id) => self.read_test_artifact(id, window, cx),
             Select::Zoom => artifacts::zoom(&page.target, state, window, cx),
+            Select::Ask if state.definition.is_some() => {
+                if let Some(draft) = state.definition.as_ref().and_then(|d| d.draft(state)) {
+                    page.target.navigate(draft, window, cx);
+                }
+            }
             Select::Ask if state.comparison_steps.is_some() => self.ask_comparison(window, cx),
             Select::Ask => {
                 let target = &page.target;
@@ -2179,9 +2229,10 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scroll = state.definition.as_ref().map_or(&state.report_scroll, |d| &d.scroll);
         let gutter = page_gutter(
-            state.report.is_some(),
-            state.report_scroll.max_offset().y > px(0.),
+            state.report.is_some() || state.definition.is_some(),
+            scroll.max_offset().y > px(0.),
         );
         let padding = if width < 600. { 20. } else { 40. };
         let inner = page_inner_width(width, gutter, padding);
@@ -2197,8 +2248,16 @@ impl Dashboard {
             .error
             .as_deref()
             .is_some_and(|e| e.contains("请先登录 Test Lab"));
-        if !locked && (state.loaded || !state.loading || !state.reconnecting.is_empty()) {
-            body = body.child(dashboard::header(self, page, state, width, cx));
+        // A direct run link skips the overview, so `loaded` can stay false
+        // for the entire report. Keep the header mounted between polls.
+        if !locked
+            && state.definition.is_none()
+            && (state.report.is_some()
+                || state.loaded
+                || !state.loading
+                || !state.reconnecting.is_empty())
+        {
+            body = body.child(dashboard::header(self, page, state, inner, cx));
         }
         if locked {
             let message = match state.team.as_ref().filter(|t| t.bound()) {
@@ -2233,6 +2292,10 @@ impl Dashboard {
                         .into_any_element(),
                 ),
             ));
+        } else if let Some(definition) = &state.definition {
+            body = body
+                .child(definition.breadcrumb(self.project_title(&page.target.project), cx))
+                .child(evidence::split(state, inner, window, cx));
         } else if let Some(error) = state
             .error
             .as_ref()
@@ -2282,7 +2345,7 @@ impl Dashboard {
         }
         div()
             .id("native-test-reports")
-            .track_scroll(&state.report_scroll)
+            .track_scroll(scroll)
             .test_support()
             .key_context("DolinaPluginPage")
             .flex_1()
@@ -2508,7 +2571,12 @@ fn report_view(
         } else {
             &r.platforms
         };
-        let mut lanes: Vec<_> = platforms.iter().collect();
+        let planned = report.planned_lanes();
+        let mut lanes: Vec<_> = platforms
+            .iter()
+            .filter(|p| !planned.contains_key(&p.name))
+            .chain(planned.values())
+            .collect();
         lanes.sort_by_key(|lane| dashboard::platform_rank(&report.platforms, &lane.name));
         for lane in lanes {
             let mut bar = h_flex().flex_1().min_w_0().gap(px(3.));
@@ -2516,7 +2584,11 @@ fn report_view(
                 let segment = div()
                     .h(px(8.))
                     .rounded(px(2.))
-                    .bg(color(self::status(result).1));
+                    .bg(color(if result == "not_run" {
+                        theme::RAISED_2
+                    } else {
+                        self::status(result).1
+                    }));
                 let segment = if cx.reduce_motion() {
                     segment.w_full().into_any_element()
                 } else {
@@ -2721,7 +2793,7 @@ fn report_view(
                 }),
         )
         .child(header)
-        .child(evidence::split(page, report, width, window, cx))
+        .child(evidence::split(page, width, window, cx))
         .children(report.errors.iter().map(|e| detail(plain_error(e))))
         .into_any_element()
 }
@@ -2812,6 +2884,53 @@ fn open_code(file: CodeFile, window: &mut Window, cx: &mut App) {
 }
 
 impl Report {
+    // Keep the overall ring in cases. Replace only a platform's bar when
+    // its entire plan is known, never mix steps and cases in one count.
+    fn planned_lanes(&self) -> HashMap<String, dashboard::Platform> {
+        let mut lanes = HashMap::new();
+        let mut add = |project: &str, steps: &[PlannedStep]| {
+            if steps.is_empty() {
+                return;
+            }
+            lanes.insert(
+                project.to_owned(),
+                dashboard::Platform {
+                    name: project.to_owned(),
+                    total: steps.len(),
+                    passed: steps
+                        .iter()
+                        .filter(|s| s.state == StepState::Passed)
+                        .count(),
+                    failed: steps
+                        .iter()
+                        .filter(|s| s.state == StepState::Failed)
+                        .count(),
+                    results: steps.iter().map(|s| s.state.phase().to_owned()).collect(),
+                },
+            );
+        };
+        for (project, steps) in &self.step_plans_by_project {
+            add(project, steps);
+        }
+        let mut counts = HashMap::new();
+        for c in &self.cases {
+            *counts.entry(&c.project).or_insert(0) += 1;
+        }
+        for c in &self.cases {
+            if counts[&c.project] == 1
+                && self
+                    .planned_by_project
+                    .get(&c.project)
+                    .copied()
+                    .unwrap_or(1)
+                    <= 1
+            {
+                add(&c.project, &c.step_plan);
+            }
+        }
+        lanes
+    }
+
     // A run opened directly from the Run button is newer than the dashboard
     // snapshot. Derive its lanes once from the same report, without another
     // device enumeration or a full workspace refresh.

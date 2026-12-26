@@ -1,4 +1,5 @@
 use super::*;
+mod operations;
 use dolina_gpui::plugin_progress::Progress;
 use dolina_gpui::surface::{CallState, CardDisplay, ToolCall};
 use gpui_kit::base::Disableable as _;
@@ -29,18 +30,53 @@ fn terminal(call: ToolCall<'_>, id: &str) -> bool {
     if call.state != CallState::Done || call.args["runId"] != id {
         return false;
     }
-    let Some(data) = payload(call.output) else {
-        return false;
-    };
-    if data["runId"].as_str().is_some_and(|other| other != id) {
-        return false;
+    // Reports may contain thousands of events. Skip them in the deserializer,
+    // including for structured MCP replies. Keep the existing text-envelope
+    // fallback, whose first text block can itself contain a complete reply.
+    #[derive(Deserialize)]
+    struct Run {
+        state: Option<String>,
     }
-    matches!(
-        data["state"]
-            .as_str()
-            .or_else(|| data["run"]["state"].as_str()),
-        Some("passed" | "failed" | "error" | "cancelled" | "interrupted")
-    )
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        run_id: Option<String>,
+        state: Option<String>,
+        run: Option<Run>,
+        is_error: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        run_id: Option<String>,
+        state: Option<String>,
+        run: Option<Run>,
+        is_error: Option<bool>,
+        structured_content: Option<Header>,
+        content: Option<serde::de::IgnoredAny>,
+    }
+    let finished = |run: Option<&str>, state: Option<&str>| {
+        run.is_none_or(|other| other == id)
+            && matches!(state, Some("passed" | "failed" | "error" | "cancelled" | "interrupted"))
+    };
+    if let Ok(reply) = serde_json::from_str::<Reply>(call.output) {
+        if reply.is_error == Some(true) {
+            return false;
+        }
+        if let Some(header) = reply.structured_content {
+            return header.is_error != Some(true)
+                && finished(header.run_id.as_deref(), header.state.or_else(|| header.run?.state).as_deref());
+        }
+        if reply.content.is_none() {
+            return finished(reply.run_id.as_deref(), reply.state.or_else(|| reply.run?.state).as_deref());
+        }
+    }
+    payload(call.output).is_some_and(|data| {
+        data["isError"] != true && finished(
+            data["runId"].as_str(),
+            data["state"].as_str().or_else(|| data["run"]["state"].as_str()),
+        )
+    })
 }
 /// Only fold progress into a successful receipt for this exact run. The host
 /// restricts previous calls to the same project, service and conversation turn.
@@ -54,6 +90,9 @@ pub(super) fn card_policy<'a>(
     let declared = |field: &str, method: &str| decl[field].as_str() == Some(method);
     let starts = |method: &str| declared("start", method) || declared("retry", method);
     if call.state == CallState::Done {
+        if declared("inspect", call.method) && project_card::can_collapse(call.output) {
+            return CardDisplay::Inline;
+        }
         if declared("inspect", call.method) || declared("explore", call.method) {
             return CardDisplay::Append;
         }
@@ -73,7 +112,7 @@ pub(super) fn card_policy<'a>(
                     |p: ToolCall| declared("status", p.method) || declared("report", p.method);
                 let mut done = false;
                 for next in following {
-                    if finished(next) && terminal(next, &id) {
+                    if !done && finished(next) && terminal(next, &id) {
                         done = true
                     }
                     if done
@@ -84,19 +123,22 @@ pub(super) fn card_policy<'a>(
                     }
                 }
                 let mut history = vec![id.clone()];
-                let mut completed = HashSet::new();
+                // previous is newest first. Only inspect reports between a
+                // matching start and this receipt, never unrelated runs.
+                let mut reports: HashMap<&str, Vec<ToolCall>> = HashMap::new();
                 for prior in previous {
                     if finished(prior)
                         && let Some(run) = prior.args["runId"].as_str()
-                        && terminal(prior, run)
                     {
-                        completed.insert(run);
+                        reports.entry(run).or_default().push(prior);
                     }
                     if starts(prior.method)
                         && let Some((run, key)) = debug_call(prior)
                         && key == series
-                        && completed.contains(run.as_str())
                         && !history.contains(&run)
+                        && reports.get(run.as_str()).is_some_and(|calls| {
+                            calls.iter().any(|call| terminal(*call, &run))
+                        })
                     {
                         history.push(run);
                     }
@@ -247,7 +289,7 @@ pub(super) fn recent<T: Render + 'static>(
                     cx.background_executor().timer(ttl).await;
                     let Some(view) = card.upgrade() else { break };
                     if clock.get().elapsed() >= ttl {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             cx.global::<Recent<T>>()
                                 .0
                                 .borrow_mut()
@@ -303,6 +345,8 @@ pub(crate) fn conversation_card(
         let mut card = RunCard {
             history,
             disclosure: Default::default(),
+            operations: Default::default(),
+            narrow: false,
             target,
             online: false,
             id,
@@ -324,6 +368,7 @@ pub(crate) fn conversation_card(
             if own || sibling {
                 if own {
                     card.report = None;
+                    card.operations = Default::default();
                 }
                 card.refresh(w, cx);
                 cx.notify();
@@ -336,7 +381,9 @@ pub(crate) fn conversation_card(
 }
 struct RunCard {
     history: Vec<String>,
-    disclosure: replay::Disclosure,
+    disclosure: operations::Disclosure,
+    operations: operations::Operations,
+    narrow: bool,
     target: Target,
     online: bool,
     id: String,
@@ -390,6 +437,7 @@ impl RunCard {
                                 }
                             }
                             s.online = true;
+                            s.update_operations(&report);
                             s.report = Some(report);
                             s.error = None;
                         }
@@ -683,21 +731,81 @@ impl RunCard {
 // A retry replaces its previous attempt. Earlier attempts remain in the report.
 #[derive(Default)]
 struct LaneSteps {
+    checks: bool,
     cells: Vec<StepState>,
+    links: Vec<(String, Option<String>)>,
     started: usize,
     current: Option<usize>,
     total_known: bool,
 }
 
 impl LaneSteps {
+    fn for_project(
+        report: &Report,
+        project: &str,
+        cases: &[&Case],
+        live: bool,
+        planned: usize,
+    ) -> Self {
+        if cases.is_empty()
+            && let Some(plan) = report.step_plans_by_project.get(project)
+        {
+            return Self {
+                checks: report
+                    .step_plan_kinds_by_project
+                    .get(project)
+                    .is_some_and(|k| k == "checks"),
+                total_known: !plan.is_empty(),
+                cells: vec![StepState::Pending; plan.len()],
+                links: plan.iter().map(|p| (p.title.clone(), None)).collect(),
+                ..Default::default()
+            };
+        }
+        Self::collect(cases, live, planned)
+    }
+
     fn collect(cases: &[&Case], running: bool, planned_cases: usize) -> Self {
         let mut lane = Self {
+            checks: !cases.is_empty()
+                && cases
+                    .iter()
+                    .all(|c| c.step_plan_kind.as_deref() == Some("checks")),
             total_known: !cases.is_empty() && cases.len() == planned_cases,
             ..Default::default()
         };
         for case in cases {
             let live = running && case.result.is_none();
             let offset = lane.cells.len();
+            let steps = if case.trace.is_empty() {
+                case.attempts
+                    .last()
+                    .map(|a| a.steps.iter().filter(|s| s.in_tree()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            } else {
+                case.trace.iter().collect()
+            };
+            if !case.step_plan.is_empty() {
+                let ids: HashMap<_, _> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.step_id.as_str(), operations::row_key(case, s, i + 1)))
+                    .collect();
+                for plan in &case.step_plan {
+                    let state = plan.state.settled(live);
+                    if plan.step_id.is_some() || state != StepState::Pending {
+                        lane.started = lane.cells.len() + 1;
+                    }
+                    if state == StepState::Running {
+                        lane.current = Some(lane.cells.len() + 1);
+                    }
+                    lane.cells.push(state);
+                    lane.links.push((
+                        plan.title.clone(),
+                        plan.step_id.as_deref().and_then(|id| ids.get(id)).cloned(),
+                    ));
+                }
+                continue;
+            }
             if !case.step_states.is_empty() {
                 lane.cells
                     .extend(case.step_states.iter().map(|s| s.settled(live)));
@@ -717,6 +825,15 @@ impl LaneSteps {
             }
             let seen = lane.cells.len() - offset;
             lane.started += seen;
+            let missing = seen.saturating_sub(steps.len());
+            lane.links.resize(offset + missing, Default::default());
+            lane.links
+                .extend(steps.iter().take(seen).enumerate().map(|(i, s)| {
+                    (
+                        s.label().into(),
+                        Some(operations::row_key(case, s, i + 1 + missing)),
+                    )
+                }));
             if live && lane.current.is_none() {
                 lane.current = lane.cells[offset..]
                     .iter()
@@ -728,7 +845,9 @@ impl LaneSteps {
             if case.planned_steps >= seen && (1..=10000).contains(&case.planned_steps) {
                 lane.cells
                     .resize(offset + case.planned_steps, StepState::Pending);
-            } else if case.result.is_none() || case.planned_steps > 0 {
+                lane.links
+                    .resize(offset + case.planned_steps, Default::default());
+            } else {
                 lane.total_known = false;
             }
         }
@@ -737,7 +856,16 @@ impl LaneSteps {
 
     fn counter(&self) -> String {
         let step = self.current.unwrap_or(self.started);
-        if self.total_known {
+        if self.checks && self.total_known {
+            let done = self
+                .cells
+                .iter()
+                .filter(|s| matches!(s, StepState::Passed | StepState::Failed))
+                .count();
+            format!("核对 {done}/{} 项", self.cells.len())
+        } else if self.total_known && step == 0 {
+            format!("共 {} 步", self.cells.len())
+        } else if self.total_known {
             format!("第 {step} / {} 步", self.cells.len())
         } else {
             format!("第 {step} 步")
@@ -750,75 +878,14 @@ fn step_ink(state: StepState) -> gpui_kit::Hsla {
         StepState::Passed => theme::GREEN,
         StepState::Failed => theme::RED,
         StepState::Running => theme::ACCENT,
-        StepState::Pending | StepState::Skipped => theme::TRACK,
+        StepState::Pending | StepState::Skipped => theme::Tone::new(0xd4d5db, 0xe5e5e9),
     })
-}
-
-// A long history must paint in one frame on re-entry, without replaying
-// the SDK case strip's staggered entrance for every recorded step.
-fn step_strip(id: String, cells: Vec<StepState>, w: &mut Window, cx: &mut App) -> impl IntoElement {
-    let memory = w.use_keyed_state(id, cx, |_, _| {
-        (
-            Vec::<StepState>::new(),
-            Vec::<StepState>::new(),
-            Instant::now(),
-        )
-    });
-    if memory.read(cx).0 != cells {
-        memory.update(cx, |(current, previous, changed), _| {
-            *previous = std::mem::replace(current, cells);
-            *changed = Instant::now();
-        });
-    }
-    gpui_kit::canvas(
-        |_, _, _| {},
-        move |bounds, _, w, cx| {
-            if !w.content_mask().bounds.intersects(&bounds) {
-                return;
-            }
-            let (states, previous, changed) = memory.read(cx);
-            let count = states.len() as f32;
-            if count == 0. || bounds.size.width <= px(0.) {
-                return;
-            }
-            let available = f32::from(bounds.size.width);
-            let gap = 3f32.min(available / count * 0.45);
-            let width = (available - (count - 1.) * gap) / count;
-            let age = changed.elapsed().as_secs_f32();
-            let fade = !cx.reduce_motion() && !previous.is_empty() && age < 0.3;
-            let mut animate = fade;
-            for (index, &state) in states.iter().enumerate() {
-                let mut ink = step_ink(state);
-                if fade
-                    && let Some(&old) = previous.get(index)
-                    && old != state
-                {
-                    ink = step_ink(old)
-                        .blend(ink.opacity(theme::ease(age / 0.3, [0.25, 0.1, 0.25, 1.])));
-                }
-                if state == StepState::Running && !cx.reduce_motion() {
-                    let cycle = 1. - (age.fract() * 2. - 1.).abs();
-                    ink = ink.opacity(1. - 0.6 * theme::ease(cycle, [0.42, 0., 0.58, 1.]));
-                    animate = true;
-                }
-                let mut cell = bounds;
-                cell.origin.x += px(index as f32 * (width + gap));
-                cell.size.width = px(width);
-                w.paint_quad(gpui_kit::fill(cell, ink).corner_radii(px(2.)));
-            }
-            if animate {
-                w.request_animation_frame();
-            }
-        },
-    )
-    .w_full()
-    .h(px(8.))
-    .flex_none()
 }
 
 impl Render for RunCard {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.compact;
+        let narrow = self.narrow;
         let r = self.report.as_ref();
         let state = r.map_or("", |r| r.run.state.as_str());
         let state = if (self.pending || self.confirm_cancel)
@@ -870,6 +937,7 @@ impl Render for RunCard {
                                 .map(|c| c.title.clone())
                                 .or_else(|| (!r.run.title.is_empty()).then(|| r.run.title.clone()))
                         })
+                        .map(|title| format!("运行 {} · {title}", &self.id[..8]))
                         .unwrap_or_else(|| format!("运行 {}", &self.id[..8])),
                     ),
             );
@@ -956,6 +1024,7 @@ impl Render for RunCard {
                 }
                 _ => {}
             }
+            body = body.children(self.log_header(busy, cx));
             let names = &r.run.projects;
             let mut groups: Vec<_> = groups.into_iter().collect();
             groups.sort_by_key(|(name, _)| {
@@ -963,8 +1032,9 @@ impl Render for RunCard {
             });
             for (row, (name, cases)) in groups
                 .into_iter()
-                .filter(|(_, cases)| {
-                    !matches!(state, "queued" | "building")
+                .filter(|(project, cases)| {
+                    (!matches!(state, "queued" | "building")
+                        || r.step_plans_by_project.contains_key(*project))
                         && (state != "error" || !cases.is_empty())
                 })
                 .enumerate()
@@ -989,56 +1059,34 @@ impl Render for RunCard {
                     .find(|c| c.result.is_none())
                     .or_else(|| cases.iter().find(|c| c.result.as_deref() == Some("failed")))
                     .or_else(|| cases.last());
-                let steps = LaneSteps::collect(&cases, state == "running", planned);
+                let released = r.project_states.get(name).map(String::as_str);
+                let steps = LaneSteps::for_project(
+                    r,
+                    name,
+                    &cases,
+                    state == "running" && released.is_none(),
+                    planned,
+                );
                 let step_count = steps.started;
-                let active_failed = active.is_some_and(|c| c.result.as_deref() == Some("failed"));
-                let selected = active.and_then(|c| c.attempts.last()).and_then(|a| {
-                    if active_failed {
-                        a.failed_step()
-                            .map(|n| (a.displayed_step_number(n), a.steps[n].label()))
-                    } else {
-                        a.steps
-                            .iter()
-                            .rev()
-                            .find(|s| s.business())
-                            .map(|s| (step_count, s.label()))
-                    }
-                });
-                let label = match (active, selected) {
-                    (Some(_), Some((n, step))) if active_failed => format!("第 {n} 步 · {step}"),
-                    (Some(c), _) if c.result.is_none() => selected
-                        .map(|(_, s)| s)
-                        .or(c.last_step.as_deref())
-                        .unwrap_or(&c.title)
-                        .to_owned(),
-                    _ if step_count > 0
-                        && passed == planned
-                        && steps.cells.iter().all(|s| *s == StepState::Passed) =>
-                    {
-                        format!("{step_count} 步全部通过")
-                    }
-                    _ if failed > 0 => format!("{failed} 项失败"),
-                    _ if planned == 0 || cases.is_empty() => "未开始".into(),
-                    _ => format!("{passed}/{planned} 项通过"),
-                };
-
-                let count = if busy && step_count > 0 && active.is_some_and(|c| c.result.is_none())
-                {
+                let count = if let Some("blocked") = released {
+                    status("blocked").0.into()
+                } else if steps.total_known || step_count > 0 {
                     steps.counter()
                 } else {
-                    let ms = cases
-                        .iter()
-                        .flat_map(|c| &c.attempts)
-                        .filter_map(|a| a.duration_ms)
-                        .sum::<u64>();
-                    if ms == 0 {
-                        String::new()
-                    } else {
-                        dashboard::elapsed(ms as i64)
-                    }
+                    active.and_then(|c| c.last_step.clone()).unwrap_or_else(|| {
+                        if failed > 0 {
+                            "失败".into()
+                        } else if passed > 0 {
+                            format!("{passed}/{planned} 项通过")
+                        } else {
+                            "未开始".into()
+                        }
+                    })
                 };
                 let platform = name.to_owned();
-                let phase = if busy && active.is_some_and(|c| c.result.is_none()) {
+                let phase = if let Some(released) = released {
+                    released
+                } else if busy && active.is_some_and(|c| c.result.is_none()) {
                     "running"
                 } else if failed > 0 {
                     "failed"
@@ -1062,85 +1110,56 @@ impl Render for RunCard {
                 let key = open.clone();
                 let os = dashboard::platform_label(&r.platforms, name);
                 let line = h_flex()
-                    .w_full()
+                    .id(("tl-lane", row))
+                    .test_support()
+                    .flex_1()
                     .min_w_0()
-                    .gap(px(9.))
+                    .min_h(px(26.))
+                    .gap(px(if narrow { 6. } else { 10. }))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(format!("{os} · 查看报告"))
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .hover(|el| el.bg(color(theme::HOVER)))
+                    .focus_visible(|b| b.border_1().border_color(color(theme::ACCENT_TEXT)))
                     .child(header_glyph(phase))
                     .child(
-                        detail(os.clone())
-                            .w(px(if compact { 58. } else { 68. }))
+                        detail(os)
                             .flex_none()
-                            .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme::TEXT)),
                     )
-                    .child(if compact {
-                        div().flex_1().into_any_element()
-                    } else {
-                        detail(label.clone())
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_color(color(theme::TEXT_2))
-                            .into_any_element()
-                    })
+                    .child(detail(self.model(name)).flex_1().min_w_0().truncate())
                     .child(detail(count).flex_none())
-                    .when(phase != "running", |line| {
-                        line.child(
-                            Icon::new(Lucide::ChevronRight)
-                                .size(px(13.))
-                                .text_color(color(theme::FAINT)),
-                        )
-                    });
+                    .on_click(cx.listener(move |s, _, w, cx| open(s, w, cx)))
+                    .on_key_down(cx.listener(move |s, e: &gpui_kit::KeyDownEvent, w, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            key(s, w, cx);
+                        }
+                    }));
                 body = body.child(
                     v_flex()
-                        .id(("tl-lane", row))
-                        .test_support()
-                        .min_w_0()
                         .w_full()
-                        .min_h(px(36.))
-                        .gap(px(9.))
-                        .px(px(4.))
-                        .py(px(7.))
-                        .rounded(px(7.))
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .aria_label(format!("{os} · 查看报告"))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(color(theme::RAISED_2)))
-                        .child(if compact {
-                            v_flex()
+                        .min_w_0()
+                        .pt(px(9.))
+                        .when(row > 0, |b| {
+                            b.border_t_1().border_color(color(theme::LINE_SOFT))
+                        })
+                        .child(
+                            h_flex()
                                 .min_w_0()
-                                .gap(px(3.))
+                                .gap(px(10.))
                                 .child(line)
-                                .child(
-                                    detail(label)
-                                        .ml(px(24.))
-                                        .truncate()
-                                        .text_color(color(theme::TEXT_2)),
-                                )
-                                .into_any_element()
-                        } else {
-                            line.into_any_element()
-                        })
-                        .when(!steps.cells.is_empty(), |el| {
-                            el.child(step_strip(
-                                format!("tl-steps-{}-{name}", self.id),
-                                steps.cells,
-                                w,
-                                cx,
-                            ))
-                        })
-                        .on_click(cx.listener(move |s, _, w, cx| open(s, w, cx)))
-                        .on_key_down(cx.listener(move |s, e: &gpui_kit::KeyDownEvent, w, cx| {
-                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                cx.stop_propagation();
-                                key(s, w, cx);
-                            }
-                        })),
+                                .children(self.lane_shots(name, cx)),
+                        )
+                        .children(self.lights(name, &steps, cx))
+                        .children(self.preview(name, cx)),
                 );
             }
+            body = body.children(self.log_body(w, cx));
             if state == "failed"
                 && let Some(case) = r
                     .cases
@@ -1381,11 +1400,13 @@ impl Render for RunCard {
             .on_children_prepainted(move |children, w, _| {
                 if let Some(head) = children.first() {
                     let next = head.size.width <= px(620.);
-                    if next != compact {
+                    let small = head.size.width <= px(480.);
+                    if next != compact || small != narrow {
                         let owner = owner.clone();
                         w.on_next_frame(move |_, cx| {
                             let _ = owner.update(cx, |card, cx| {
-                                if card.compact != next {
+                                if card.compact != next || card.narrow != small {
+                                    card.narrow = small;
                                     card.compact = next;
                                     cx.notify();
                                 }
@@ -1396,42 +1417,18 @@ impl Render for RunCard {
             })
             .child(head)
             .child(body)
-            .child(
-                foot.child(div().flex_1())
-                    .when(!compact && self.error.is_some(), |row| {
-                        row.child(
-                            detail(if !self.online && self.error.is_some() {
-                                "服务恢复后可以重新读取"
-                            } else {
-                                "回归运行不调用模型"
-                            })
-                            .text_size(px(11.5))
-                            .text_color(color(theme::FAINT)),
-                        )
-                    }),
-            );
-        let trace = r.filter(|report| !report.run.archived).map(|r| {
-            let ms = (r.run.ended_at.unwrap_or_else(chrono::Utc::now) - r.run.started_at)
-                .num_milliseconds()
-                .max(0) as u64;
-            replay::trace(
-                &self.target,
-                replay::rows(&self.target, r),
-                display,
-                ms,
-                |s: &mut RunCard| &mut s.disclosure,
-                &self.disclosure,
-                cx,
-            )
-        });
-        enter(
-            v_flex()
-                .gap(px(6.))
-                .children(trace)
-                .child(card)
-                .into_any_element(),
-            "tl-run-enter",
-        )
+            .child(foot.child(div().flex_1()).when(!compact, |row| {
+                row.child(
+                    detail(if !self.online && self.error.is_some() {
+                        "服务恢复后可以重新读取"
+                    } else {
+                        "回归运行不调用模型"
+                    })
+                    .text_size(px(11.5))
+                    .text_color(color(theme::FAINT)),
+                )
+            }));
+        enter(card.into_any_element(), "tl-run-enter")
     }
 }
 
@@ -1571,11 +1568,32 @@ mod step_tests {
         let c = case(json!({"stepStates":["passed","skipped","failed","running"]}));
         let lane = LaneSteps::collect(&[&c], true, 1);
         assert_eq!(lane.counter(), "第 4 步");
+        assert!(!lane.total_known);
         assert_eq!(lane.cells, [Passed, Skipped, Failed, Running]);
         assert_eq!(
             LaneSteps::collect(&[&c], false, 1).cells,
             [Passed, Skipped, Failed, Pending]
         );
+    }
+
+    #[test]
+    fn plan_maps_by_step_id_and_keeps_unreached_phases_white() {
+        let c = case(json!({"result":"failed","stepPlan":[
+            {"title":"购买","stepId":"pay","state":"failed"},
+            {"title":"清理","state":"pending"}
+        ],"stepStates":["passed","failed","failed"],"trace":[
+            {"stepId":"setup","title":"登录"},
+            {"stepId":"pay","title":"购买"},
+            {"stepId":"check","parentId":"pay","title":"核对","semantic":"assertion"}
+        ]}));
+        let lane = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(lane.counter(), "第 1 / 2 步");
+        assert_eq!(lane.cells, [Failed, Pending]);
+        assert_eq!(
+            lane.links[0].1,
+            Some(operations::row_key(&c, &c.trace[1], 2))
+        );
+        assert_eq!(lane.links[1], ("清理".into(), None));
     }
 
     #[test]

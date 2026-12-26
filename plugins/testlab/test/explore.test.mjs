@@ -6,7 +6,7 @@ import {inspect,openDevice} from '../packages/plugin/templates/project/kit/devic
 
 test('the signed service includes every kit file used in new projects',()=>{
   const manifest=JSON.parse(readFileSync('packages/plugin/dolina-plugin.json'));
-  for(const name of ['device.mjs','device.d.mts','index.ts','package.json']) {
+  for(const name of ['device.mjs','device.d.mts','index.ts','package.json','webview-android.mjs','webview-hybrid.mjs','webview-ios.mjs','webview-pixels.mjs','webview-timeline.mjs']) {
     const file='templates/project/kit/'+name;
     assert.ok(manifest.files.includes(file), file);
     if(process.env.TESTLAB_STAGED_PLUGIN) {
@@ -28,7 +28,8 @@ test('present only unique visible selectors and never persist a password or devi
   const actions=items.map(item=>({...item,action:'type',outcome:'done'}));
   actions.push({action:'tap',outcome:'unknown'}, {action:'tap',outcome:'done',locator:{strategy:'id',value:'never'}});
   const service={db:{prepare:()=>({get:()=>({body:JSON.stringify({state:'ended',actions})})})}};
-  const {code}=draft(service,{sessionId:'test'});
+  const {code,review}=draft(service,{sessionId:'test'});
+  assert.match(review,/绑定身份/);
   assert.match(code,/device.fill\(.*login.phone.*inputs\[0\]/);
   assert.match(code,/device.fill\(.*login.code.*inputs\[1\]/);
   assert.doesNotMatch(code,/never|secret|e99|e71/);
@@ -112,4 +113,25 @@ test('every Android exploration action rechecks the screen, iOS does not',async(
   await keepAwake({platform:'ios',serial:'SIM1',service});
   assert.deepEqual(seen,['MJI1']);
   await assert.rejects(keepAwake({platform:'android',serial:'MJI1',service:{ensureAndroidScreen:async()=>{throw Error('DEVICE_LOCKED · x');}}}),/DEVICE_LOCKED/);
+});
+
+test('exploration and replay agree on native WebView evidence without inferring app failure',async()=>{
+  const {describeSnapshot}=await import('../packages/plugin/dist/explore.mjs');
+  const {stateIn}=await import('../packages/plugin/templates/project/kit/device.mjs');
+  const tree={nodes:[
+    {type:'android.webkit.WebView',index:1,label:'private',ref:'w1'},
+    {type:'WebView',index:2,parentIndex:1,ref:'w2'},
+    {type:'XCUIElementTypeWebView',visible:false,index:3},
+  ]};
+  const expected={state:'stable',webViews:2};
+  assert.deepEqual(describeSnapshot(tree).observation,expected);
+  assert.deepEqual(stateIn(tree,'absent').observation,expected);
+  assert.equal(stateIn(tree,'absent').status,'missing');
+  assert.deepEqual(describeSnapshot({...tree,truncated:true}).observation,{...expected,state:'incomplete'});
+  assert.deepEqual(describeSnapshot({nodes:[]}).observation,{state:'empty',webViews:0});
+  const ready={nodes:[...tree.nodes,{index:4,type:'Button',identifier:'next',ref:'button'}]};
+  const item=describeSnapshot(ready).elements.find(e=>e.locator.value==='next');
+  assert.equal(stateIn(ready,item.locator).status,'ready');
+  assert.equal(item.enabled,true);
+  assert.equal(describeSnapshot({...ready,postGestureOutcome:'loading'}).elements.some(e=>e.enabled),false);
 });

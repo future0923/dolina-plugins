@@ -114,8 +114,8 @@ test('desktop runs resolve registered simulators, use the live adb serial and re
   assert.equal(await f.done(id),'passed');
   assert.deepEqual(targets(id),['booted','emulator-5678']);
   assert.deepEqual(f.service.report(id).run.targets,{
-    ios:{device:'booted',state:'ready',revisionVerified:false},
-    android:{device:'registered-avd',state:'ready',revisionVerified:false},
+    ios:{device:'booted',deviceKind:'simulator',state:'ready',revisionVerified:false},
+    android:{device:'registered-avd',deviceKind:'emulator',state:'ready',revisionVerified:false},
   });
   assert.equal(process.env.TESTLAB_IOS_UDID,undefined);
   assert.equal(process.env.TESTLAB_ANDROID_SERIAL,undefined);

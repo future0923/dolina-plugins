@@ -99,3 +99,29 @@ test('delivery is bound to current suite, all declared checks, project and forma
   writeFileSync(spec,'// new script');
   await assert.rejects(verify(id),/范围不一致/);
 });
+
+test('case details show saved checks by platform and literal plans, without evaluating source',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'testlab-definition-'));
+  const project=join(root,'project');
+  mkdirSync(project);
+  const service=new Runs(project,join(root,'data'));
+  t.after(()=>{service.db.close();rmSync(root,{recursive:true,force:true});});
+  exampleFreeProject(service.tests);
+  const spec=join(service.tests,'tests/mobile/example.spec.ts');
+  const page=async()=> (await workspace(service,{section:'overview'})).catalog[0];
+  const code="throw Error('never execute');\n";
+  writeFileSync(spec,code+"const one='准备', rest=['打开','关闭'] as const;\ntest('Demo @demo',planSteps(one,...rest),async()=>{});");
+  assert.deepEqual((await page()).definition.steps,['准备','打开','关闭']);
+  writeFileSync(spec,code+"test('Demo @demo',async()=>{await test.step('固定步骤', async()=>{});});");
+  assert.deepEqual((await page()).definition.steps,['固定步骤']);
+  writeFileSync(spec,code+"test('Demo @demo',planSteps(readTitle()),async()=>{});");
+  assert.equal((await page()).definition.steps,undefined);
+  const flow={id:'demo',projects:['ios','android'],title:'Demo',grep:'@demo$',
+    requiredChecks:['公共'],requiredChecksByProject:{android:['安卓']}};
+  writeFileSync(join(service.tests,'testlab.flows.json'),JSON.stringify([flow]));
+  const actual=(await page()).definition;
+  assert.deepEqual(actual,{checks:['公共'],byProject:{android:['安卓']},
+    source:relative(service.project,spec).replaceAll('\\','/'),line:2});
+  writeFileSync(join(service.tests,'tests/mobile/another.spec.ts'),"test('Unrelated @demo',async()=>{});");
+  assert.equal((await page()).definition.source,undefined);
+});

@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CatalogItem {
-    title: String,
-    projects: Vec<String>,
+    pub(super) title: String,
+    pub(super) projects: Vec<String>,
     published: bool,
-    catalog_key: String,
+    pub(super) catalog_key: String,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -16,6 +16,8 @@ pub(super) struct CatalogItem {
     /// In a team project: published, edited or draft.
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    pub(super) definition: definition::Saved,
 }
 
 /// Who created each team case and which cases the newest team version changed.
@@ -164,6 +166,8 @@ pub(super) struct Device {
     can_reset: bool,
     #[serde(default, rename = "canDelete")]
     can_delete: bool,
+    #[serde(default)]
+    managed: bool,
     #[serde(default, deserialize_with = "preview_image")]
     preview: Option<Arc<gpui_kit::Image>>,
     #[serde(default)]
@@ -359,7 +363,7 @@ pub(super) fn header(
     let seen = !data.service.label.is_empty();
     let mut meta = vec![if seen {
         format!("{} 运行中", data.service.label)
-    } else if page.loading {
+    } else if page.loading && page.report.is_none() {
         "正在连接测试服务…".into()
     } else {
         "测试工作区".into()
@@ -375,76 +379,90 @@ pub(super) fn header(
             meta.push(format!("{off} 台离线"));
         }
     }
-    h_flex()
-        .items_start()
-        .flex_wrap()
-        .gap(px(16.))
+    // A long list of branches can use the full width without moving the actions.
+    let status = v_flex()
+        .flex_1()
+        .min_w_0()
         .child(
-            v_flex()
-                .flex_grow(1.)
-                .when(width <= 640., |el| el.w_full())
-                .min_w_0()
-                .child(project_header(open, page, name, cx))
-                .child(
-                    div()
-                        .mt(px(5.))
-                        .text_size(px(22.))
-                        .line_height(px(31.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(open.target.source.title.clone()),
-                )
-                .child(
-                    h_flex()
-                        .mt(px(6.))
-                        .gap(px(6.))
-                        .child(div().size(px(7.)).rounded_full().bg(color(if seen {
-                            theme::GREEN
-                        } else {
-                            theme::FAINT
-                        })))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .line_height(px(20.925))
-                                .text_color(color(theme::MUTED))
-                                .child(meta.join(" · ")),
-                        ),
-                ),
+            div()
+                .mt(px(5.))
+                .text_size(px(22.))
+                .line_height(px(31.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(open.target.source.title.clone()),
         )
         .child(
             h_flex()
-                .ml_auto()
-                .gap(px(8.))
-                .child(button(
-                    "tl-agent",
-                    "让 Agent 写用例",
-                    Lucide::Bot,
-                    false,
-                    true,
-                    Select::Agent,
-                    cx,
-                ))
-                .when(open.target.source.start.is_some(), |el| {
-                    el.child(
-                        h_flex()
-                            .id("tl-run-anchor")
-                            .track_scroll(&page.run_anchor)
-                            .child(button(
-                                "tl-run-menu",
-                                if page.starting {
-                                    "启动中…"
-                                } else {
-                                    "批量运行…"
-                                },
-                                Lucide::Play,
-                                true,
-                                true,
-                                Select::RunMenu,
-                                cx,
-                            )),
-                    )
-                }),
-        )
+                .id("tl-service-status")
+                .test_support()
+                .mt(px(6.))
+                .gap(px(6.))
+                .child(div().size(px(7.)).rounded_full().bg(color(if seen {
+                    theme::GREEN
+                } else {
+                    theme::FAINT
+                })))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(20.925))
+                        .text_color(color(theme::MUTED))
+                        .child(meta.join(" · ")),
+                ),
+        );
+    let actions = h_flex()
+        .ml_auto()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .child(button(
+            "tl-agent",
+            "让 Agent 写用例",
+            Lucide::Bot,
+            false,
+            true,
+            Select::Agent,
+            cx,
+        ))
+        .when(open.target.source.start.is_some(), |el| {
+            el.child(
+                h_flex()
+                    .id("tl-run-anchor")
+                    .track_scroll(&page.run_anchor)
+                    .child(button(
+                        "tl-run-menu",
+                        if page.starting {
+                            "启动中…"
+                        } else {
+                            "批量运行…"
+                        },
+                        Lucide::Play,
+                        true,
+                        true,
+                        Select::RunMenu,
+                        cx,
+                    )),
+            )
+        });
+    v_flex()
+        .w_full()
+        .child(project_header(open, page, name, cx))
+        .child(if width <= 640. {
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(status.flex_none().w_full())
+                .child(actions)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .items_end()
+                .gap(px(16.))
+                .child(status)
+                .child(actions.flex_none())
+                .into_any_element()
+        })
         .into_any_element()
 }
 fn tabs(page: &Page, provider: &str, window: &Window, cx: &mut Context<Dashboard>) -> AnyElement {
@@ -1158,29 +1176,12 @@ fn rules(
 mod fleet;
 pub(super) use fleet::{DeviceShots, preview_image};
 impl Page {
-    pub(super) fn catalog_args(&self, key: &str) -> Option<Value> {
-        // Resolve against the current snapshot, never a filtered list index or the display title.
-        let item = self.overview.catalog.as_ref()?.iter().find(|item| item.catalog_key == key)?;
-        if key.is_empty() || item.projects.is_empty() {
-            return None;
-        }
-        let projects = match self.catalog_selection.get(key) {
-            None => item.projects.as_slice(),
-            Some(id) if item.projects.contains(id) => std::slice::from_ref(id),
-            Some(_) => return None,
-        };
-        Some(json!({"projects":projects,"environment":"local","purpose":"regression","catalogKey":key}))
-    }
-    /// "已开始「title」 · platforms · 团队 vN，在「运行记录」里看进度"
-    pub(super) fn launch_notice(&self, key: &str, platforms: &Platforms) -> String {
+    pub(super) fn launch_notice(&self, key: &str, projects: &[String], platforms: &Platforms) -> String {
         let item = self.overview.catalog.as_ref().and_then(|c| c.iter().find(|i| i.catalog_key == key));
         let Some(item) = item else {
             return "已开始运行，在「运行记录」里看进度".into();
         };
-        let chosen = match self.catalog_selection.get(key) {
-            Some(id) => platform_label(platforms, id),
-            None => item.projects.iter().map(|id| platform_label(platforms, id)).collect::<Vec<_>>().join(" + "),
-        };
+        let chosen = projects.iter().map(|id| platform_label(platforms, id)).collect::<Vec<_>>().join(" + ");
         let version = self
             .team
             .as_ref()
@@ -1191,155 +1192,9 @@ impl Page {
     }
 }
 
-fn catalog_targets(
-    page: &Page,
-    item: &CatalogItem,
-    index: usize,
-    platforms: &Platforms,
-    cx: &mut Context<Dashboard>,
-) -> AnyElement {
-    use gpui_kit::base::Popover;
-    let names: Vec<_> = item.projects.iter().map(|id| platform_label(platforms, id)).collect();
-    let all = names.join(" + ");
-    let label = page.catalog_selection.get(&item.catalog_key)
-        .map(|id| platform_label(platforms, id))
-        .unwrap_or_else(|| all.clone());
-    let trigger = h_flex()
-        .id(format!("tl-launch-target-{index}"))
-        .test_support()
-        .flex_none()
-        .gap(px(5.))
-        .px(px(7.))
-        .py(px(4.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(alpha(theme::ACCENT, 0.))
-        .text_size(px(13.))
-        .text_color(color(theme::MUTED))
-        .child(label.clone());
-    let Some(focus) = page.catalog_focus.clone().filter(|_| item.projects.len() > 1) else {
-        return trigger.into_any_element();
-    };
-    let key = item.catalog_key.clone();
-    let options = std::iter::once((all, None))
-        .chain(names.into_iter().zip(item.projects.iter().cloned().map(Some)))
-        .collect::<Vec<_>>();
-    let cursor = page.catalog_cursor.clone();
-    let owner = cx.weak_entity();
-    let reset = cursor.clone();
-    let trigger = trigger
-        .role(Role::Button)
-        .aria_label(label)
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|row| row.bg(color(theme::FIELD)))
-        .focus_visible(|row| row.border_color(color(theme::ACCENT)))
-        .child(Icon::new(Lucide::ChevronDown).size(px(12.)))
-        .into_any_element();
-    Popover::new(format!("tl-launch-popover-{key}"))
-        .anchor(gpui_kit::Anchor::TopRight)
-        .offset(px(6.))
-        .track_focus(&focus)
-        .on_open_change(move |_, _, _| reset.set(None))
-        .trigger_with(move |_, _, _| trigger)
-        .content(move |_, _, cx| {
-            let popover = cx.entity();
-            let choose = {
-                let popover = popover.clone();
-                let owner = owner.clone();
-                let key = key.clone();
-                let options = options.clone();
-                Rc::new(move |i: usize, w: &mut Window, cx: &mut App| {
-                    let Some((_, chosen)) = options.get(i) else { return };
-                    popover.update(cx, |state, cx| state.dismiss(w, cx));
-                    let _ = owner.update(cx, |ws, cx| {
-                        let Some(page) = ws.plugin_surface.open.as_mut().and_then(|p| p.reports.as_mut()) else { return };
-                        if let Some(id) = chosen {
-                            page.catalog_selection.insert(key.clone(), id.clone());
-                        } else {
-                            page.catalog_selection.remove(&key);
-                        }
-                        cx.notify();
-                    });
-                })
-            };
-            let count = options.len();
-            let current = cursor.get();
-            let cursor = cursor.clone();
-            let keyboard = choose.clone();
-            let mut menu = v_flex()
-                .id("tl-target-menu")
-                .test_support()
-                .role(Role::Menu)
-                .track_focus(&focus)
-                .min_w(px(220.))
-                .max_h(px(380.))
-                .overflow_y_scroll()
-                .p(px(6.))
-                .rounded(px(12.))
-                .bg(color(theme::MENU))
-                .border_1()
-                .border_color(color(theme::MENU_BORDER))
-                .shadow(vec![BoxShadow {
-                    color: theme::shadow(0.45, 0.12), offset: point(px(0.), px(18.)),
-                    blur_radius: px(40.), spread_radius: px(0.), inset: false,
-                }])
-                .on_key_down(move |event, w, cx| {
-                    let backwards = match event.keystroke.key.as_str() {
-                        "up" => true,
-                        "down" => false,
-                        "tab" => event.keystroke.modifiers.shift,
-                        "enter" | "space" => {
-                            cx.stop_propagation();
-                            if let Some(i) = cursor.get() {
-                                keyboard(i, w, cx);
-                            }
-                            return;
-                        }
-                        _ => return,
-                    };
-                    cx.stop_propagation();
-                    let next = if backwards {
-                        (cursor.get().unwrap_or(0) + count - 1) % count
-                    } else {
-                        (cursor.get().unwrap_or(count - 1) + 1) % count
-                    };
-                    cursor.set(Some(next));
-                    popover.update(cx, |_, cx| cx.notify());
-                })
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pt(px(5.))
-                        .pb(px(5.))
-                        .text_size(px(11.5))
-                        .text_color(color(theme::FAINT))
-                        .child("在哪个平台运行"),
-                );
-            for (i, (label, _)) in options.iter().enumerate() {
-                let choose = choose.clone();
-                menu = menu.child(h_flex()
-                    .id(format!("tl-target-item-{i}"))
-                    .test_support()
-                    .role(Role::MenuItem)
-                    .aria_label(label.clone())
-                    .h(px(31.5))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(13.5))
-                    .text_color(color(theme::TEXT_2))
-                    .hover(|row| row.bg(color(theme::MENU_HOVER)))
-                    .when(current == Some(i), |row| row.bg(color(theme::MENU_HOVER)))
-                    .child(label.clone())
-                    .on_click(move |_, w, cx| choose(i, w, cx)));
-            }
-            menu.with_animation("tl-launch-in", Animation::new(Duration::from_millis(160))
-                .with_easing(|t| 1. - (1. - t).powi(4)),
-                |menu, t| menu.relative().top(px(-4. * (1. - t))).opacity(t))
-        })
-        .into_any_element()
-}
+#[path = "launch.rs"]
+mod launch;
+pub(super) use launch::open as launch_dialog;
 
 /// Where a case comes from. Unpublished parts are in the accent color.
 fn source_line(page: &Page, item: &CatalogItem) -> gpui_kit::Div {
@@ -1403,15 +1258,19 @@ fn catalog_view(page: &Page, target: &Target, cx: &mut Context<Dashboard>) -> An
                 .id(format!("tl-launch-row-{i}"))
                 .test_support()
                 .px(px(16.))
-                .py(px(14.))
+                .py(px(4.))
                 .min_h(px(66.))
-                .gap(px(12.))
+                .gap(px(14.))
                 .when(found, |row| row.border_t_1().border_color(color(theme::LINE_SOFT)))
-                .child(v_flex().min_w_0().flex_1().gap(px(4.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight(550.))
-                        .line_height(px(20.)).child(item.title.clone()))
-                    .child(source_line(page, item)))
-                .child(catalog_targets(page, item, i, &target.source.platforms, cx))
+                .child(trigger(
+                    v_flex().id(("tl-definition", i)).min_w_0().flex_1().gap(px(4.))
+                        .mx(px(-10.)).px(px(10.)).py(px(12.)).rounded(px(8.))
+                        .aria_label(item.title.clone())
+                        .child(div().text_size(px(14.)).font_weight(FontWeight(550.))
+                            .line_height(px(20.)).child(item.title.clone()))
+                        .child(source_line(page, item).child(format!(" · {}", item.projects.iter()
+                            .map(|id| platform_label(&target.source.platforms, id)).collect::<Vec<_>>().join("、")))),
+                    Select::Definition(item.catalog_key.clone()), cx))
                 .child(button(format!("tl-launch-now-{i}"), "运行", Lucide::Play, false, true,
                     Select::Launch(item.catalog_key.clone()), cx)),
         );

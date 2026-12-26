@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,existsSync,mkdirSync,writeFileSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {openTeam} from '../packages/plugin/dist/team.mjs';
 import {bindTeam} from './team-helper.mjs';
 import {Runs} from '../packages/plugin/dist/runs.mjs';
@@ -16,18 +17,111 @@ function fixture(t) {
  const s=new Runs(root,join(root,'data'));
  const now=Date.now();
  t.after(()=>{s.db.close();rmSync(root,{recursive:true,force:true});});
- const add=(age,purpose='debug',scope=null,id=randomUUID())=>{
+ const add=(age,purpose='debug',scope=null,id=randomUUID(),extra={})=>{
    const ended=new Date(now-age*DAY).toISOString();
-   const params={projects:['api'],environment:'qa',purpose,...(scope&&{team:{scope}})};
+   const params={projects:['api'],environment:'qa',purpose,...(scope&&{team:{scope}}),...extra};
    s.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?,?)').run(id,id,JSON.stringify(params),age===0?'running':'passed',process.pid,ended,age===0?null:ended);
    const append=event=>s.append(id,{caseId:'c',...event});
-   append({kind:'case.begin',project:'api',title:'returns price'});
+   append({kind:'case.begin',project:params.projects[0],title:'returns price'});
    append({kind:'artifact',body:Buffer.from('image bytes').toString('base64'),contentType:'image/png',name:'shot.png'});
    append({kind:'case.end',result:'passed',outcome:'expected'});
    return id;
  };
  return {s,now,add,call:(args,gesture=true)=>storage(s,args,gesture,now)};
 }
+function mobileFixture(t) {
+ const f=fixture(t);
+ const root=join(dirname(f.s.dir),'test-data-locks');
+ mkdirSync(root,{recursive:true});
+ const file=key=>join(root,key.repeat(64)+'.sqlite');
+ const addWrite=(age=9,purpose='debug',writeOriginal)=>f.add(age,purpose,null,randomUUID(),{
+   projects:['android'],writeBinding:randomUUID(),writeOriginal
+ });
+ function guard(key,run){
+   const db=new DatabaseSync(file(key));
+   try{
+     db.exec('CREATE TABLE pending(run TEXT,target TEXT)');
+     if(run)db.prepare('INSERT INTO pending VALUES (?,?)').run(run,'fixture');
+   }finally{db.close();}
+ }
+ return {...f,root,file,addWrite,guard};
+}
+test('retention waits for account and data claims even without a final runner event',t=>{
+ const {s,now,call,root,file,guard,addWrite}=mobileFixture(t);
+ const original=addWrite(),recovery=addWrite(8,'debug',original),other=addWrite();
+ const formal=addWrite(20,'regression');
+ // A crash can leave nothing in the project database except an interrupted run.
+ s.db.prepare("UPDATE runs SET state='interrupted' WHERE id=?").run(original);
+ s.db.prepare('DELETE FROM events WHERE run=?').run(original);
+ const token=call().token;
+ guard('a',original);
+ guard('b',formal);
+ writeFileSync(join(root,'a'.repeat(64)+'.runner.sqlite'),'independent lease');
+ writeFileSync(join(root,'api-operations.sqlite'),'independent ledger');
+ assert.throws(()=>call({action:'clean',token}),/重新预览/);
+ const preview=call();
+ for(const id of [original,recovery,formal]){
+   const row=preview.items.find(r=>r.id===id);
+   assert.ok(row.recoveryPending&&row.pending&&!row.expired&&!row.purge&&!row.keep);
+   assert.equal(row.release,0);
+ }
+ assert.ok(preview.items.find(r=>r.id===other).expired);
+ opened(s,now+DAY);
+ assert.ok(s.report(other).run.archived);
+ assert.ok(!s.report(original).run.archived);
+ for(const id of [recovery,formal])assert.equal(s.report(id).screenshots.available,1);
+ for(const key of ['a','b']){
+   const db=new DatabaseSync(file(key));
+   try{db.exec('DELETE FROM pending');}finally{db.close();}
+ }
+ opened(s,now+2*DAY);
+ for(const id of [original,recovery])assert.ok(s.report(id).run.archived);
+ assert.equal(s.report(formal).screenshots.purged,1);
+ assert.ok(!s.report(formal).run.archived);
+});
+test('a busy, corrupt or redirected guard defers writes only and never changes the lock',t=>{
+ const {s,now,add,call,root,file,guard,addWrite}=mobileFixture(t);
+ const write=addWrite(),plain=add(10);
+ guard('a',write);
+ const db=new DatabaseSync(file('a'));
+ try{
+   db.exec('BEGIN EXCLUSIVE');
+   opened(s,now+DAY);
+   assert.ok(s.report(plain).run.archived);
+   assert.ok(!s.report(write).run.archived);
+   assert.equal(db.prepare('SELECT run FROM pending').get().run,write);
+   db.exec('DELETE FROM pending; COMMIT');
+ }finally{db.close();}
+ writeFileSync(file('b'),'damaged');
+ assert.ok(call().items.find(r=>r.id===write).recoveryPending);
+ rmSync(file('b'));
+ const elsewhere=join(root,'elsewhere');
+ mkdirSync(elsewhere);
+ symlinkSync(elsewhere,file('c'),process.platform==='win32'?'junction':'dir');
+ assert.ok(call().items.find(r=>r.id===write).recoveryPending);
+ rmSync(file('c'));
+ const preview=call();
+ assert.ok(preview.items.find(r=>r.id===write).expired);
+ call({action:'clean',token:preview.token});
+ assert.ok(s.report(write).run.archived);
+});
+test('guard lookups are lazy and bounded by lock files rather than the number of reports',t=>{
+ const {call,guard,addWrite}=mobileFixture(t);
+ guard('a');
+ guard('b');
+ addWrite(1);
+ let reads=0;
+ const prepare=DatabaseSync.prototype.prepare;
+ t.mock.method(DatabaseSync.prototype,'prepare',function(sql){
+   if(/FROM pending\b/.test(sql))reads++;
+   return prepare.call(this,sql);
+ });
+ call();
+ assert.equal(reads,0);
+ for(let i=0;i<20;i++)addWrite();
+ assert.equal(call().items.filter(r=>r.expired).length,20);
+ assert.equal(reads,2);
+});
 test('retention distinguishes debug runs, attachments, active runs, protected reports and other scopes',t=>{
  const {s,now,add,call}=fixture(t);
  const recent=add(6), debug=add(7), formal=add(14,'regression'), old=add(90,'regression'), pinned=add(150), busy=add(0), team=add(200,'debug','other');

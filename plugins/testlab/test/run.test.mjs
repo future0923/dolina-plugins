@@ -314,17 +314,20 @@ test('a verified project lesson follows a new MCP conversation but never another
   const data=await mkdtemp(join(tmpdir(),'testlab-history-'));
   const other=await mkdtemp(join(tmpdir(),'testlab-independent-'));
   t.after(()=>Promise.all([folder,data,other].map(path=>rm(path,{recursive:true,force:true}))));
-  await symlink(join(root,'node_modules'),join(folder,'node_modules'));
+  await symlink(join(root,'node_modules'),join(folder,'node_modules'),'junction');
   await writeFile(join(folder,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
-  await writeFile(join(folder,'orders.ts'),'export const seedOrders = () => 2;');
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN ? resolve(process.env.TESTLAB_STAGED_PLUGIN) : join(root,'packages/plugin');
+  await cp(join(plugin,'templates/project/kit'),join(folder,'kit'),{recursive:true});
+  await mkdir(join(folder,'helpers'));
+  await writeFile(join(folder,'helpers','count.ts'),'export const count = 2;');
+  await writeFile(join(folder,'helpers','orders.ts'),"import {count} from './count'; export const seedOrders = () => count;");
   const write=(name,value)=>writeFile(join(folder,'order.spec.ts'),
-    "import {test,expect} from '@playwright/test';import {seedOrders} from './orders';test('"+name+"',async()=>expect("+
-    (value===2?'seedOrders()':value)+").toBe(2));");
-  const plugin=process.env.TESTLAB_STAGED_PLUGIN ? resolve(process.env.TESTLAB_STAGED_PLUGIN) : undefined;
+    "import {test} from './kit/index';import {seedOrders} from './helpers/orders';test('"+name+"',async({lab})=>"+
+    "lab.check({label:'order count',expected:2,actual:"+(value===2?'seedOrders()':value)+"}));");
   const client=await connect(folder,data,plugin),peer=await connect(other,data,plugin);
   t.after(()=>Promise.all([client.close(),peer.close()]));
   const run=async(requestId,environment='local')=>{
-    const {runId}=await client.call('run_start',{projects:['api'],environment,requestId});
+    const {runId}=await client.call('run_start',{projects:['api'],environment,requestId,requiredChecks:['order count']});
     return client.call('run_status',{runId,waitFor:'completion'});
   };
   const draft = await client.call('project_inspect',{draft:true});
@@ -342,7 +345,8 @@ test('a verified project lesson follows a new MCP conversation but never another
   assert.deepEqual((await client.call('project_inspect',lookup)).preflight.recent,[]);
   const failedCase=(await client.call('run_report',{runId:failed.runId})).cases[0].caseId;
   assert.equal((await client.call('project_inspect',{lessons:{caseId:failedCase}})).preflight.recent[0].failures,1);
-  const base={failedRunId:failed.runId,category:'data',helper:'orders.ts#seedOrders',problem:'缺少合成订单',solution:'先准备两条合成记录'};
+  const diagnosis=await client.call('diagnosis_save',{runId:failed.runId,caseId:failedCase,category:'data',verified:['合成订单只有一条']});
+  const base={failedRunId:failed.runId,category:'data',helper:'helpers/orders.ts#seedOrders',problem:'缺少合成订单',solution:'先准备两条合成记录'};
   const save=runId=>client.call('project_lesson_save',{...base,runId});
   await assert.rejects(save(failed.runId),/先失败/);
   await write('different case',2);
@@ -353,7 +357,10 @@ test('a verified project lesson follows a new MCP conversation but never another
   assert.equal(fixed.state,'passed');
   const input={...base,runId:fixed.runId};
   await assert.rejects(client.call('project_lesson_save',{...input,solution:'token=redacted'}),/凭据/);
-  assert.ok((await save(fixed.runId)).saved);
+  const saved=await save(fixed.runId);
+  assert.ok(saved.saved);
+  assert.equal(saved.verificationRunId,fixed.runId,JSON.stringify(saved));
+  assert.deepEqual(saved.diagnosisIds,[diagnosis.id]);
   await assert.rejects(peer.call('project_lesson_save',input),/RUN_NOT_FOUND/);
   assert.deepEqual((await peer.call('project_inspect')).preflight.lessons,[]);
   const reopened=await connect(folder,data,plugin);
@@ -365,7 +372,10 @@ test('a verified project lesson follows a new MCP conversation but never another
     assert.equal(lessons.length,1);
     assert.equal(lessons[0].solution,base.solution);
     assert.equal(lessons[0].category,'data');
-    const filter=async lessons=>(await reopened.call('project_inspect',{lessons})).preflight.lessons;
+    // Compare both entry points once. Repeating full mobile inventory for
+    // every lesson filter made this API-only test depend on attached devices.
+    const filter=async lessons=>(await reopened.call('project_inspect',{draft:true,lessons})).preflight.lessons;
+    assert.deepEqual(await filter(lookup.lessons),lessons);
     assert.deepEqual(await filter({}),[]);
     assert.deepEqual(await filter({platform:'api'}),[]);
     assert.deepEqual(await filter({query:'无关功能'}),[]);
@@ -398,6 +408,26 @@ test('a verified project lesson follows a new MCP conversation but never another
     assert.equal((await filter({query:'订单',platform:'api',category:'data',revision:'changed'}))[0].reason,'revision_changed');
     await assert.rejects(client.call('project_lesson_save',{...input,category:'invalid'}),/分类/);
     assert.equal(lessons[0].recheck,false);
+    // A fresh receipt must identify the method in the claimed case.
+    // Importing the module or succeeding via another branch is insufficient.
+    for(const request of ['repeat1','repeat2']){
+      const next=await run(request);
+      assert.equal(next.state,'passed');
+      const [practice]=await filter({caseId:failedCase});
+      assert.equal(practice.helper,base.helper);
+      assert.equal(practice.verificationRunId,next.runId);
+      const report=await client.call('run_report',{runId:next.runId});
+      assert.equal(report.acceptance.fullRegression,true);
+      assert.ok(report.cases[0].attempts[0].steps.every(s=>!s.title.startsWith('人工操作 · ')));
+      const events=await client.call('run_status',{runId:next.runId,waitFor:'events'});
+      assert.doesNotMatch(JSON.stringify(events),/assist\.receipt/);
+    }
+    await write('order','false ? seedOrders() : 2');
+    assert.equal((await run('bypass')).state,'passed');
+    const [bypassed]=await filter({caseId:failedCase});
+    assert.equal(bypassed.reason,'helper_unverified');
+    assert.equal(bypassed.helper,undefined);
+    assert.equal(bypassed.solution,undefined);
     await write('order',1);
     await run('regression');
     await write('unrelated',2);
@@ -409,23 +439,40 @@ test('a verified project lesson follows a new MCP conversation but never another
     await write('order',2);
     await run('restored');
     assert.equal((await filter({query:'订单'}))[0].recheck,false);
-    await writeFile(join(folder,'orders.ts'),'export const seedOrders = () => 3;');
+    await writeFile(join(folder,'helpers','count.ts'),'export const count = 3;');
     assert.equal((await filter({query:'订单'}))[0].reason,'helper_changed');
+    const broken=await run('wrong-total');
+    assert.equal(broken.state,'failed');
+    const report=await client.call('run_report',{runId:broken.runId});
+    assert.equal(report.run.outcome,'assertion_failed');
+    assert.equal(report.cases[0].attempts[0].checks[0].actual,3);
+    assert.equal(report.cases[0].attempts[0].checks[0].expected,2);
   } finally {await reopened.close();}
 });
 
-async function manualRun(t, spec, options={}) {
+async function manualRun(t, spec, options={}, desktop=false, versions={}) {
   const dir=await mkdtemp(join(tmpdir(),'testlab-manual-'));
   const data=await mkdtemp(join(tmpdir(),'testlab-manual-data-'));
   t.after(()=>Promise.all([dir,data].map(path=>rm(path,{recursive:true,force:true}))));
   await symlink(join(root,'node_modules'), join(dir,'node_modules'));
   await writeFile(join(dir,'playwright.config.ts'), "export default { projects: [{name:'api'}], timeout:15000 }");
-  const plugin=process.env.TESTLAB_STAGED_PLUGIN ? resolve(process.env.TESTLAB_STAGED_PLUGIN) : join(root,'packages/plugin');
-  await cp(join(plugin,'templates/project/kit'),join(dir,'kit'),{recursive:true});
+  const plugin=versions.service??(process.env.TESTLAB_STAGED_PLUGIN ? resolve(process.env.TESTLAB_STAGED_PLUGIN) : join(root,'packages/plugin'));
+  await cp(join(versions.kit??plugin,'templates/project/kit'),join(dir,'kit'),{recursive:true});
   await writeFile(join(dir,'manual.spec.ts'), spec);
+  if(versions.rows){
+    await mkdir(join(dir,'fixtures'));
+    await writeFile(join(dir,'fixtures/records.json'),JSON.stringify(versions.rows));
+  }
+  if(desktop)await writeFile(join(dir,'testlab.flows.json'),JSON.stringify([{
+    id:'desktop',title:'Desktop',grep:'@desktop$',projects:['api'],requiredChecks:['Ready']
+  }]));
   const s=await connect(dir,data,plugin);
   t.after(()=>s.close());
-  const meta={'dolina/sourceConversation':'47b02473-a417-43bb-9bd8-e50e505f8587'};
+  const meta=desktop?{'dolina/userGesture':true}:versions.noConversation?{}:{'dolina/sourceConversation':'47b02473-a417-43bb-9bd8-e50e505f8587'};
+  if(desktop){
+    const {catalog}=await s.call('workspace_snapshot',{section:'overview'});
+    options={...options,catalogLaunch:true,catalogKey:catalog[0].catalogKey};
+  }
   const call=async(name,args,context)=>{
     const result=await s.rpc('tools/call',{name,arguments:args,_meta:{...meta,'dolina/userInput':context}});
     assert.ok(!result.isError,JSON.stringify(result));
@@ -434,10 +481,261 @@ async function manualRun(t, spec, options={}) {
   const start=await call('run_start',{requestId:'manual',projects:['api'],environment:'fixture',...options});
   const {runId}=JSON.parse(start.content[0].text);
   const args={runId,waitFor:'completion',waitMs:4000};
-  const request=async()=> (await call('run_status',args,{probe:false}))._meta?.['dolina/userInput'];
+  const request=async(firstWaitMs=args.waitMs)=>{
+    // The poll budget is shorter than the test deadline. A busy worker can
+    // still be loading the project when the first poll expires.
+    let waitMs=firstWaitMs;
+    while(!t.signal.aborted){
+      const result=await call('run_status',{...args,waitMs},{probe:false});
+      const question=result._meta?.['dolina/userInput'];
+      if(question)return question;
+      const status=JSON.parse(result.content[0].text);
+      if(!['queued','building','running'].includes(status.state))return;
+      assert.equal(status.runId,runId);
+      waitMs=args.waitMs;
+    }
+    t.signal.throwIfAborted();
+  };
   const signal=async(id,action)=>JSON.parse((await call('run_status',args,{probe:true,signal:{id,action}})).content[0].text);
-  return {s,runId,dir,request,signal};
+  return {s,runId,dir,request,signal,meta,reconnect:()=>connect(dir,data,plugin)};
 }
+
+const assistedSpec=`
+import {test} from './kit/index';
+import {appendFileSync} from 'node:fs';
+test('choose a source @desktop',async({lab})=>{
+  await lab.ensure({label:'verify the original record',timeoutMs:8000,
+    assist:{rule:'same object',observed:'two possible sources',options:['archive','live']},
+    read:async(_,choice)=>{
+      appendFileSync('reads',String(choice)+'\\n');
+      return choice==='live'?'ready':'unknown';
+    }});
+  await lab.check({label:'Ready',expected:true,actual:true});
+});`;
+
+test('assistance wakes only the original conversation, rechecks the suggestion and never bypasses the assertion', {timeout:30000},async t=>{
+  const {s,runId,dir,meta}=await manualRun(t,assistedSpec,{assistance:true});
+  const call=(name,args,context=meta)=>s.rpc('tools/call',{name,arguments:{runId,...args},_meta:context});
+  const status=async(context,waitMs)=>JSON.parse((await call('run_status',{waitFor:'completion',waitMs},context)).content[0].text);
+  const result=await call('run_status',{waitFor:'completion'},{...meta,'dolina/completionWaitMs':5000});
+  assert.equal(result._meta,undefined);
+  const {assistance:item}=JSON.parse(result.content[0].text);
+  assert.deepEqual(item.options,['archive','live']);
+  assert.equal(item.rule,'same object');
+  assert.equal(item.observed,'two possible sources');
+  assert.deepEqual((await status(meta,0)).assistance,item);
+  const foreign={'dolina/sourceConversation':'other'};
+  assert.equal((await status(foreign,0)).assistance,undefined);
+  const reply={request:item.request,option:1};
+  const query={assistanceRequest:item.request};
+  assert.equal(JSON.parse((await call('run_status',query)).content[0].text).assistanceReceipt.state,'pending');
+  for(const context of [foreign,{}, {...meta,'dolina/managedRead':true}, {...meta,'dolina/userGesture':true}]){
+    assert.equal((await call('run_status',query,context)).isError,true);
+    assert.equal((await call('run_assist',reply,context)).isError,true);
+  }
+  for(const [args,context] of [[reply,foreign],[reply,{}],[{...reply,option:2},meta],[{...reply,request:'stale'},meta]]){
+    assert.equal((await call('run_assist',args,context)).isError,true);
+  }
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\n');
+  assert.equal(JSON.parse((await call('run_assist',reply)).content[0].text).state,'delivered');
+  assert.equal((await call('run_assist',reply)).isError,true);
+  assert.equal((await status(meta,5000)).state,'passed');
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\nlive\n');
+  const report=await s.call('run_report',{runId});
+  assert.equal(report.verification[0].checks,1);
+  assert.doesNotMatch(JSON.stringify(report),/two possible sources/);
+  const receipt=JSON.parse((await call('run_status',query)).content[0].text).assistanceReceipt;
+  assert.equal(receipt.state,'verified');
+  assert.equal(receipt.option,1);
+  assert.equal(receipt.caseId,item.caseId);
+  assert.equal(receipt.attempt,item.attempt);
+});
+
+test('assistance reconnect before dispatch and after a lost reply does not repeat a read or credit a failed assertion',{timeout:30000},async t=>{
+  const {s,runId,dir,meta,reconnect}=await manualRun(t,assistedSpec.replace('actual:true','actual:false'),{assistance:true});
+  const status=async(client,args)=>{
+    const result=await client.rpc('tools/call',{name:'run_status',arguments:{runId,...args},_meta:meta});
+    assert.ok(!result.isError,JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  };
+  const resume=async client=>{
+    const reply=await client.rpc('tools/call',{name:'run_list',arguments:{resume:true},_meta:meta});
+    assert.ok(!reply.isError,JSON.stringify(reply));
+    const {runs}=JSON.parse(reply.content[0].text);
+    assert.equal(runs.length,1);
+    assert.equal(runs[0].runId,runId);
+    return runs[0];
+  };
+  const {assistance}=await status(s,{waitFor:'completion',waitMs:5000});
+  const request=assistance.request;
+  await s.close();
+  const next=await reconnect();
+  t.after(()=>next.close());
+  assert.equal((await resume(next)).nextForResult.name,'run_status');
+  assert.deepEqual((await status(next,{waitFor:'completion',waitMs:0})).assistance,assistance);
+  // Simulate losing the RPC result. The second relay has only the request ID.
+  await next.rpc('tools/call',{name:'run_assist',arguments:{runId,request,option:1},_meta:meta});
+  await next.close();
+  const last=await reconnect();
+  t.after(()=>last.close());
+  const query={assistanceRequest:request};
+  const state=(await status(last,query)).assistanceReceipt.state;
+  assert.ok(['delivered','verifying','verified'].includes(state),state);
+  assert.equal((await status(last,{waitFor:'completion'})).state,'failed');
+  assert.equal((await status(last,query)).assistanceReceipt.state,'verified');
+  await last.close();
+  const reopened=await reconnect();
+  t.after(()=>reopened.close());
+  const facts=await resume(reopened);
+  assert.equal(facts.state,'failed');
+  assert.equal(facts.fullRegression,false);
+  assert.equal(facts.outcome,'assertion_failed');
+  assert.deepEqual(await resume(reopened),facts);
+  const report=await reopened.call('run_report',{runId});
+  assert.equal(report.run.outcome,'assertion_failed');
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\nlive\n');
+  const events=await reopened.call('run_status',{runId,waitFor:'events'});
+  assert.ok(!JSON.stringify(events).includes(request));
+  assert.doesNotMatch(JSON.stringify(events),/two possible sources/);
+});
+
+test('assistance declines, invalid evidence, local outcomes, no session and timeout never manufacture readiness', {timeout:30000},async t=>{
+  for(const mode of ['wrong','decline','timeout','disabled','desktop','ready','cancel']){
+    const spec=mode==='timeout'?assistedSpec.replace('8000','500'):mode==='ready'?assistedSpec.replace("choice==='live'","true"):assistedSpec;
+    const {s,runId,dir,meta}=await manualRun(t,spec,{assistance:mode!=='disabled'},mode==='desktop');
+    const call=async(name,args)=>s.rpc('tools/call',{name,arguments:{runId,...args},_meta:meta});
+    const status=async()=>JSON.parse((await call('run_status',{waitFor:'completion',waitMs:5000})).content[0].text);
+    const first=await status();
+    if(['wrong','decline','timeout','cancel'].includes(mode)){
+      const reply={request:first.assistance.request,option:mode==='decline'?-1:0};
+      if(mode==='cancel')await s.call('run_cancel',{runId});
+      if(mode==='wrong'||mode==='decline')assert.ok(!(await call('run_assist',reply)).isError);
+      assert.equal((await s.call('run_status',{runId,waitFor:'completion',waitMs:5000})).state,mode==='cancel'?'cancelled':'failed',mode);
+      assert.equal((await call('run_assist',reply)).isError,true);
+      const receipt=JSON.parse((await call('run_status',{assistanceRequest:reply.request})).content[0].text).assistanceReceipt;
+      assert.equal(receipt.state,({wrong:'blocked',decline:'declined',cancel:'closed',timeout:'expired'})[mode],mode);
+    }else{
+      assert.equal(first.assistance,undefined);
+      assert.equal(first.state,mode==='ready'?'passed':'failed',mode);
+    }
+    assert.equal(await readFile(join(dir,'reads'),'utf8'),mode==='wrong'?'undefined\narchive\n':'undefined\n',mode);
+    if(!['ready','cancel'].includes(mode))assert.equal((await s.call('run_report',{runId})).run.outcome,'blocked',mode);
+  }
+});
+
+test('assistance falls back locally on hosts without conversation metadata', {timeout:20000},async t=>{
+  const {s,runId,dir}=await manualRun(t,assistedSpec,{assistance:true},false,{noConversation:true});
+  const status=await s.call('run_status',{runId,waitFor:'completion',waitMs:8000});
+  assert.equal(status.state,'failed');
+  assert.equal(status.assistance,undefined);
+  const report=await s.call('run_report',{runId});
+  assert.equal(report.run.outcome,'blocked');
+  assert.equal(report.cases[0].attempts[0].observations.find(o=>o.value==='blocked').reason,'unavailable');
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\n');
+});
+
+// A release immediately before receipt support. Use real immutable copies,
+// since development builds deliberately share a manifest version.
+if(process.env.TESTLAB_PRE_RECEIPT_PLUGIN)
+test('assistance handles both old service and old kit combinations without inferring delivery', {timeout:30000},async t=>{
+  const previous=resolve(process.env.TESTLAB_PRE_RECEIPT_PLUGIN);
+  for(const versions of [{kit:previous},{service:previous}]){
+    const {s,runId,meta}=await manualRun(t,assistedSpec,{assistance:true},false,versions);
+    const call=(name,args)=>s.rpc('tools/call',{name,arguments:{runId,...args},_meta:meta});
+    const {tools}=await s.rpc('tools/list',{});
+    const schema=tools.find(tool=>tool.name==='run_status').inputSchema.properties;
+    assert.equal(!!schema.assistanceRequest,!versions.service);
+    const wait=async()=>JSON.parse((await call('run_status',{waitFor:'completion',waitMs:5000})).content[0].text);
+    const {assistance:{request}}=await wait();
+    assert.equal(JSON.parse((await call('run_assist',{request,option:1})).content[0].text).state,'delivered');
+    assert.equal((await wait()).state,'passed');
+    if(schema.assistanceRequest){
+      const result=await call('run_status',{assistanceRequest:request});
+      assert.equal(JSON.parse(result.content[0].text).assistanceReceipt.state,'unconfirmed');
+    }
+    assert.equal((await s.call('run_report',{runId})).verification[0].checks,1);
+  }
+});
+
+test('desktop catalog waits for an on-device check without an interactive conversation', {timeout:30000}, async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('Desktop @desktop',async({lab})=>{
+  let checked=0;
+  await lab.step('Launch',async()=>{});
+  await lab.sensitive(()=>lab.waitForUser('请在设备上登录测试账号，验证后自动继续',
+    async()=>++checked>2,{timeoutMs:6000,intervalMs:200}));
+  await lab.check({label:'Ready',expected:true,actual:checked>2});
+});
+`,{},true);
+  const end=await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  assert.equal(end.state,'passed',JSON.stringify(report.errors));
+  const [item]=report.cases;
+  assert.equal(item.stepPlan[0].state,'passed');
+  const step=item.attempts[0].steps.find(s=>s.title.startsWith('人工操作 · '));
+  assert.ok(step.atMs>0 && step.durationMs>=350);
+  assert.equal(step.artifacts?.length??0,0);
+});
+
+test('Playwright dynamic flows expose planned checks before setup and attach nested evidence to their exact step', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('flow',async({lab})=>{
+  for(const label of ['One','Two'])await lab.step('Action '+label,async()=>{
+    await lab.check({label,actual:label==='One',expected:true});
+  });
+});
+`,{requiredChecks:['One','Two','Three']});
+  assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,'failed');
+  const {events}=await s.call('run_status',{runId,afterSeq:0});
+  assert.equal(events[0].kind,'run.stepPlans');
+  const card=await s.rpc('tools/call',{name:'run_report',arguments:{runId,card:true},_meta:{'dolina/managedRead':true}});
+  for(const view of [await s.call('run_report',{runId}),JSON.parse(card.content[0].text)]){
+    const [item]=view.cases;
+    assert.equal(item.stepPlanKind,'checks');
+    assert.deepEqual(item.stepPlan.map(c=>c.state),['passed','failed','pending']);
+    assert.ok(item.attempts[0].atMs>0);
+    for(const cell of item.stepPlan.slice(0,2)){
+      const source=item.attempts[0].steps.find(s=>s.stepId===cell.stepId);
+      assert.equal(source.title,cell.title);
+      assert.ok(source.atMs>0);
+    }
+  }
+});
+
+test('Playwright projects saved business steps before execution and keeps dynamic flows indeterminate', {timeout:30000}, async t=>{
+  const {s,runId}=await manualRun(t, `
+import {test,planSteps} from './kit/index';
+const steps=['Open','Login','Save'];
+test('declared',planSteps(...steps),async ({lab})=>{
+  await lab.step(steps[0],async()=>{
+    for(let i=0;i<3;i++)await lab.check({label:'value '+i,actual:i,expected:i});
+  });
+  await lab.step(steps[2],async()=>lab.check({label:'Saved',actual:false,expected:true}));
+});
+test('fixed',async ({lab})=>{
+  await lab.step('Visit',async()=>{});
+  await lab.step('Verify',async()=>lab.check({label:'Ready',actual:true,expected:true}));
+});
+test('dynamic',async ({lab})=>{
+  for(let i=0;i<3;i++)await lab.step('Entry '+i,async()=>{});
+});
+`);
+  assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,'failed');
+  const {events}=await s.call('run_status',{runId,afterSeq:0});
+  const start=events.find(e=>e.kind==='case.begin'&&e.title==='declared');
+  assert.deepEqual(start?.plannedStepTitles,['Open','Login','Save']);
+  const {cases}=await s.call('run_report',{runId});
+  const declared=cases.find(c=>c.title==='declared');
+  assert.deepEqual(declared.stepPlan.map(s=>s.state),['passed','pending','failed']);
+  for(const step of declared.stepPlan.filter(s=>s.stepId)){
+    assert.equal(declared.attempts[0].steps.find(s=>s.stepId===step.stepId).title,step.title);
+  }
+  const fixed=cases.find(c=>c.title==='fixed');
+  assert.deepEqual(fixed.stepPlan?.map(s=>[s.title,s.state]),[['Visit','passed'],['Verify','passed']]);
+  assert.equal(cases.find(c=>c.title==='dynamic').plannedSteps,undefined);
+});
 
 test('Playwright manual step pauses, resumes, verifies on demand and wakes completion on step end', {timeout:30000}, async t=>{
   const {s,runId,dir,request,signal}=await manualRun(t, `
@@ -451,7 +749,7 @@ test('manual', async ({lab}) => {
   await lab.step('检查地址', async ()=>{await new Promise(resolve=>setTimeout(resolve,600));});
 });
 `);
-  const first=await request();
+  const first=await request(1);
   if (!first) throw Error(JSON.stringify((await s.call('run_status',{runId})).events.slice(-5)));
   assert.equal(first.question,'请在手机上完成登录');
   assert.equal(first.paused,false);
@@ -571,6 +869,255 @@ test('setup only',async ({lab})=>{
   if (report.verification) assert.equal(report.verification[0].status,'unverified');
 });
 
+test('known prerequisites use project intent, wait for a fresh state and never replay a lost receipt', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('two goals and an API',async ({lab})=>{
+  let identity='guest',reads=0,logins=0,writes=0,records=0;
+  const session=(expected:string)=>({
+    label:'session',
+    read:async()=>++reads===1?'pending':identity===expected?'ready':'missing',
+    recover:async()=>{logins++;identity='member';},
+    intervalMs:5
+  });
+  await lab.step('guest branch',async()=>{
+    await lab.ensure(session('guest'));
+    await lab.check({label:'guest',actual:logins,expected:0});
+  });
+  await lab.step('requires membership',async()=>{
+    await lab.ensure(session('member'));
+    await lab.ensure(session('member'));
+    await lab.check({label:'member',actual:logins,expected:1});
+  });
+  await lab.withRestore({label:'dataset',capture:async()=>records,
+    restore:async n=>{records=n;throw Object.assign(Error('lost'),{code:'ETIMEDOUT'});},
+    verify:async n=>records===n},async()=>{
+      await lab.ensure({label:'seed data',read:async()=>records===1?'ready':'missing',
+        recover:async()=>{writes++;records++;return 'unconfirmed';}});
+      await lab.check({label:'created',actual:[writes,records],expected:[1,1]});
+  });
+  await lab.check({label:'clean',actual:records,expected:0});
+});
+`,{purpose:'regression',requiredChecks:['guest','member','created','clean']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.equal(attempt.checks.length,4);
+  const facts=attempt.observations.filter(o=>o.kind==='prerequisite');
+  assert.deepEqual(facts.map(o=>o.value),['pending','ready','missing','dispatch','ready','ready','missing','dispatch','unconfirmed','ready']);
+  assert.equal(new Set(facts.map(o=>o.id)).size,4);
+  assert.ok(attempt.steps.some(step=>step.title==='requires membership'&&step.evidence?.some(e=>e.data.value==='dispatch')));
+  assert.ok(attempt.observations.some(o=>o.kind==='incident'&&o.phase==='restore'&&o.value==='timeout'));
+  assert.equal(attempt.observations.at(-1).value,'verified');
+});
+
+test('API prerequisite reconciles a dropped response against a local server before cleanup', {timeout:30000},async t=>{
+  const {createServer}=await import('node:http');
+  const calls=[];
+  let present=false;
+  const http=createServer((req,res)=>{
+    calls.push(req.method);
+    if(req.method==='POST'){
+      present=true;
+      return res.destroy();
+    }
+    if(req.method==='DELETE')present=false;
+    res.end(JSON.stringify({present}));
+  });
+  http.listen(0,'127.0.0.1');
+  await once(http,'listening');
+  t.after(()=>http.close());
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+const url='http://127.0.0.1:${http.address().port}/fixture';
+async function present(signal?:AbortSignal){
+  const response=await fetch(url,{signal});
+  if(!response.ok)throw Error('read failed');
+  return (await response.json()).present;
+}
+async function create(signal:AbortSignal){
+  try {await fetch(url,{method:'POST',signal});}
+  catch(error){
+    if(error.cause?.code==='UND_ERR_SOCKET'||error.cause?.code==='ECONNRESET')return 'unconfirmed';
+    throw error;
+  }
+}
+test('setup and verify',async ({lab})=>{
+  await lab.withRestore({label:'fixture',capture:()=>present(),
+    verify:async before=>await present()===before,
+    owns:async before=>!before&&await present(),
+    restore:async()=>{await fetch(url,{method:'DELETE'});}},async()=>{
+      await lab.ensure({label:'record',read:async signal=>await present(signal)?'ready':'missing',recover:create});
+      await lab.check({label:'stored',actual:await present(),expected:true});
+  });
+});
+`,{purpose:'regression',requiredChecks:['stored']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.deepEqual(attempt.observations.filter(o=>o.kind==='prerequisite').map(o=>o.value),
+    ['missing','dispatch','unconfirmed','ready']);
+  assert.deepEqual(calls,['GET','GET','POST','GET','GET','GET','GET','DELETE','GET']);
+  assert.equal(present,false);
+});
+
+test('unknown and failed prerequisites stop dependent work and cannot certify a swallowed failure', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('blocked',async ({lab})=>{
+  let actions=0;
+  for(const state of ['unknown','pending','missing','broken','stale']){
+    try {
+      await lab.ensure({label:state,timeoutMs:state==='pending'?100:2000,intervalMs:10,
+        read:async()=>{
+          if(state==='broken')throw Object.assign(Error('DO-NOT-LOG'),{code:'PRIVATE-CODE'});
+          return state==='stale'?'missing':state;
+        },
+        recover:state==='missing'?undefined:async()=>{actions++;return 'unconfirmed';}});
+    } catch {continue;}
+    throw Error('must not reach dependent action');
+  }
+  await lab.check({label:'one dispatch',actual:actions,expected:1});
+});
+`,{purpose:'regression',requiredChecks:['one dispatch']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  assert.deepEqual(attempt.observations.filter(o=>o.value==='blocked').map(o=>o.reason),
+    ['unknown','timeout','missing','unknown','not-restored']);
+  assert.doesNotMatch(JSON.stringify(report),/DO-NOT-LOG|PRIVATE-CODE/);
+  assert.equal(report.acceptance.allVerified,false);
+  assert.equal(report.run.state,'failed');
+  assert.equal(report.run.outcome,'blocked');
+  assert.equal((await s.call('run_report',{runId,brief:true})).exceptions[0].firstIncident.reason,'unknown');
+});
+
+test('a product rule is not recoverable setup, even if the same symptom can be repaired', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+for(const label of ['session expired early','dataset disappeared'])test(label,async ({lab})=>{
+  let present=true;
+  await lab.ensure({label:'initial state',read:async()=>present?'ready':'missing',
+    recover:async()=>{throw Error('unexpected preparation');}});
+  present=false;
+  await lab.check({label:'must persist',actual:present,expected:true});
+});
+`,{purpose:'regression',requiredChecks:['must persist']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  assert.equal(report.summary.failed,2);
+  assert.equal(report.run.outcome,'assertion_failed');
+  for(const c of report.cases) {
+    const a=c.attempts[0];
+    assert.deepEqual(a.observations.map(o=>o.value),['ready']);
+    assert.equal(a.checks[0].actual,false);
+    assert.equal(a.checks[0].expected,true);
+  }
+});
+
+test('business failure and uncertain restoration retain separate evidence', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('both fail',async ({lab})=>{
+  await lab.withRestore({label:'records',capture:async()=>1,restore:async()=>{},verify:async()=>false},async()=>{
+    await lab.check({label:'required record',expected:1,actual:0});
+  });
+});
+`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.checks[0].actual,0);
+  assert.equal(attempt.checks[0].expected,1);
+  assert.deepEqual(attempt.observations.filter(o=>o.kind==='incident').map(o=>o.phase),['work','verify-restore']);
+  assert.equal(report.run.outcome,'assertion_failed');
+  assert.equal(report.acceptance.unresolved[0].label,'records');
+  assert.equal(report.acceptance.allVerified,false);
+});
+
+test('check groups preserve independent evidence, suppress dependent reads and restore after a failure', {timeout:30000},async t=>{
+  const {s,runId,dir}=await manualRun(t,`
+import {test} from './kit/index';
+import {appendFileSync} from 'node:fs';
+async function inspectItem(name:string,actual:number){appendFileSync('calls',name);return actual}
+test('fork and join',async({lab})=>{
+  let value=0;
+  await lab.withRestore({label:'object',capture:async()=>value,verify:async n=>value===n,
+    restore:async n=>{value=n;appendFileSync('calls','!')}},async()=>{
+    value=1;
+    await lab.checkGroup([
+      {label:'A',dependsOn:[],expected:1,read:()=>inspectItem('A',2)},
+      {label:'C',dependsOn:['A'],expected:1,read:()=>inspectItem('C',1)},
+      {label:'B',dependsOn:[],requires:async()=>value===1,expected:1,read:()=>inspectItem('B',1)},
+      {label:'D',dependsOn:[],expected:1,read:()=>inspectItem('D',1)},
+      {label:'E',dependsOn:['B','D'],expected:1,read:()=>inspectItem('E',1)},
+      {label:'F',dependsOn:['B','C'],expected:1,read:()=>inspectItem('F',1)},
+    ]);
+  });
+});
+`,{purpose:'regression',requiredChecks:['A','B','C','D','E','F']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const a=report.cases[0].attempts[0];
+  assert.equal(a.status,'failed');
+  assert.deepEqual(a.checks.map(c=>c.label),['A','B','D','E'],a.error);
+  assert.equal(a.checks[0].actual,2);
+  assert.equal(report.run.outcome,'assertion_failed');
+  assert.equal(report.acceptance.fullRegression,false);
+  assert.deepEqual(report.acceptance.unresolved,[]);
+  assert.equal(await readFile(join(dir,'calls'),'utf8'),'ABDE!');
+  const rows=report.verification[0].checkResults;
+  assert.deepEqual(rows.map(c=>c.value),['failed','blocked','passed','passed','passed','blocked']);
+  assert.deepEqual(rows[1].blockedBy,['A']);
+  assert.deepEqual(rows[5].blockedBy,['C']);
+  assert.deepEqual((await s.call('run_report',{runId,brief:true})).exceptions[0].checkResults,rows);
+});
+
+test('check groups validate dependencies before reading, recheck changing state and fail closed on unknown errors', {timeout:30000},async t=>{
+  const {s,runId,dir}=await manualRun(t,`
+import {test} from './kit/index';
+import assert from 'node:assert/strict';
+import {appendFileSync} from 'node:fs';
+const item=(label:string,dependsOn:string[])=>({label,dependsOn,expected:true,
+  read:async()=>{appendFileSync('calls',label);return true;}});
+test('invalid',async({lab})=>{
+  for(const plan of [[item('A',[]),item('A',[])],[item('A',['B'])],
+    [item('X',[]),item('A',['B']),item('B',['A'])],[item('A',undefined)]]){
+    await assert.rejects(lab.checkGroup(plan),/检查依赖/);
+  }
+  await lab.check({label:'ok',actual:1,expected:1});
+});
+test('state',async({lab})=>{
+  let current=true;
+  try {
+    await lab.checkGroup([
+      {...item('G',['H']),requires:async()=>current},
+      {...item('H',[]),read:async()=>{current=false;return true;}},
+      {...item('I',[]),when:async()=>false},
+      item('J',[]),
+    ]);
+  } catch {}
+});
+test('unsafe',async({lab})=>{
+  await lab.checkGroup([{...item('K',[]),read:async()=>{throw Error('unexpected driver failure');}},item('L',[])]);
+});
+`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  assert.equal(await readFile(join(dir,'calls'),'utf8'),'J');
+  assert.deepEqual(report.verification.map(v=>v.status),['assertion_recorded','unsuccessful','unsuccessful']);
+  assert.deepEqual(report.verification[1].checkResults.map(r=>r.value),['blocked','passed','not_applicable','passed']);
+  assert.equal(report.cases[1].result,'failed');
+  assert.deepEqual(report.verification[2].checkResults.map(r=>r.value),['error','not_run']);
+  assert.match(report.cases[2].attempts[0].error,/unexpected driver failure/);
+  assert.equal(report.acceptance.allVerified,false);
+});
+
 test('workflow runs label debug separately and verify restoration from a fresh read', {timeout:30000},async t=>{
   const {s,runId}=await manualRun(t,`
 import {test} from './kit/index';
@@ -634,6 +1181,40 @@ const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>(
     screenshot:async({path})=>{shots++;await writeFile(path,png);}}
 })};
 `;
+
+test('WebView diagnostics respect lab.sensitive and retain only the public sample', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,screenFixture+`
+test('sample',async({lab})=>{
+  process.env.TESTLAB_ANDROID_SERIAL='fake';
+  const create=sdk.createAgentDeviceClient;
+  let reads=0;
+  sdk.createAgentDeviceClient=()=>{
+    const client=create();
+    client.capture.snapshot=async()=>{
+      reads++;
+      return {appId:'fixture',viewport:{width:1,height:1},
+        nodes:[{index:1,type:'android.webkit.WebView',rect:{x:0,y:0,width:1,height:1}}]};
+    };
+    return client;
+  };
+  const device=await openDevice({sdk,platform:'android',app:'fixture',serial:'fake'});
+  const sample=()=>device.sampleWebView({samePage:()=>true});
+  try {
+    const hidden=await lab.sensitive(sample);
+    if(hidden.status!=='unavailable'||reads||shots)throw Error('sensitive capture');
+    const visible=await sample();
+    // The fixture uses a valid grayscale PNG outside the sample decoder's RGB formats.
+    if(visible.status!=='unknown'||shots!==1)throw Error('unexpected sample');
+  } finally {await device.close();}
+});
+`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  const samples=attempt.observations.filter(o=>o.kind==='webViewSample');
+  assert.deepEqual(samples.map(o=>[o.status,o.samples,o.whiteSamples,o.spanMs]),[['unknown',0,0,0]]);
+});
 
 test('private nested step hides parent tail but not subsequent siblings', {timeout:30000},async t=>{
   const {s,runId}=await manualRun(t,screenFixture+`
@@ -753,6 +1334,53 @@ test('budget',async({lab})=>{
   assert.deepEqual(report.screenshots,{total:23,steps:23,cases:0,available:23,purged:0,reasons:{}});
 });
 
+test('report warns about implicit cold starts even on passing runs without counting foreground or sensitive steps',async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test,openDevice} from './kit/index';
+const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+  apps:{open:async()=>{},close:async()=>{}},sessions:{close:async()=>{}}
+})};
+test('restart',async({lab})=>{
+  process.env.TESTLAB_IOS_UDID='fake';
+  const d=await openDevice({sdk,platform:'ios',app:'demo',serial:'fake',screenshots:false});
+  try{
+    await d.launch();
+    await lab.step('reload',async()=>{await d.terminate();await d.launch()});
+    await lab.step('hidden',()=>lab.sensitive(async()=>{await d.terminate();await d.launch()}));
+    await lab.check({label:'done',actual:true,expected:true});
+  } finally{await d.close()}
+});`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  for(const brief of [true,false]){
+    const report=await s.call('run_report',{runId,brief});
+    assert.equal(report.run.state,'passed');
+    assert.equal(report.restartReview?.items[0].count,1);
+    assert.match(report.restartReview.next,/正常返回/);
+  }
+});
+
+test('report treats an offline Android device as the first environment incident and adds network guidance',async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test,openDevice} from './kit/index';
+const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+  apps:{open:async()=>{},close:async()=>{}},sessions:{close:async()=>{}}
+})};
+const androidState={androidForeground:async()=>true,androidBringToFront:async()=>true,androidNetwork:async()=>'offline'};
+test('offline',async({lab})=>{
+  process.env.TESTLAB_ANDROID_SERIAL='fake';
+  const d=await openDevice({sdk,androidState,platform:'android',app:'demo.app',serial:'fake',screenshots:false});
+  try{
+    await lab.check({label:'已登录',actual:false,expected:true});
+  } finally{await d.close()}
+});`);
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId,brief:true});
+  assert.equal(report.run.state,'failed');
+  assert.deepEqual(report.networkReview?.items[0].phases,['open','close']);
+  assert.match(report.networkReview.next,/环境受阻/);
+  assert.equal(report.exceptions?.[0]?.firstIncident?.reason,'offline');
+});
+
 test('device screenshots cover every step except an explicit lab.sensitive block', {timeout:30000}, async t=>{
   const {s,runId}=await manualRun(t,`
 import {test} from './kit/index';
@@ -864,6 +1492,12 @@ test('catalog launch: dynamic cases, per-platform proof, authoring isolation, an
     return client.call('run_report',{runId,brief:true});
   };
   assert.equal((await finish(draft)).acceptance.fullRegression,false);
+  const review=await client.rpc('tools/call',{name:'run_report',arguments:{runId:draft.runId,brief:true},
+    _meta:{'dolina/sourceConversation':'85bd78b1-f3f6-48a0-9e12-987481489d93'}});
+  const selection=JSON.parse(review.content[0].text).selection;
+  assert.equal(selection.catalogId,entry.id);
+  assert.equal(selection.partial,false);
+  assert.equal(selection.catalogKey,undefined);
   assert.equal((await page()).runs.length,0);
   assert.equal((await client.call('run_list',{purpose:'debug'})).length,1);
   const full={...shared,requestId:'both',purpose:'regression'};
@@ -954,9 +1588,33 @@ test('MCP selects a debug entry or an independent case without contaminating nor
   assert.equal(single.acceptance.fullRegression,false);
   assert.equal(single.cases.length,1);
   assert.equal(single.cases[0].title,'one @small');
+  const partial=JSON.parse((await run('run_report',{runId:single.run.runId})).content[0].text);
+  assert.equal(partial.selection.partial,true);
+  assert.equal(partial.selection.catalogId,undefined);
   const all=await finish((await start({...input,requestId:'all',select:{},purpose:'regression'})).runId);
   assert.equal(all.cases.length,2);
   assert.ok(all.cases.every(c=>!c.title.includes('tl-step')));
+});
+
+test('writing preflight reviews the saved suite without running it or losing helper results',async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-writing-')));
+  const project=join(dir,'suite'), file=join(project,'selection.spec.ts');
+  let s;
+  t.after(async()=>{await s?.close();await rm(dir,{recursive:true,force:true});});
+  await mkdir(project);
+  await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+  const common="throw Error('do not import')\nexport function select(rows){return rows.find(r=>r.name===target)}\n";
+  await writeFile(file,common);
+  s=await connect(project,join(dir,'store'),plugin);
+  const inspect=async()=> (await s.call('project_inspect',{draft:true,lessons:{query:'select'}})).preflight;
+  const first=await inspect();
+  assert.equal(first.reuse.matches.length,1);
+  assert.deepEqual(first.reuse.review.items,[]);
+  await writeFile(file,common+"lab.precondition({actual:before.length, expected:0})\n");
+  assert.deepEqual((await inspect()).reuse.review.items,[{file:'selection.spec.ts',line:3,kind:'empty-list'}]);
+  await writeFile(file,common+"lab.check({actual:after.length, expected:0})\n");
+  assert.deepEqual((await inspect()).reuse.review.items,[]);
 });
 
 test('MCP reuses local helpers across conversations, invalidates edits and runs both original cases after extraction', {timeout:60000}, async t=>{
@@ -1018,12 +1676,164 @@ test('${title}',async({lab})=>{
   assert.equal((await detail()).evidence[0]?.state,'passed');
 });
 
+test('MCP reuses recovery helpers without crediting branches that never ran or failed verification', {timeout:40000},async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-reuse-recovery-')));
+  const project=join(dir,'suite'),data=join(dir,'data');
+  let s;
+  t.after(async()=>{await s?.close();await rm(dir,{recursive:true,force:true});});
+  await mkdir(join(project,'helpers'),{recursive:true});
+  await cp(join(plugin,'templates/project/kit'),join(project,'kit'),{recursive:true});
+  await symlink(join(root,'node_modules'),join(project,'node_modules'),'junction');
+  await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+  const shared=join(project,'helpers/session.ts');
+  await writeFile(shared,`
+export async function readState(target){return target.ready?'ready':'missing'}
+export async function restoreState(target){target.ready=!target.stale}
+export async function readTotal(){return 1}
+export async function readOther(){return true}
+export async function readDependent(){return true}
+export async function verifyTarget(lab){
+  await lab.checkGroup([
+    {label:'核对分项合计',dependsOn:[],expected:2,read:readTotal},
+    {label:'核对其他属性',dependsOn:[],expected:true,read:readOther},
+    {label:'核对占比',dependsOn:['核对分项合计'],expected:true,read:readDependent}
+  ])
+}
+export async function prepare(lab,target){
+  await lab.ensure({label:'恢复项目上下文',read:()=>readState(target),recover:()=>restoreState(target)})
+}`);
+  await writeFile(join(project,'targets.spec.ts'),`
+import {test} from './kit/index';
+import {prepare as ensureTarget,verifyTarget,restoreState} from './helpers/session';
+test('ambiguous',async({lab})=>{
+  const target={ready:false};
+  await ensureTarget(lab,target);
+  await restoreState(target);
+  await lab.check({label:'unrelated',actual:false,expected:true});
+});
+test('uncertain',async({lab})=>{
+  const target={ready:false};
+  await lab.ensure({label:'context',read:async()=>target.ready?'ready':'missing',recover:async()=>{
+    await restoreState(target);
+    return 'unconfirmed';
+  }});
+  await lab.check({label:'unrelated',actual:false,expected:true});
+});
+test('grouped',async({lab})=>verifyTarget(lab));
+test('already ready',async({lab})=>{
+  const target={ready:true};
+  await ensureTarget(lab,target);
+  await lab.check({label:'ready',actual:target.ready,expected:true});
+});
+test('missing',async({lab})=>{
+  const target={ready:false};
+  await ensureTarget(lab,target);
+  await lab.check({label:'ready',actual:target.ready,expected:true});
+});
+test('later assertion',async({lab})=>{
+  await ensureTarget(lab,{ready:false});
+  await lab.check({label:'unrelated',actual:false,expected:true});
+});
+test('stale',async({lab})=>{
+  try {await ensureTarget(lab,{ready:false,stale:true});} catch {}
+  await lab.check({label:'other',actual:1,expected:1});
+});`);
+  s=await connect(project,data,plugin);
+  const lookup=async reuse=>(await s.call('project_inspect',{draft:true,reuse})).preflight.reuse.matches;
+  const detail=async name=>(await lookup({helper:'helpers/session.ts#'+name}))[0];
+  const run=async(grep,state)=>{
+    const {runId}=await s.call('run_start',{requestId:grep,projects:['api'],environment:'fixture',purpose:'debug',select:{grep}});
+    assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,state);
+    return runId;
+  };
+  const [method]=await lookup({query:'恢复项目上下文'});
+  assert.equal(method?.helper,'helpers/session.ts#prepare');
+  assert.deepEqual(new Set(method.calls),new Set(['helpers/session.ts#readState','helpers/session.ts#restoreState']));
+  assert.equal((await detail('restoreState')).affectedCount,6);
+  await run('already','passed');
+  assert.equal((await detail('readState')).evidence[0]?.state,'debug_passed');
+  assert.equal((await detail('restoreState')).unverified,true);
+  const verified=await run('missing','passed');
+  await s.close();
+  s=await connect(project,data,plugin);
+  assert.equal((await detail('restoreState')).evidence[0]?.runId,verified);
+  assert.equal((await detail('restoreState')).evidence[0]?.state,'debug_passed');
+  const partial=await run('later assertion','failed');
+  await s.close();
+  s=await connect(project,data,plugin);
+  const partialProof=(await detail('restoreState')).evidence[0];
+  assert.equal(partialProof.runId,partial);
+  assert.equal(partialProof.state,'recheck');
+  assert.equal(partialProof.local?.kind,'prerequisite');
+  assert.equal((await detail('prepare')).evidence[0]?.local,undefined);
+  assert.equal((await detail('readState')).evidence[0]?.local,undefined);
+  const preflight=(await s.call('project_inspect',{draft:true,lessons:{query:'restoreState'}})).preflight;
+  assert.equal(preflight.stepEvidence[0].helper,'helpers/session.ts#restoreState');
+  assert.deepEqual(preflight.lessons,[]);
+  assert.ok(!JSON.stringify(preflight.stepEvidence).includes('unrelated'));
+  for(const name of ['ambiguous','uncertain']){
+    const id=await run(name,'failed');
+    const [proof]=(await detail('restoreState')).evidence;
+    assert.equal(proof.runId,id);
+    assert.equal(proof.local,undefined);
+  }
+  await run('stale','failed');
+  assert.equal((await detail('restoreState')).evidence[0]?.local,undefined);
+  assert.equal((await detail('restoreState')).evidence[0]?.state,'recheck');
+  const [group]=await lookup({query:'核对分项合计'});
+  assert.equal(group?.helper,'helpers/session.ts#verifyTarget');
+  assert.deepEqual(new Set(group.calls),new Set(['readTotal','readOther','readDependent'].map(n=>'helpers/session.ts#'+n)));
+  assert.equal((await detail('readDependent')).affectedCount,1);
+  const grouped=await run('grouped','failed');
+  const report=await s.call('run_report',{runId:grouped});
+  assert.deepEqual(report.verification[0].checkResults.map(r=>r.value),['failed','passed','blocked']);
+  assert.equal((await detail('readOther')).evidence[0]?.state,'recheck');
+  assert.equal((await detail('readOther')).evidence[0]?.local?.kind,'groupCheck');
+  assert.equal((await detail('readTotal')).evidence[0]?.local,undefined);
+  assert.equal((await detail('verifyTarget')).evidence[0]?.local,undefined);
+  assert.equal((await detail('readDependent')).unverified,true);
+  await writeFile(shared,(await readFile(shared,'utf8'))+'\n');
+  assert.equal((await detail('prepare')).evidence[0]?.state,'changed');
+  assert.equal((await detail('readOther')).evidence[0]?.local,undefined);
+});
+
+test('index isolates callback usage for imported prerequisites and preserves the original methods',async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const {lookup}=await import((await import('node:url')).pathToFileURL(join(plugin,'dist/code-index.mjs')));
+  const tests=await realpath(await mkdtemp(join(tmpdir(),'testlab-shared-prerequisite-')));
+  t.after(()=>rm(tests,{recursive:true,force:true}));
+  await mkdir(join(tests,'helpers'));
+  await writeFile(join(tests,'helpers/plan.ts'),`
+    throw Error('never execute this module');
+    export async function inspectState(){return 'ready'}
+    export async function prepareState(){}
+    export const shared={label:'准备工作区',read:inspectState,recover:prepareState};
+    export const unused={label:'unrelated',read:inspectState};
+  `);
+  await writeFile(join(tests,'example.spec.ts'),`
+    import {shared as common,unused} from './helpers/plan';
+    async function open(lab){await lab.ensure(common)}
+    test('one',async({lab})=>open(lab));
+    test('two',async({lab})=>lab.withTestData({prepare:common},async()=>{}));
+    test('three',async({lab})=>lab.ensure(unused));
+  `);
+  const method=name=>lookup({tests},{helper:'helpers/plan.ts#'+name}).matches[0];
+  assert.equal(method('inspectState').affectedCount,3);
+  assert.equal(method('prepareState').affectedCount,2);
+  assert.equal(method('prepareState').unverified,true);
+  assert.equal(method('shared'),undefined);
+  const [caller]=lookup({tests},{helper:'example.spec.ts#open'}).matches;
+  assert.deepEqual(caller.purpose,['准备工作区']);
+  assert.deepEqual(new Set(caller.calls),new Set(['helpers/plan.ts#inspectState','helpers/plan.ts#prepareState']));
+});
+
 test('index isolates projects and teams, preserves closures and follows page objects without executing project code',async t=>{
   const pkg=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
   const {lookup,extract}=await import((await import('node:url')).pathToFileURL(join(pkg,'dist/code-index.mjs')));
   const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-static-')));
   t.after(()=>rm(dir,{recursive:true,force:true}));
-  const [a,b]=['a','b'].map(id=>({tests:join(dir,id),team:{scope:'team-1'}}));
+  const [a,b]=['a','b'].map(id=>({tests:join(dir,id),dir:join(dir,'data',id),team:{scope:'team-1'}}));
   for(const {tests} of [a,b]){
     await mkdir(join(tests,'pages'),{recursive:true});
     await writeFile(join(tests,'pages/reader.ts'),`
@@ -1107,4 +1917,283 @@ test('index isolates local validation evidence by team, build and experience res
   service.team={scope:'a'};
   add('r3','failed','a');
   assert.equal(result().evidence[0].state,'recheck');
+  const {suiteDigest,readSuite}=await import((await import('node:url')).pathToFileURL(join(pkg,'dist/team-files.mjs')));
+  const append=(run,seq,body)=>db.prepare('INSERT INTO events VALUES (?,?,?)').run(run,seq,JSON.stringify(body));
+  append('r3',0,{kind:'run.begin',inputDigest:suiteDigest(readSuite(tests,{complete:true}))});
+  const local={kind:'prerequisite',before:0,after:2};
+  const event={kind:'case.end',caseId:'inventory',project:'ios',helpers:[[row.key,row.signature]],
+    result:'failed',code:{state:'matched',closed:true},effects:[{key:row.key,...local}]};
+  db.prepare('UPDATE events SET body=? WHERE run=? AND seq=1').run(JSON.stringify(event),'r3');
+  assert.deepEqual(result().evidence[0].local,local);
+  append('r3',2,{...event,caseId:'second'});
+  assert.equal(result().evidence[0].local,undefined);
+  db.prepare("DELETE FROM events WHERE run='r3' AND seq=2").run();
+  assert.deepEqual(result().evidence[0].local,local);
+  add('r4','failed','a');
+  db.prepare("UPDATE events SET body=? WHERE run='r4'").run(JSON.stringify({kind:'retention.summary'}));
+  assert.equal(result().evidence[0].local,undefined);
+});
+
+test('assistance and manual prompts drop after verifying a shared method without hiding a changed result', {timeout:35000},async t=>{
+  // Same fixture and business rule throughout. The first run simulates one
+  // model choice and one user resolution. Only the project lookup is improved.
+  const useMethod=local=>[
+    "import {test} from './kit/index';import {readFileSync,existsSync} from 'node:fs';",
+    local?"import {find} from './helpers/find';":"const find=()=>undefined;",
+    "test('record total',async({lab})=>{",
+    "  const rows=JSON.parse(readFileSync('fixtures/records.json','utf8'));",
+    "  let item=find(rows);",
+    "  await lab.ensure({label:'match source',timeoutMs:10000,",
+    "    assist:{rule:'same object',observed:'two sources',options:['archive','live']},",
+    "    read:async(_,choice)=>{item??=rows.find(r=>r.source===choice);return item?.id===7?'ready':'unknown';}});",
+    "  await lab.waitForUser('Confirm ownership',async()=>find(rows)?.id===7||existsSync('.confirmed'),{timeoutMs:10000});",
+    "  await lab.check({label:'total',actual:item.total,expected:22});",
+    "});"
+  ].join('\n');
+  const options={assistance:true,purpose:'regression',requiredChecks:['total']};
+  const rows=[{id:3,source:'archive',total:22},{id:7,source:'live',total:22}];
+  const {s,dir,runId,meta,request,signal}=await manualRun(t,useMethod(false),options,false,{rows});
+  const call=async(name,args)=>{
+    const r=await s.rpc('tools/call',{name,arguments:args,_meta:meta});
+    assert.ok(!r.isError,r.content[0].text);
+    return JSON.parse(r.content[0].text);
+  };
+  const wait=runId=>call('run_status',{runId,waitFor:'completion',waitMs:8000});
+  const {assistance}=await wait(runId);
+  assert.equal(assistance.rule,'same object');
+  await call('run_assist',{runId,request:assistance.request,option:1});
+  const prompt=await request();
+  assert.equal(prompt.question,'Confirm ownership');
+  await writeFile(join(dir,'.confirmed'),'yes');
+  assert.equal((await signal(prompt.id,'recheck')).userWait,'ended');
+  assert.equal((await wait(runId)).state,'passed');
+  await rm(join(dir,'.confirmed'));
+  await mkdir(join(dir,'helpers'));
+  await writeFile(join(dir,'helpers/find.ts'),"export function find(rows){const matches=rows.filter(r=>r.id===7&&r.source==='live');return matches.length===1?matches[0]:undefined;}");
+  await writeFile(join(dir,'manual.spec.ts'),useMethod(true));
+  for(const [requestId,data] of [['same',rows],['reordered',[...rows].reverse()],['defect',[rows[0],{...rows[1],total:24}]]]){
+    await writeFile(join(dir,'fixtures/records.json'),JSON.stringify(data));
+    const {runId:next}=await call('run_start',{requestId,projects:['api'],environment:'fixture',...options});
+    const done=await wait(next);
+    assert.equal(done.assistance,undefined);
+    assert.equal(done.state,requestId==='defect'?'failed':'passed');
+    const events=await call('run_status',{runId:next,waitFor:'events'});
+    assert.doesNotMatch(JSON.stringify(events),/assist\.receipt|user\.wait/);
+    const report=await call('run_report',{runId:next});
+    const attempt=report.cases[0].attempts[0];
+    assert.equal(attempt.code.state,'matched');
+    assert.equal(attempt.checks[0].expected,22);
+    assert.equal(attempt.checks[0].actual,requestId==='defect'?24:22);
+    if(requestId==='defect')assert.equal(report.run.outcome,'assertion_failed');
+    else assert.equal(report.acceptance.fullRegression,true,JSON.stringify(report.acceptance));
+  }
+});
+
+// Supply a trusted release directory, never an existing user project. Exercise
+// the actual MCP processes as well as project-local copies of both SDKs.
+if(process.env.TESTLAB_LEGACY_PLUGIN){
+  const legacy=resolve(process.env.TESTLAB_LEGACY_PLUGIN);
+  const current=resolve(process.env.TESTLAB_STAGED_PLUGIN||'packages/plugin');
+  for(const [server,plugin] of Object.entries({legacy,current})){
+    for(const [sdk,source] of Object.entries({legacy,current})){
+      test('kit interoperability / service '+server+' / kit '+sdk,{timeout:60000},async t=>{
+        const dir=await realpath(await mkdtemp(join(tmpdir(),'tl-interop-')));
+        const project=join(dir,'suite');
+        let s;
+        t.after(async()=>{await s?.close();await rm(dir,{recursive:true,force:true});});
+        await cp(join(source,'templates/project/kit'),join(project,'kit'),{recursive:true});
+        await symlink(join(root,'node_modules'),join(project,'node_modules'),'junction');
+        await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+        await writeFile(join(project,'total.spec.ts'),`
+          import {test} from './kit/index';
+          import {existsSync} from 'node:fs';
+          test('price',async({lab})=>{
+            await lab.check({label:'total',actual:existsSync('../defect')?24:22,expected:22});
+          });`);
+        s=await connect(project,join(dir,'data'),plugin);
+        const {tools}=await s.rpc('tools/list',{});
+        const resume=tools.find(tool=>tool.name==='run_list').inputSchema.properties.resume;
+        if(server==='current')assert.equal(resume.type,'boolean');
+        for(const expected of ['passed','failed']){
+          if(expected==='failed')await writeFile(join(dir,'defect'),'1');
+          const args={requestId:expected,projects:['api'],environment:'fixture',purpose:'regression',requiredChecks:['total']};
+          const {runId}=await s.call('run_start',args);
+          assert.equal((await s.call('run_start',args)).runId,runId);
+          assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,expected);
+          const report=await s.call('run_report',{runId});
+          assert.equal(report.acceptance.fullRegression,expected==='passed');
+          const attempt=report.cases[0].attempts[0];
+          assert.equal(attempt.checks[0].expected,22);
+          assert.equal(attempt.checks[0].actual,expected==='passed'?22:24);
+          if(server==='current'&&sdk==='current')assert.equal(attempt.code.state,'matched');
+          t.diagnostic(JSON.stringify({expected,code:attempt.code?.state??'unavailable',resume:!!resume}));
+        }
+      });
+    }
+  }
+}
+
+test('hybrid observations follow their Playwright step and respect private work and skipCapture', {timeout:30000},async t=>{
+  for(const skipCapture of [true,false]){
+    const {s,runId}=await manualRun(t,screenFixture+`
+test('web checkpoints',async({lab})=>{
+  process.env.TESTLAB_ANDROID_SERIAL='fixture';
+  const create=sdk.createAgentDeviceClient;
+  sdk.createAgentDeviceClient=()=>{
+    const client=create();
+    client.capture.snapshot=async()=>({appId:'fixture',viewport:{width:100,height:100},
+      nodes:[{index:1,type:'android.webkit.WebView',rect:{x:0,y:0,width:100,height:100}}]});
+    return client;
+  };
+  const flags=[];
+  const device=await openDevice({sdk,platform:'android',app:'fixture',serial:'fixture',screenshots:false,
+    fallback:{observeWebView:async({includeNetwork})=>{flags.push(includeNetwork);}}});
+  const samePage=()=>true;
+  try{
+    const inspect=async()=>{
+      await device.observeWebView({samePage,includeNetwork:true,startedAt:performance.now(),
+        page:'fixture',context:'main',frame:'main',step:'private-step'});
+      // This deliberately invalid app identifier must fail before accessing ADB.
+      await device.hybrid({samePage,includeNetwork:true,
+        web:{origin:'https://private.example',path:'/private-path',locator:{strategy:'id',value:'private-target'}}});
+    };
+    await lab.step('internal',()=>lab.sensitive(inspect));
+    await lab.step('public',inspect);
+    if(flags.length!==2||flags[0]!==false||flags[1]!==${!skipCapture})throw Error('incorrect network policy');
+  }finally{await device.close();}
+});
+`,{skipCapture});
+    await s.call('run_status',{runId,waitFor:'completion'});
+    const report=await s.call('run_report',{runId});
+    const attempt=report.cases[0].attempts[0];
+    assert.equal(attempt.status,'passed',attempt.error);
+    assert.equal(attempt.observations.filter(o=>o.kind==='webViewTarget').length,1);
+    const steps=attempt.steps.filter(x=>x.evidence?.some(e=>e.data?.kind==='webViewTarget'));
+    assert.deepEqual(steps.map(step=>step.title),['public']);
+    assert.doesNotMatch(JSON.stringify(attempt),/private-target|private-path|private\.example/);
+  }
+});
+
+test('hybrid session recovery rereads membership after a lost tap and leaves guest checks alone', {timeout:30000},async t=>{
+  const {s,runId}=await manualRun(t,screenFixture+`
+test('hybrid session',async({lab})=>{
+  process.env.TESTLAB_ANDROID_SERIAL='fixture';
+  let member=false,taps=0;
+  const create=sdk.createAgentDeviceClient;
+  sdk.createAgentDeviceClient=()=>{
+    const client=create();
+    client.capture.snapshot=async()=>({appId:'fixture.app',viewport:{width:300,height:500},nodes:[
+      {index:1,type:'android.webkit.WebView',packageName:'fixture.app',rect:{x:0,y:0,width:300,height:500}},
+      {index:2,ref:'session',text:member?'Member':'Sign in'}
+    ]});
+    client.interactions.press=async()=>{taps++;member=true;throw Error('private receipt detail')};
+    return client;
+  };
+  const device=await openDevice({sdk,platform:'android',app:'fixture.app',serial:'fixture',dialogs:[],screenshots:false});
+  const samePage=tree=>tree.appId==='fixture.app';
+  const target=value=>({samePage,native:{strategy:'text',value}});
+  const visible=async value=>(await device.hybrid(target(value))).status==='ready';
+  const session=goal=>({
+    label:'session',
+    read:async()=>{
+      if(await visible(goal))return 'ready';
+      return goal==='Member'&&await visible('Sign in')?'missing':'unknown';
+    },
+    recover:async()=>{
+      try{
+        await device.hybrid({...target('Sign in'),action:'tap',
+          after:tree=>tree.nodes.some(node=>node.text==='Member')});
+      }catch(error){
+        if(error.code!=='ACTION_UNCERTAIN')throw error;
+        return 'unconfirmed';
+      }
+    }
+  });
+  try{
+    await lab.ensure(session('Sign in'));
+    await lab.check({label:'guest',actual:taps,expected:0});
+    await lab.ensure(session('Member'));
+    await lab.ensure(session('Member'));
+    await lab.check({label:'member',actual:[await visible('Member'),taps],expected:[true,1]});
+  }finally{await device.close();}
+});
+`,{purpose:'debug',skipCapture:true});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  assert.deepEqual(attempt.observations.filter(o=>o.kind==='prerequisite').map(o=>o.value),
+    ['ready','missing','dispatch','unconfirmed','ready','ready']);
+  assert.doesNotMatch(JSON.stringify(report),/private receipt detail/);
+});
+
+test('new conversation gets a read-only repair review only for a proven changed helper, then a dependency revokes the lesson',
+  {timeout:45000},async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-learning-')));
+  const project=join(dir,'suite'),data=join(dir,'data');
+  let client;
+  t.after(async()=>{await client?.close();await rm(dir,{recursive:true,force:true});});
+  await mkdir(join(project,'helpers'),{recursive:true});
+  await cp(join(plugin,'templates/project/kit'),join(project,'kit'),{recursive:true});
+  await symlink(join(root,'node_modules'),join(project,'node_modules'),'junction');
+  await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+  const amounts=join(project,'helpers/amounts.ts'),rates=join(project,'helpers/rates.ts');
+  const helper='helpers/amounts.ts#total';
+  await writeFile(rates,'export const factor=100');
+  await writeFile(amounts,"import {factor} from './rates';export function total(row){return row.list/factor}");
+  await writeFile(join(project,'helpers/count.ts'),'export function count(rows){return rows.length}');
+  await writeFile(join(project,'orders.spec.ts'),`
+    import {test} from './kit/index';
+    import {count} from './helpers/count';
+    import {total} from './helpers/amounts';
+    test('订单金额',async({lab})=>{
+      const rows=[{list:1800,paid:1200}];
+      await lab.checkGroup([
+        {label:'订单数',dependsOn:[],read:()=>count(rows),expected:1},
+        {label:'金额',dependsOn:[],read:()=>total(rows[0]),expected:12}
+      ]);
+    });`);
+  let owner='qa-one';
+  client=await connect(project,data,plugin);
+  const call=async(name,args,source=owner)=>{
+    const r=await client.rpc('tools/call',{name,arguments:args,_meta:{'dolina/sourceConversation':source}});
+    assert.ok(!r.isError,r.content[0].text);
+    return JSON.parse(r.content[0].text);
+  };
+  const run=async(requestId,purpose='regression')=>{
+    const {runId}=await call('run_start',{requestId,projects:['api'],environment:'fixture',purpose,requiredChecks:['订单数','金额']});
+    await call('run_status',{runId,waitFor:'completion'});
+    return call('run_report',{runId});
+  };
+  const inspect=async()=>(await call('project_inspect',{draft:true,lessons:{query:'订单金额'}})).preflight;
+  const first=await run('original');
+  assert.equal(first.run.state,'failed');
+  const failedRunId=first.run.runId,caseId=first.cases[0].caseId;
+  await call('diagnosis_save',{runId:failedRunId,caseId,category:'test',verified:['采用了原价']});
+  await client.close();
+  owner='qa-two';
+  client=await connect(project,data,plugin);
+  assert.equal((await inspect()).stepEvidence[0].runId,failedRunId);
+  await writeFile(amounts,"import {factor} from './rates';export function total(row){return row.paid/factor}");
+  assert.equal((await run('try','debug')).lessonReview,undefined);
+  const fixed=await run('verify'),runId=fixed.run.runId;
+  assert.equal(fixed.acceptance.fullRegression,true,JSON.stringify(fixed.errors));
+  assert.deepEqual(fixed.lessonReview?.methods,[helper]);
+  assert.equal(fixed.lessonReview.failedRunId,failedRunId);
+  assert.deepEqual((await call('run_report',{runId,brief:true})).lessonReview,fixed.lessonReview);
+  assert.equal((await call('run_report',{runId},'other')).lessonReview,undefined);
+  assert.deepEqual((await inspect()).lessons,[]);
+  const saved=await call('project_lesson_save',{failedRunId,runId,helper,problem:'订单金额不对',solution:'按实付分值合计后换算'});
+  assert.equal(saved.recheck,false);
+  assert.equal((await call('run_report',{runId})).lessonReview,undefined);
+  await client.close();
+  owner='qa-three';
+  client=await connect(project,data,plugin);
+  assert.equal((await inspect()).lessons[0].helper,helper);
+  await writeFile(rates,'export const factor=10');
+  const stale=(await inspect()).lessons[0];
+  assert.equal(stale.reason,'helper_changed');
+  assert.equal(stale.solution,undefined);
+  assert.equal(stale.helper,undefined);
 });

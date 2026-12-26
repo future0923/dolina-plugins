@@ -6,6 +6,7 @@ use gpui_kit::StyledImage as _;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Artifact {
     pub title: Option<String>,
+    pub step_number: Option<usize>,
     pub step_id: Option<String>,
     pub id: String,
     pub(super) name: String,

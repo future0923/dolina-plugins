@@ -45,8 +45,9 @@ pub(super) struct Row {
 pub(super) struct Disclosure {
     pub expanded: bool,
     pub selected: Option<usize>,
+    scroll: ScrollHandle,
 }
-fn show(
+pub(super) fn show(
     target: Target,
     frames: Rc<Vec<GalleryImage>>,
     index: usize,
@@ -159,9 +160,16 @@ pub(super) fn trace<T: 'static>(
     }
     let mut body = v_flex().w_full().min_w_0().child(line);
     if state.expanded {
+        let wheel = state.scroll.clone();
         let mut list = v_flex()
             .id("tl-actions-list")
             .max_h(px(296.))
+            .track_scroll(&state.scroll)
+            .on_scroll(move |_, _, cx| {
+                if wheel.max_offset().y > px(0.) {
+                    cx.stop_propagation()
+                }
+            })
             .overflow_y_scroll()
             .pl(px(12.))
             .border_l_1()
@@ -255,113 +263,6 @@ pub(super) fn trace<T: 'static>(
         body = body.child(list);
     }
     body.into_any_element()
-}
-
-pub(super) fn rows(target: &Target, r: &Report) -> Vec<Row> {
-    let mut rows = vec![];
-    for case in &r.cases {
-        let os = dashboard::platform_label(&r.platforms, &case.project);
-        for (i, step) in case.trace.iter().enumerate() {
-            let number = case.step_count.saturating_sub(case.trace.len()) + i + 1;
-            let title = format!("{os} · 第 {number} 步 · {}", step.label());
-            let images = case
-                .frames
-                .iter()
-                .filter(|f| f.step_id.as_deref() == Some(step.step_id.as_str()))
-                .map(|f| picture(target, &r.run.run_id, f, title.clone()))
-                .collect();
-            rows.push(Row {
-                images,
-                title,
-                detail: case.title.clone(),
-                ms: step.duration_ms.unwrap_or(0),
-                state: case
-                    .step_states
-                    .get(number - 1)
-                    .copied()
-                    .unwrap_or_else(|| step.state(true))
-                    .settled(case.result.is_none() && r.run.state == "running"),
-            });
-        }
-        for frame in case.frames.iter().filter(|f| {
-            !case
-                .trace
-                .iter()
-                .any(|s| f.step_id.as_deref() == Some(s.step_id.as_str()))
-        }) {
-            let title = format!("{os} · {}", frame.title.as_deref().unwrap_or(&case.title));
-            rows.push(Row {
-                images: vec![picture(target, &r.run.run_id, frame, title.clone())],
-                title,
-                detail: case.title.clone(),
-                ms: 0,
-                state: StepState::Passed,
-            });
-        }
-        if !case.frames.is_empty() || !case.trace.is_empty() {
-            continue;
-        }
-        for a in &case.attempts {
-            for (index, step) in a
-                .steps
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.in_tree() || s.artifacts.iter().any(|x| x.is_image()))
-            {
-                let title = format!(
-                    "{os} · 第 {} 步 · {}",
-                    a.displayed_step_number(index),
-                    step.label()
-                );
-                let images = step
-                    .artifacts
-                    .iter()
-                    .filter(|m| m.is_image() && !m.purged)
-                    .map(|m| picture(target, &r.run.run_id, m, title.clone()))
-                    .collect();
-                rows.push(Row {
-                    title,
-                    images,
-                    state: step.state(case.result.is_none() && r.run.state == "running"),
-                    ms: step.duration_ms.unwrap_or(0),
-                    detail: format!(
-                        "{} · {}\n{}",
-                        case.title,
-                        step.semantic
-                            .as_deref()
-                            .or(step.category.as_deref())
-                            .unwrap_or("test.step"),
-                        step.error
-                            .as_deref()
-                            .map(plain_error)
-                            .unwrap_or_else(|| if step.skipped {
-                                "跳过"
-                            } else if step.duration_ms.is_none() {
-                                "进行中"
-                            } else {
-                                "通过"
-                            }
-                            .into())
-                    ),
-                });
-            }
-            for m in a.artifacts.iter().filter(|m| m.is_image() && !m.purged) {
-                let title = format!("{os} · {}", case.title);
-                rows.push(Row {
-                    images: vec![picture(target, &r.run.run_id, m, title.clone())],
-                    title,
-                    detail: m.name.clone(),
-                    ms: 0,
-                    state: if a.error.is_some() {
-                        StepState::Failed
-                    } else {
-                        StepState::Passed
-                    },
-                });
-            }
-        }
-    }
-    rows
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,7 @@
 # Dolina Test Lab 实施规格
 
+异常判断、局部继续、运行中协助和用例完善按[专项实施路线](TEST_LAB_RECOVERY_PLAN.md)接续。进度以工作包的验收记录为准。
+
 2026-12-12 · [Test Lab 清单](../packages/plugin/dolina-plugin.json)使用 `testlab.mobile`、声明式 API `^1.6`，为安装和工具授权提供身份。插件目录 `plugins/testlab` 包含 GPUI 页面、测试服务、套件和可选的团队服务。宿主提供[公共 SDK](../../../../Dolina/docs/PLUGIN_NATIVE_SDK.md)，产品边界见[总体设计](TEST_LAB_DESIGN.md)。
 
 ### 安装与升级

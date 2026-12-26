@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { connect } from 'node:net';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import {bundledWriter, writerState} from './writer.mjs';
+import {bundledWriter, startupBusy, startupBusyExit, writerState} from './writer.mjs';
 import { endpoint, installation } from './location.mjs';
 
 const { socketPath, dir, project } = endpoint();
@@ -39,11 +40,14 @@ async function matches(socket) {
 // Even a short-lived probe resets the old server's 1.5 s idle timer.
 // Other relays for this release wait passively for that socket to go away.
 // A stale marker cannot hide a replacement or block future starts.
-const inode=()=>lstatSync(socketPath,{throwIfNoEntry:false})?.ino;
+const pipe=process.platform==='win32';
+const inode=()=>pipe?null:lstatSync(socketPath,{throwIfNoEntry:false})?.ino;
 async function waitForIdle(ino,mark) {
-  const path=socketPath+'.'+ino+'.'+installation.slice(0,16);
+  const suffix=installation.slice(0,16);
+  const path=pipe?join(dir,'relay-wait-'+suffix):socketPath+'.'+ino+'.'+suffix;
   let owner=false;
   if(mark) {
+    if(pipe)mkdirSync(dir,{recursive:true});
     try {mkdirSync(path,{mode:0o700});owner=true;}
     catch(error){if(error.code!=='EEXIST')throw error;}
   } else {
@@ -51,6 +55,9 @@ async function waitForIdle(ino,mark) {
     if(!parked||Date.now()-parked.mtimeMs>3000)return;
   }
   try {
+    // A named pipe has no filesystem inode to poll. Leave the old server
+    // untouched through its idle window, then re-probe once on a new pipe.
+    if(pipe){await delay(1900);return;}
     const until=Date.now()+2200;
     while(inode()===ino) {
       if(Date.now()>=until)throw Error(busy);
@@ -71,25 +78,41 @@ function start() {
   let failed;
   child.once('error', error => { failed=error; });
   child.unref();
-  return ()=>{if(failed)throw failed;};
+  return ()=>{
+    if(failed)throw failed;
+    return !native&&child.exitCode===startupBusyExit;
+  };
 }
 async function attach() {
   let checkChild;
+  let waitedForPipe=false;
+  let backoff=40;
   const until=Date.now()+6500;
   while(Date.now()<until) {
-    checkChild?.();
+    const lostLock=checkChild?.();
+    if(lostLock)checkChild=undefined;
     const ino=inode();
     if(ino!==undefined)await waitForIdle(ino,false);
     let socket;
     try {socket=await open();} catch (error) {
       if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error;
-      checkChild??=start();
-      await delay(40);
+      // The previous socket can vanish before SQLite releases the database.
+      // Retry only startup admission, before forwarding any caller input.
+      if(!checkChild&&!lostLock){
+        try {checkChild=start();}
+        catch(error){if(!startupBusy(error))throw error;}
+      }
+      await delay(checkChild?40:backoff);
+      if(!checkChild)backoff=Math.min(backoff*2,320);
       continue;
     }
     if(await matches(socket))return socket;
     socket.destroy();
-    if(ino!==undefined)await waitForIdle(ino,true);
+    if(pipe&&waitedForPipe)throw Error(busy);
+    if(ino!==undefined){
+      await waitForIdle(ino,true);
+      waitedForPipe=pipe;
+    }
   }
   throw Error('Test Lab 服务启动超时');
 }

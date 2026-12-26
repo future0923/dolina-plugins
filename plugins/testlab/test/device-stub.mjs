@@ -12,7 +12,9 @@ export function stageDeviceStub(data) {
   const entry=join(pkg,'dist','src','index.js');
   mkdirSync(join(pkg,'dist','src'),{recursive:true});
   writeFileSync(join(pkg,'package.json'),JSON.stringify({type:'module',version:JSON.parse(lock).packages[''].dependencies['agent-device']}));
-  writeFileSync(entry,'export const ensureDaemon=async()=>({started:true}), stopDaemon=async()=>{};');
+  writeFileSync(entry,`export const ensureDaemon=async()=>({started:true,daemon:{pid:process.pid}}),
+    stopDaemon=async()=>({stopped:true,mode:'graceful',cleanupConfidence:'known',
+      providerReleases:{status:'completed',pending:[]},claimsOrphaned:[],claimsSuperseded:[],claimsUnattributable:[]});`);
   writeFileSync(join(dir,marker),id);
   return entry;
 }

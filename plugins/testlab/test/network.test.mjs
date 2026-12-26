@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {X509Certificate} from 'node:crypto';
+import {createHash,X509Certificate} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
 import {mkdtemp,rm,writeFile,symlink} from 'node:fs/promises';
 import http from 'node:http';
@@ -28,8 +28,17 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   await assert.rejects(configure(s,{...device,domains:'*.test'},true),/完整/);
   await assert.rejects(configure(s,{...device,id:'other'},true),/登记/);
   assert.equal(status(s,device).state,'unconfigured');
+  assert.equal(status(s,device).pac.wifi,'unverified');
   const result=await configure(s,device,true);
   assert.equal(result.state,'waiting');
+  assert.equal(result.pac.relay,'active');
+  assert.equal(result.pac.address,'http://127.0.0.1:8879/proxy.pac');
+  assert.deepEqual(result.settings,{bind:device.bind,peer:device.peer,domains:device.domains});
+  // A previous process can have died after recording the start, without
+  // recording a stop. Its old address is not evidence about this Wi-Fi.
+  const reopened={...s,network:null};
+  assert.equal(status(reopened,device).pac.relay,'no_stop_receipt');
+  assert.equal(status(reopened,device).pac.wifi,'unverified');
   assert.equal(status(s,{...device,id:'other'}).state,'unconfigured');
   assert.equal(result.visited,false);
   const setup=(await get('/setup')).toString();
@@ -69,6 +78,7 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   assert.match(Buffer.concat(text).toString(),/代理已连接/);
   for(let i=0;i<30&&!s.network.connected;i++)await delay(10);
   assert.equal(status(s,device).state,'connected');
+  assert.equal(status(s,device).pac.wifi,'unverified');
   assert.equal(status(s,device).tlsFailure,undefined);
   assert.equal(status(s,device).tlsError,false);
   assert.equal(events.length,0);
@@ -105,7 +115,11 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   const exited=once(s.network.child,'close');
   assert.equal((await configure(s,{...device,action:'stop'},true)).state,'off');
   await exited;
+  assert.equal(status(reopened,device).pac.relay,'manual');
+  assert.equal(status(reopened,device).pac.wifi,'unverified');
+  assert.equal(status(reopened,{...device,id:'other'}).pac.address,undefined);
   assert.equal(events.at(-1).state,'disconnected');
+  assert.equal(events.at(-1).reason,'manual');
   assert.equal(events.at(-1).run,'two');
   await configure(s,device,true);
   const stopped=once(s.network.child,'close');
@@ -113,6 +127,23 @@ test('staged proxy accepts only explicit device configuration and a verified HTT
   assert.equal(status(s,device).state,'unconfigured');
   await stopped;
   assert.equal(s.network,null);
+  assert.equal(status(s,device).pac.address,undefined);
+  s.team.scope='A';
+  assert.equal(status(reopened,device).pac.relay,'scope_changed');
+  await configure(s,device,true);
+  const crashed=once(s.network.child,'close');
+  s.network.child.kill();
+  await crashed;
+  assert.equal(status(reopened,device).pac.relay,'relay_exit');
+  assert.equal(status(reopened,device).state,'off');
+  t.mock.timers.enable({apis:['setTimeout']});
+  await configure(s,device,true);
+  const timedOut=once(s.network.child,'close');
+  t.mock.timers.tick(7200000);
+  assert.equal(s.network,null);
+  await timedOut;
+  assert.equal(status(reopened,device).pac.relay,'timeout');
+  assert.equal(status(reopened,device).pac.wifi,'unverified');
 });
 test('correlation uses start time, retry, platform and unique deepest step; lists exclude bodies',()=>{
   const step=(stepId,atMs,durationMs,parentId)=>({category:'test.step',stepId,atMs,durationMs,parentId});
@@ -212,4 +243,50 @@ test('environment hints never copy secrets, follow links or guess among test env
   await writeFile(join(dir,'external'),JSON.stringify({staging}));
   await symlink('external',file);
   assert.deepEqual(await projectDomain(dir),{});
+});
+
+test('network history distinguishes skipped capture, interruption and empty results without claiming a Wi-Fi change',()=>{
+  const params={projects:['ios','android'],skipCapture:true};
+  const s={row:()=>({params:JSON.stringify(params)}),report:()=>({})};
+  const skipped=queryNetwork(s,{runId:'one'});
+  assert.equal(skipped.state,'off');
+  assert.equal(skipped.captureSkipped,true);
+  assert.equal(skipped.pac.wifi,'unverified');
+  assert.match(skipped.pac.next,/network_status/);
+  params.projects=['api'];
+  assert.equal(queryNetwork(s,{}).pac,undefined);
+  params.projects=['ios'];
+  delete params.skipCapture;
+  assert.equal(queryNetwork(s,{}).captureSkipped,false);
+  assert.equal(queryNetwork(s,{}).pac,undefined);
+  s.report=()=>({network:correlate(new Map(),[
+    {kind:'network.state',platform:'ios',state:'connected'},
+    {kind:'network.state',platform:'ios',state:'disconnected',reason:'timeout'},
+  ])});
+  const lost=queryNetwork(s,{stepId:'filtered'});
+  assert.equal(lost.pac.wifi,'unverified');
+  assert.equal(lost.pac.relay,'timeout');
+  assert.equal(lost.pac.address,undefined);
+  params.team={scope:'another'};
+  assert.throws(()=>queryNetwork(s,{}),/RUN_NOT_FOUND/);
+});
+
+test('legacy PAC settings never prove a stop or identify another Wi-Fi, device or team',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'tl-proxy-legacy-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const s={dir},key=createHash('sha256').update(JSON.stringify([null,'android:one'])).digest('hex');
+  const file=join(dir,'proxy-'+key+'.json');
+  const legacy={bind:'192.168.0.2',peer:'192.168.0.3',domains:'api.demo.test'};
+  await writeFile(file,JSON.stringify(legacy));
+  const args={platform:'android',id:'one'};
+  const result=status(s,args);
+  assert.deepEqual(result.settings,legacy);
+  assert.equal(result.pac.relay,'unknown');
+  assert.equal(result.pac.wifi,'unverified');
+  assert.equal(result.pac.address,'http://192.168.0.2:8879/proxy.pac');
+  assert.equal(status(s,{platform:'ios',id:'one'}).pac.address,undefined);
+  assert.equal(status({...s,team:{scope:'B'}},args).pac.address,undefined);
+  await writeFile(file,JSON.stringify({...legacy,bind:'192.168.0.2/path',relay:{reason:'other'}}));
+  assert.equal(status(s,args).pac.address,undefined);
+  assert.equal(status(s,args).pac.relay,'unknown');
 });

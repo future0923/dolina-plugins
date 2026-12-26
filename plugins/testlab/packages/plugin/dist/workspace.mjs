@@ -1,4 +1,5 @@
-import {catalog,delivery} from './catalog.mjs';
+import {catalog,delivery,selections,usesTestData} from './catalog.mjs';
+import {launchOptions} from './run-targets.mjs';
 import {experience} from './project-lessons.mjs';
 import {guardTeam,teamOverview} from './mysql-team.mjs';
 import {writePrivate} from './team.mjs';
@@ -73,36 +74,85 @@ function snapshot(service) {
 
 // The host serializes reads on one MCP transport. Never occupy that
 // transport while Xcode checks a paired phone or captures a simulator.
-function inventory(service,refresh) {
+function inventory(service,refresh,poll=false) {
+  const owner=snapshot(service);
   let scan=service.workspaceInventory;
-  if (!scan || (!scan.pending && (refresh || Date.now()-scan.at>ttl))) {
-    scan={at:Date.now(),value:deviceList()};
+  if(scan?.owner&&scan.owner!==owner)scan=undefined;
+  if(scan)scan.owner??=owner;
+  // A poll collects a request, even if the client was asleep past the TTL.
+  // Only a new request should expire an unread result and start another scan.
+  if(poll&&!refresh&&scan?.unread)return scan;
+  if (!scan || (!scan.pending && (refresh || Date.now()-scan.at>=ttl))) {
+    const {last,lastAt}=scan??{};
+    scan={at:Date.now(),owner,...(last&&Date.now()-lastAt<ttl&&{last,lastAt})};
     service.workspaceInventory=scan;
   }
   return scan;
 }
 
+// Dashboard only. A hung external tool must not consume the desktop's entire
+// polling window. Stop the child and discard any answer that arrives late.
+// Use fixed stage names and aggregate times, never paths, device IDs or output.
+function fleetTimer() {
+  const start=performance.now(), stages={};
+  async function stage(name,work,limit) {
+    const at=performance.now(), budget=Math.min(limit,10_000-(at-start));
+    const info=stages[name]??={count:0,maxMs:0,timeouts:0,failed:0};
+    const controller=new AbortController();
+    let timer;
+    info.count++;
+    try {
+      if(budget<=0)throw new DOMException('设备检测超时','TimeoutError');
+      const timeout=new Promise((_,reject)=>{
+        timer=setTimeout(()=>{
+          reject(new DOMException('设备检测超时','TimeoutError'));
+          controller.abort();
+        },budget);
+      });
+      return await Promise.race([work(controller.signal),timeout]);
+    } catch(error) {
+      if(error.name==='TimeoutError'||error.killed)info.timeouts++;
+      else info.failed++;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      info.maxMs=Math.max(info.maxMs,Math.round(performance.now()-at));
+    }
+  }
+  return {stage,summary:()=>({durationMs:Math.round(performance.now()-start),stages})};
+}
+
 function readFleet(service,scan) {
   if (!scan.pending) {
-    scan.pending=scan.value.then(data=>fleet(service,data)).then(data=>{
-      scan.last=data;
-      return data;
+    const timer=fleetTimer();
+    scan.error=undefined;
+    scan.value??=deviceList({stage:timer.stage});
+    const current=()=>service.workspaceInventory===scan&&(!scan.owner||snapshot(service)===scan.owner);
+    scan.pending=timer.stage('inventory',()=>scan.value,7000).then(data=>{
+      if(!current())throw Error('工作副本或设备已切换');
+      return fleet(service,data,{stage:timer.stage,current});
+    }).then(data=>{
+      scan.last={...data,fleetTiming:timer.summary()};
+      scan.lastAt=Date.now();
+      return scan.last;
     }).finally(()=>{scan.pending=undefined;});
   }
   return scan.pending;
 }
 
 function deviceSection(service,refresh,poll) {
-  const scan=inventory(service,refresh);
+  const scan=inventory(service,refresh,poll);
   if (poll && scan.error) {
     service.workspaceInventory=undefined;
     throw scan.error;
   }
-  if (poll && !scan.pending && scan.last) return scan.last;
-  if (!scan.pending) {
-    scan.error=undefined;
-    readFleet(service,scan).catch(error=>{scan.error=error;});
+  if (poll && !scan.pending && scan.last && scan.value) {
+    scan.unread=false;
+    const ageMs=Math.max(0,Date.now()-scan.at);
+    return {...scan.last,fleetTiming:{...scan.last.fleetTiming,ageMs,stale:ageMs>=ttl}};
   }
+  scan.unread=true;
+  if (!scan.pending)readFleet(service,scan).catch(error=>{scan.error=error;});
   return {pending:true};
 }
 
@@ -110,7 +160,7 @@ const transient = new Set([
   'PROTOCOL_CONNECTION_LOST','ECONNRESET','ECONNREFUSED','ETIMEDOUT','EPIPE',
   'EHOSTUNREACH','ENETUNREACH','EAI_AGAIN','ER_CON_COUNT_ERROR',
 ]);
-const sections = new Set(['open','overview','experience','cases','devices','deviceStatus']);
+const sections = new Set(['open','overview','experience','cases','devices','deviceStatus','launchOptions']);
 
 // Keep one local diagnostic for a failed read. Never persist the driver message,
 // SQL, addresses, arguments or credentials, even if the original error contains them.
@@ -146,6 +196,13 @@ export async function readWorkspace(service,args,managed=false) {
       await guardTeam(service);
       if (team!==service.team || service.switching) throw Error('工作副本已切换');
       stage='snapshot';
+      if (args.section==='launchOptions') {
+        if (!managed || args.runId!==undefined) throw Error('请从用例列表打开运行窗口');
+        const directory=service.tests;
+        const options=await launchOptions(service,selections(service),args.catalogKey,args.refresh===false);
+        if (service.switching || team!==service.team || directory!==service.tests) throw Error('工作副本已切换');
+        return {...options,testData:usesTestData(service,args.catalogKey)};
+      }
       if (args.catalogKey!==undefined || args.runId!==undefined) return {delivery:delivery(service,args)};
       return await workspace(service,args);
     } catch (error) {
@@ -185,8 +242,8 @@ export async function workspace(service, {refresh=false,section}={}) {
       cache.at=Date.now();
     }
     const inventory=service.workspaceInventory;
-    const recent=inventory && Date.now()-inventory.at<ttl ? inventory.last : undefined;
-    return {...cache.history,...catalog(service),...recent,experience:cache.experience,service:info,
+    const recent=inventory?.owner===cache && Date.now()-inventory.lastAt<ttl ? inventory.last : undefined;
+    return {...cache.history,...catalog(service,{definitions:true}),...recent,experience:cache.experience,service:info,
       split:true,cached,mysql,teamProject,hasDevices:!!recent,hasExperience:!!cache.experience};
   }
   if (section!==undefined) throw Error('未知的工作区分区');
@@ -194,5 +251,5 @@ export async function workspace(service, {refresh=false,section}={}) {
   const [data,teamCases]=await Promise.all([readFleet(service,inventory(service,refresh)),
     mysql ? teamOverview(service) : undefined]);
   if (team!==service.team) throw Error('工作副本已切换');
-  return {mysql,teamProject,experience:experience(service),teamCases,...catalog(service),...history(service),...data,service:info};
+  return {mysql,teamProject,experience:experience(service),teamCases,...catalog(service,{definitions:true}),...history(service),...data,service:info};
 }

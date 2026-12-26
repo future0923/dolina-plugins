@@ -368,6 +368,12 @@ impl Tools for Replay {
                 Some("open" | "overview") => Ok(json!({"split":true,"runs":list(),"catalog":self.catalog,"catalogIssue":self.catalog_issue,
                     "mysql":self.team_cases.is_some()})),
                 Some("cases") => Ok(json!({"teamCases":self.team_cases})),
+                Some("launchOptions") if args["catalogKey"]=="two" => Ok(json!({"environment":"local","targets":[]})),
+                Some("launchOptions") => Ok(json!({"environment":"device","testData":true,"checking":args["refresh"]==false,"targets":[
+                    {"platform":"android","device":"off","name":"Offline","unavailable":"离线"},
+                    {"platform":"android","device":"pixel","name":"Pixel","appId":"com.example.android","appName":"DemoShop"},
+                    {"platform":"ios","device":"phone","name":"iPhone","appId":"com.example.ios","appName":"DemoShop","selected":true}
+                ]})),
                 Some("experience") => Ok(json!({
                     "experience":self.experience.lock().unwrap().clone().unwrap_or(json!({}))
                 })),
@@ -529,8 +535,9 @@ impl Tools for Replay {
             }}}));
         }
         if tool == "device_unregister" {
+            let kind = args["kind"].as_str().unwrap_or("device");
             self.devices.lock().unwrap().retain(|d| {
-                d["kind"] != "device" || d["id"] != args["id"] || d["platform"] != args["platform"]
+                d["kind"] != kind || d["id"] != args["id"] || d["platform"] != args["platform"]
             });
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
             return Ok(json!({"structuredContent":args}));
@@ -853,6 +860,7 @@ mod visual {
         menu::{Menu, MenuLine},
         sdk::{self, project::*, references, storage},
     };
+    use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
     use gpui_kit::{Entity, TestAppContext, VisualTestContext, test::TestWindowExt as _};
 
     // No filesystem or Git access is granted by this mock host.
@@ -909,6 +917,9 @@ mod visual {
             .find(|i| i.label == label)
             .expect("missing device action");
         assert!(item.enabled);
+        if label == "从项目移除" {
+            assert!(item.danger);
+        }
         (item.run)(state, w, cx);
     }
     struct MenuProbe {
@@ -1180,6 +1191,19 @@ mod visual {
         gpui_kit::AnyWindowHandle,
         Entity<Dashboard>,
     ) {
+        dashboard_window(scope, replay, json!({}), cx)
+    }
+
+    fn dashboard_window(
+        scope: &sdk::Scope,
+        replay: &Arc<Replay>,
+        route: Value,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<MenuProbe>,
+        gpui_kit::AnyWindowHandle,
+        Entity<Dashboard>,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let probe = cx.new(|cx| MenuProbe {
@@ -1190,6 +1214,21 @@ mod visual {
                     |state: &mut MenuProbe, lines, title, outline, place, w, cx| {
                         if title == "设备操作" {
                             pick_device_action(state, lines, title, outline, place, w, cx);
+                        } else if matches!(title, "添加设备" | "选择设备") && PICK.get() == "登记已有模拟器…" {
+                            assert!(matches!(place, MenuPlace::Dropdown(_)));
+                            let (label, note) = if title == "添加设备" {
+                                ("登记已有模拟器…", "使用本机已有的模拟器")
+                            } else {
+                                assert_eq!(lines.len(), 1);
+                                PICK.set("刷新截图");
+                                ("Pixel 7", "Android 17")
+                            };
+                            let item = lines.into_iter().find_map(|line| match line {
+                                MenuLine::Item(item) if item.label == label => Some(item),
+                                _ => None,
+                            }).expect("missing simulator registration");
+                            assert_eq!(item.note.as_deref(), Some(note));
+                            (item.run)(state, w, cx);
                         }
                     },
                 ),
@@ -1199,7 +1238,7 @@ mod visual {
                     host: host(&probe, scope, cx),
                     focus: cx.focus_handle(),
                     width: Rc::new(Cell::new(1120.)),
-                    route: json!({}),
+                    route,
                     projects: vec![],
                     service: replay.service(),
                 };
@@ -1211,6 +1250,160 @@ mod visual {
             .unwrap();
             (probe, handle, view)
         })
+    }
+
+    #[gpui_kit::test]
+    fn live_report_shows_planned_checks_and_manual_step_before_any_assertion(
+        cx: &mut TestAppContext,
+    ) {
+        let scope = sdk::Scope::default();
+        let mut r: Value = serde_json::from_str(REPORTS[1]).unwrap();
+        let route = json!({"run":r["run"]["runId"]});
+        let project = r["cases"][0]["project"].as_str().unwrap().to_owned();
+        r["run"]["state"] = json!("running");
+        r["run"]["endedAt"] = Value::Null;
+        r["cases"].as_array_mut().unwrap().truncate(1);
+        r["cases"][0]["result"] = Value::Null;
+        r["cases"][0]["stepPlanKind"] = json!("checks");
+        r["cases"][0]["stepPlan"] = json!([
+            {"title":"第一项","state":"pending"},{"title":"第二项","state":"pending"}]);
+        r["cases"][0]["attempts"] = json!([{"checks":[],"observations":[],"steps":[
+            {"stepId":"1","title":"核实应用启动页面","durationMs":1200},
+            {"stepId":"2","title":"人工操作 · 请在设备上登录测试账号，验证后自动继续","atMs":now_ms()-16000}
+        ]}]);
+        let replay = Arc::new(Replay {
+            reports: vec![r],
+            ..Replay::default()
+        });
+        let (_probe, handle, view) = dashboard_window(&scope, &replay, route, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(900.)));
+        ready(&mut window, &view, |p| p.report.is_some());
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let p = page(&view, cx);
+            assert_eq!(p.step, Some(1));
+            let r = p.report.as_ref().unwrap();
+            assert_eq!(r.cases[0].attempts[0].steps[1].label(), "等待登录测试账号");
+            assert_eq!(r.planned_lanes()[&project].results, ["not_run", "not_run"]);
+            w.find("tl-step-progress");
+            w.find(format!("tl-pending-{project}-0"));
+            w.find(format!("tl-pending-{project}-1"));
+            w.click("tl-step-0-0", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("tl-step-progress").is_none());
+            assert_eq!(page(&view, cx).step, Some(0));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn direct_report_refresh_keeps_header_selection_and_nested_scroll(cx: &mut TestAppContext) {
+        use gpui_kit::ScrollDelta;
+        let scope = sdk::Scope::default();
+        let mut r: Value = serde_json::from_str(REPORTS[1]).unwrap();
+        let route = json!({"run":r["run"]["runId"]});
+        r["run"]["state"] = json!("running");
+        r["run"]["endedAt"] = Value::Null;
+        r["cases"][0]["result"] = Value::Null;
+        r["cases"][0]["attempts"][0]["steps"] = Value::Array((0..60).map(|i| {
+            json!({"stepId":format!("step-{i}"), "semantic":"business", "title":format!("步骤 {i}")})
+        }).collect());
+        let replay = Arc::new(Replay {
+            reports: vec![r],
+            ..Replay::default()
+        });
+        let (_probe, handle, view) = dashboard_window(&scope, &replay, route, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(900.)));
+        ready(&mut window, &view, |p| p.report.is_some());
+        let snapshot = |w: &mut Window, cx: &mut App| {
+            w.render_frame(cx);
+            let p = page(&view, cx);
+            (
+                w.find("tl-service-status").bounds(),
+                w.find("tl-step-0-4").bounds(),
+                p.report_scroll.offset(),
+                p.tree_scroll.offset(),
+                p.step,
+            )
+        };
+        let before = window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(!page(&view, cx).loaded);
+            w.scroll(
+                "tl-service-status",
+                ScrollDelta::Pixels(point(px(0.), px(-45.))),
+                cx,
+            );
+            let outer = page(&view, cx).report_scroll.offset();
+            assert!(outer.y < px(0.));
+            w.click("tl-step-0-4", cx);
+            w.scroll(
+                "tl-step-0-4",
+                ScrollDelta::Pixels(point(px(0.), px(-70.))),
+                cx,
+            );
+            let before = snapshot(w, cx);
+            assert_eq!(before.2, outer);
+            assert!(before.3.y < px(0.));
+            assert_eq!(before.4, Some(4));
+            view.update(cx, |v, cx| v.test_report_select(Select::Reload, w, cx));
+            assert!(page(&view, cx).loading);
+            assert_eq!(snapshot(w, cx), before);
+            before
+        });
+        ready(&mut window, &view, |p| !p.loading);
+        // Let the actual two-second background poll run after a manual reload.
+        window.executor().advance_clock(Duration::from_secs(2));
+        ready(&mut window, &view, |p| {
+            !p.loading
+                && replay
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(tool, _)| tool == "run_report")
+                    .count()
+                    >= 3
+        });
+        window.update(|w, cx| {
+            assert_eq!(snapshot(w, cx), before);
+            w.scroll("tl-step-0-4", ScrollDelta::Lines(point(0., 100.)), cx);
+            w.scroll("tl-step-0-4", ScrollDelta::Lines(point(0., 1.)), cx);
+            assert_eq!(page(&view, cx).tree_scroll.offset().y, px(0.));
+            assert_eq!(page(&view, cx).report_scroll.offset(), before.2);
+            w.scroll("tl-step-0-4", ScrollDelta::Lines(point(0., -200.)), cx);
+            w.scroll("tl-step-0-48", ScrollDelta::Lines(point(0., -1.)), cx);
+            let p = page(&view, cx);
+            assert_eq!(p.tree_scroll.offset().y, -p.tree_scroll.max_offset().y);
+            assert_eq!(p.report_scroll.offset(), before.2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn short_tree_allows_the_report_to_scroll(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let mut r: Value = serde_json::from_str(REPORTS[1]).unwrap();
+        let route = json!({"run":r["run"]["runId"]});
+        r["errors"] = json!(vec!["报告提示"; 20]);
+        let replay = Arc::new(Replay {
+            reports: vec![r],
+            ..Replay::default()
+        });
+        let (_probe, handle, view) = dashboard_window(&scope, &replay, route, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(900.)));
+        ready(&mut window, &view, |p| p.report.is_some());
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(page(&view, cx).tree_scroll.max_offset().y, px(0.));
+            w.scroll(
+                "tl-step-0-0",
+                gpui_kit::ScrollDelta::Lines(point(0., -2.)),
+                cx,
+            );
+            assert!(page(&view, cx).report_scroll.offset().y < px(0.));
+        });
     }
 
     fn team_cases() -> Value {
@@ -1398,6 +1591,65 @@ mod visual {
     }
 
     #[gpui_kit::test]
+    fn saved_definition_reuses_the_step_tree_without_reading_history(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            split: true,
+            catalog: Some(json!([
+                {"title":"No steps","projects":["api"],"published":false,"catalogKey":"empty"},
+                {"title":"Saved","projects":["android","ios"],"published":false,"catalogKey":"one",
+                 "definition":{"checks":["共同核对项"],"byProject":{"android":["共同核对项","仅 Android"]},
+                  "source":"testlab/tests/a.spec.ts","line":9}}
+            ])),
+            reports: vec![serde_json::from_str(REPORTS[1]).unwrap()],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(("tl-definition", 0usize), cx);
+            w.render_frame(cx);
+            assert!(w.try_find("tl-ev-0").is_none());
+            w.click("tl-case-list", cx);
+            w.render_frame(cx);
+            w.click("tl-launch-search", cx);
+            w.input("Saved", cx);
+            w.render_frame(cx);
+            w.click(("tl-definition", 1usize), cx);
+            w.render_frame(cx);
+            let p = page(&view, cx);
+            let saved = p.definition.as_ref().unwrap();
+            assert!(p.report.is_none());
+            assert_eq!(saved.cases[0].attempts[0].steps.len(), 2);
+            assert_eq!(saved.cases[1].attempts[0].steps.len(), 1);
+            w.find("tl-source");
+            assert!(w.try_find("tl-ev-2").is_none());
+            assert!(w.try_find("tl-filter-true").is_none());
+            assert!(w.try_find("tl-service-status").is_none());
+            w.click("tl-step-0-1", cx);
+            w.render_frame(cx);
+            w.click("tl-ev-1", cx);
+            w.render_frame(cx);
+            let p = page(&view, cx);
+            assert_eq!((p.step, p.evidence_tab), (Some(1), 1));
+            w.press("right", cx);
+            w.render_frame(cx);
+            assert_eq!(page(&view, cx).evidence_tab, 0);
+            w.click("tl-case-list", cx);
+            w.render_frame(cx);
+            w.find(("tl-definition", 1usize));
+            assert!(w.try_find(("tl-definition", 0usize)).is_none());
+        });
+        window.run_until_parked();
+        assert!(replay.calls.lock().unwrap().iter().all(|(tool, _)| {
+            !matches!(tool.as_str(), "run_start" | "run_report" | "artifact_read")
+        }));
+    }
+
+    #[gpui_kit::test]
     fn empty_catalog_keeps_legacy_publications_and_never_starts_a_run(cx: &mut TestAppContext) {
         let scope = sdk::Scope::default();
         let mut debug: Value = serde_json::from_str(REPORTS[0]).unwrap();
@@ -1540,34 +1792,30 @@ mod visual {
         window.update(|w, cx| {
             w.render_frame(cx);
             let p = page(&view, cx);
+            let status = w.find("tl-service-status").bounds();
+            let actions = w.find("tl-agent").bounds();
+            assert_eq!(actions.bottom(), status.bottom());
+            assert!(actions.left() > status.right());
             assert_eq!(p.tab, 4);
             assert_eq!(p.overview.runs.len(), 1);
             assert!(
                 w.find("tl-team-sync").bounds().bottom() < w.find("tl-launch-row-0").bounds().top()
             );
             assert_eq!(
-                p.launch_notice("one", &[]),
+                p.launch_notice("one", &["android".into(),"ios".into()], &[]),
                 "已开始「List A」 · android + ios · 团队 v6，在「运行记录」里看进度"
             );
             assert_eq!(
-                p.launch_notice("two", &[]),
+                p.launch_notice("two", &["api".into()], &[]),
                 "已开始「List B」 · api，在「运行记录」里看进度"
             );
-            assert_eq!(
-                p.catalog_args("one").unwrap()["projects"],
-                json!(["android", "ios"])
-            );
-            assert_eq!(p.catalog_args("two").unwrap()["projects"], json!(["api"]));
-            assert!(p.catalog_args("missing").is_none());
             let search = w.find("tl-launch-search").bounds();
             assert_eq!(search.size.width, px(250.));
             assert_eq!(
                 search.right(),
                 w.find("tl-launch-row-0").bounds().right() + px(1.)
             );
-            w.click("tl-launch-target-1", cx);
-            w.render_frame(cx);
-            assert!(w.try_find("tl-target-menu").is_none());
+            assert!(w.try_find("tl-launch-target-1").is_none());
             w.click("tl-launch-search", cx);
             w.input("  liSt b ", cx);
             w.render_frame(cx);
@@ -1579,38 +1827,44 @@ mod visual {
             w.press("cmd-a", cx);
             w.press("backspace", cx);
             w.render_frame(cx);
-            w.click("tl-launch-target-0", cx);
-            w.render_frame(cx);
-            w.find("tl-target-menu");
+            w.click("tl-launch-now-0", cx);
         });
         window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(350));
         window.update(|w, cx| {
             w.render_frame(cx);
             w.press("enter", cx);
             w.render_frame(cx);
-            let popup = w.find("tl-target-menu").bounds();
-            let trigger = w.find("tl-launch-target-0").bounds();
-            assert_eq!(popup.size.width, px(220.));
-            assert!((popup.right() - trigger.right()).abs() <= px(1.));
-            assert!(page(&view, cx).catalog_selection.is_empty());
+            w.find("tl-launch-dialog");
+            w.click("tl-launch-submit", cx);
+            w.render_frame(cx);
+            w.find("tl-launch-dialog");
+            w.click(("tl-launch-pick",0usize), cx);
+            w.render_frame(cx);
+            w.find("tl-launch-menu");
+            w.press("enter", cx);
+            w.render_frame(cx);
+            w.find("tl-launch-menu");
             w.press("escape", cx);
             w.render_frame(cx);
-            assert!(w.try_find("tl-target-menu").is_none());
-            w.click("tl-launch-target-0", cx);
+            assert!(w.try_find("tl-launch-menu").is_none());
+            w.find("tl-launch-dialog");
+            w.click(("tl-launch-pick",0usize), cx);
             w.render_frame(cx);
-            w.click("tl-target-item-1", cx);
-            w.render_frame(cx);
-            assert_eq!(page(&view, cx).catalog_selection["one"], "android");
-            w.click("tl-launch-target-0", cx);
+            w.press("down", cx);
             w.render_frame(cx);
             w.press("enter", cx);
             w.render_frame(cx);
-            w.find("tl-target-menu");
-            w.press("up", cx);
+            assert!(w.try_find("tl-launch-menu").is_none());
+            w.click("tl-launch-cancel", cx);
             w.render_frame(cx);
-            w.press("enter", cx);
+            assert!(page(&view, cx).catalog_selection.is_empty());
+        });
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(350));
+        window.update(|w, cx| {
             w.render_frame(cx);
-            assert_eq!(page(&view, cx).catalog_selection["one"], "ios");
+            assert!(w.try_find("tl-launch-dialog").is_none());
             w.click("tl-tab-0", cx);
             w.render_frame(cx);
             assert_eq!(page(&view, cx).tab, 0);
@@ -1623,6 +1877,10 @@ mod visual {
         window.simulate_resize(gpui_kit::size(px(470.), px(860.)));
         window.update(|w, cx| {
             w.render_frame(cx);
+            let status = w.find("tl-service-status").bounds();
+            let actions = w.find("tl-agent").bounds();
+            assert!(actions.top() >= status.bottom() + px(12.));
+            assert!(actions.bottom() < w.find("tl-tab-4").bounds().top());
             let search = w.find("tl-launch-search").bounds();
             let row = w.find("tl-launch-row-0").bounds();
             assert!(search.top() >= w.find("tl-tab-3").bounds().bottom());
@@ -1630,7 +1888,23 @@ mod visual {
             assert!(row.right() < px(470.));
             assert!(w.find("tl-launch-now-0").bounds().right() < row.right());
             w.click("tl-launch-now-0", cx);
-            w.click("tl-launch-now-0", cx);
+        });
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(350));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-launch-consent", cx);
+            w.render_frame(cx);
+            w.click(("tl-launch-platform",0usize), cx);
+            w.render_frame(cx);
+            w.click("tl-launch-submit", cx);
+            w.render_frame(cx);
+            w.find("tl-launch-dialog");
+            w.click("tl-launch-consent", cx);
+            w.render_frame(cx);
+            w.click("tl-launch-submit", cx);
+            w.render_frame(cx);
+            assert_eq!(page(&view, cx).catalog_selection["one"], ["ios"]);
         });
         // A case started from the list stays on the list.
         ready(&mut window, &view, |p| {
@@ -1643,11 +1917,102 @@ mod visual {
             .collect();
         assert_eq!(launches.len(), 1);
         let args = &launches[0].1;
+        let phases: Vec<_> = calls
+            .iter()
+            .filter(|(_, args)| args["section"] == "launchOptions")
+            .map(|(_, args)| args["refresh"].as_bool())
+            .collect();
+        assert_eq!(phases, [Some(false), Some(true), Some(false), Some(true)]);
         assert_eq!(args["projects"], json!(["ios"]));
         assert_eq!(args["catalogKey"], "one");
         assert_eq!(args["purpose"], "regression");
-        assert_eq!(args["environment"], "local");
+        assert_eq!(args["environment"], "device");
+        assert_eq!(args["catalogLaunch"], true);
+        assert_eq!(args["allowTestData"], true);
+        assert_eq!(args["iosDevice"], "phone");
+        assert!(args.get("androidDevice").is_none());
+        assert_eq!(args["appIds"], json!({"ios":"com.example.ios"}));
         assert!(args["requestId"].as_str().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn catalog_launch_pairs_targets_and_scopes_consent_to_this_run(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let mut report: Value = serde_json::from_str(REPORTS[1]).unwrap();
+        report["run"]["purpose"] = json!("regression");
+        let replay = Arc::new(Replay {
+            split: true,
+            catalog: Some(json!([
+                {"title":"Mobile","projects":["android","ios"],"published":true,"catalogKey":"one"},
+                {"title":"API","projects":["api"],"published":false,"catalogKey":"two"}
+            ])),
+            reports: vec![report],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(390.), px(850.)));
+        ready(&mut window, &view, |p| p.loaded);
+        for index in 0..2 {
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                w.click(format!("tl-launch-now-{index}"), cx);
+            });
+            window.run_until_parked();
+            window.executor().advance_clock(Duration::from_millis(350));
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                if index == 0 {
+                    w.click("tl-launch-consent", cx);
+                    w.render_frame(cx);
+                    w.click(("tl-launch-pick", 0usize), cx);
+                    w.render_frame(cx);
+                    w.click(("tl-launch-option", 0usize), cx);
+                    w.render_frame(cx);
+                    w.find("tl-launch-menu");
+                    w.press("down", cx);
+                    w.render_frame(cx);
+                    w.press("enter", cx);
+                    w.render_frame(cx);
+                    w.click("tl-launch-submit", cx);
+                    w.render_frame(cx);
+                    assert!(page(&view, cx).catalog_selection.is_empty());
+                    w.click("tl-launch-consent", cx);
+                    w.render_frame(cx);
+                    w.click("tl-launch-submit", cx);
+                } else {
+                    assert!(w.try_find("tl-launch-consent").is_none());
+                    assert!(w.try_find(("tl-launch-pick", 0usize)).is_none());
+                    w.press("enter", cx);
+                    w.render_frame(cx);
+                    assert!(!page(&view, cx).catalog_selection.contains_key("two"));
+                    w.press("tab", cx);
+                    w.render_frame(cx);
+                    w.press("tab", cx);
+                    w.render_frame(cx);
+                    w.press("enter", cx);
+                }
+                w.render_frame(cx);
+            });
+            ready(&mut window, &view, |p| !p.starting && p.catalog_selection.len() == index + 1);
+            window.executor().advance_clock(Duration::from_millis(350));
+            window.run_until_parked();
+        }
+        let calls = replay.calls.lock().unwrap();
+        let launches: Vec<_> = calls.iter().filter(|(name, _)| name == "run_start").collect();
+        assert_eq!(launches.len(), 2);
+        let mobile = &launches[0].1;
+        assert_eq!(mobile["allowTestData"], true);
+        assert_eq!(mobile["projects"], json!(["android", "ios"]));
+        assert_eq!(mobile["androidDevice"], "pixel");
+        assert_eq!(mobile["iosDevice"], "phone");
+        assert_eq!(mobile["appIds"], json!({"android":"com.example.android","ios":"com.example.ios"}));
+        let api = &launches[1].1;
+        assert_eq!(api["projects"], json!(["api"]));
+        assert_eq!(api["environment"], "local");
+        for key in ["allowTestData", "appIds", "iosDevice", "androidDevice"] {
+            assert!(api.get(key).is_none());
+        }
     }
 
     #[gpui_kit::test]
@@ -1864,7 +2229,7 @@ mod visual {
         };
         for width in [1120., 720.] {
             window.simulate_resize(gpui_kit::size(px(width), px(950.)));
-            for action in ["重置", "删除模拟器"] {
+            for action in ["从项目移除", "重置", "删除模拟器"] {
                 window.update(|w, cx| {
                     w.render_frame(cx);
                     assert!(w.find("tl-more-source").visible());
@@ -1979,6 +2344,8 @@ mod visual {
             devices: Mutex::new(vec![
                 json!({"platform":"android","id":"physical","name":"A","kind":"device","state":"idle"}),
                 json!({"platform":"ios","id":"new","name":"B","kind":"device","state":"offline"}),
+                json!({"platform":"ios","id":"sim","name":"C","kind":"simulator","state":"idle"}),
+                json!({"platform":"android","id":"avd","name":"D","kind":"emulator","state":"offline"}),
             ]),
             candidates: vec![
                 json!({"platform":"ios","id":"new","name":"B","kind":"device","state":"device"}),
@@ -1994,7 +2361,7 @@ mod visual {
             w.click("tl-tab-2", cx);
         });
         ready(&mut window, &view, |p| {
-            p.overview.devices.len() == 2 && !p.fleet_loading && !p.shots.is_loading()
+            p.overview.devices.len() == 4 && !p.fleet_loading && !p.shots.is_loading()
         });
         let removals = || {
             replay
@@ -2006,18 +2373,23 @@ mod visual {
                 .map(|(_, args)| args.clone())
                 .collect::<Vec<_>>()
         };
-        for (index, (id, platform)) in [("physical", "android"), ("new", "ios")]
+        for (index, (id, platform, kind)) in [
+            ("physical", "android", "device"),
+            ("new", "ios", "device"),
+            ("sim", "ios", "simulator"),
+            ("avd", "android", "emulator"),
+        ]
             .into_iter()
             .enumerate()
         {
             window.simulate_resize(gpui_kit::size(
-                px(if index == 0 { 1120. } else { 690. }),
+                px(if index % 2 == 0 { 1120. } else { 690. }),
                 px(950.),
             ));
             for confirm in [false, true] {
                 window.update(|w, cx| {
                     w.render_frame(cx);
-                    PICK.set("移除真机");
+                    PICK.set(if kind == "device" { "移除真机" } else { "从项目移除" });
                     if confirm {
                         w.right_click(format!("tl-device-{id}"), cx);
                     } else {
@@ -2047,15 +2419,54 @@ mod visual {
                 }
             }
             ready(&mut window, &view, |p| {
-                !p.device_busy && !p.fleet_loading && p.overview.devices.len() == 1 - index
+                !p.device_busy && !p.fleet_loading && p.overview.devices.len() == 3 - index
             });
-            assert_eq!(removals()[index], json!({"platform":platform,"id":id}));
+            let mut expected = json!({"platform":platform,"id":id});
+            if kind != "device" {
+                expected["kind"] = json!(kind);
+            }
+            assert_eq!(removals()[index], expected);
             window.update(|w, cx| {
                 w.render_frame(cx);
                 assert!(!page(&view, cx).shots.has_image());
                 assert!(w.try_find(format!("tl-device-{id}")).is_none());
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn register_existing_simulator_excludes_registered_devices_phones_and_images(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let ios = json!({"platform":"ios","id":"sim","name":"iPhone","kind":"simulator","state":"offline"});
+        let replay = Arc::new(Replay {
+            split: true,
+            devices: Mutex::new(vec![ios.clone()]),
+            candidates: vec![
+                ios,
+                json!({"platform":"android","id":"image","name":"Image","kind":"image","state":"available"}),
+                json!({"platform":"android","id":"physical","name":"Phone","kind":"device","state":"device"}),
+                json!({"platform":"android","id":"avd","name":"Pixel 7","kind":"emulator","os":"Android 17","state":"device"}),
+            ],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(690.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded && !p.fleet_loading);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-tab-2", cx);
+        });
+        ready(&mut window, &view, |p| p.overview.devices.len() == 1 && !p.fleet_loading);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            PICK.set("登记已有模拟器…");
+            w.click("tl-add-device", cx);
+        });
+        ready(&mut window, &view, |p| p.overview.devices.len() == 2 && !p.fleet_loading);
+        assert!(replay.calls.lock().unwrap().iter().any(|(method, args)| {
+            method == "device_manage" && *args == json!({"action":"register","platform":"android","id":"avd"})
+        }));
     }
 
     #[gpui_kit::test]
@@ -2290,7 +2701,7 @@ mod visual {
                             .collect::<Vec<_>>();
                         assert_eq!(
                             labels,
-                            ["新建 iOS 模拟器", "新建 Android 模拟器", "登记真机…"]
+                            ["新建 iOS 模拟器", "新建 Android 模拟器", "登记已有模拟器…", "登记真机…"]
                         );
                         let Some(MenuLine::Item(register)) = lines.last() else {
                             panic!("expected the device registration action");
@@ -2586,6 +2997,7 @@ mod visual {
     struct Cards {
         service: Service,
         run: String,
+        hide_inspection: bool,
     }
     #[derive(Default)]
     struct Opened(Vec<(PathBuf, Value)>);
@@ -2639,20 +3051,353 @@ mod visual {
                     )
                     .unwrap(),
                 )
-                .child(
-                    render(
-                        self.service.clone(),
-                        "inspect".into(),
-                        "project_inspect",
-                        &inspect,
+                .when(!self.hide_inspection, |view| {
+                    view.child(
+                        render(
+                            self.service.clone(),
+                            "inspect".into(),
+                            "project_inspect",
+                            &inspect,
+                            w,
+                            cx,
+                        )
+                        .unwrap(),
+                    )
+                })
+        }
+    }
+
+    struct LiveReceipt {
+        service: Service,
+        width: f32,
+        outer: Entity<MessageScrollerState>,
+    }
+    impl Render for LiveReceipt {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let service = self.service.clone();
+            let width = self.width;
+            // Match the host's gesture owner. A plain overflow div won't catch
+            // wheel packets intercepted by the conversation's virtual list.
+            MessageScroller::new("test-chat", self.outer.clone(), move |i, w, cx| {
+                if i != 1 {
+                    return div().h(px(600.));
+                }
+                div().w(px(width)).child(
+                    SURFACE.card.unwrap()(
+                        service.clone(),
+                        "demo".into(),
+                        "run_start",
+                        r#"{"runId":"34d77c37-5abc-4d85-8c84-436c51f73c60"}"#,
                         w,
                         cx,
                     )
                     .unwrap(),
                 )
+            })
+            .size_full()
+            .bg(color(theme::MAIN))
+            .text_color(color(theme::TEXT))
         }
     }
 
+    fn receipt_window(
+        service: Service,
+        cx: &mut TestAppContext,
+    ) -> (
+        VisualTestContext,
+        Entity<LiveReceipt>,
+        Entity<MessageScrollerState>,
+    ) {
+        let (handle, view, outer) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let outer = cx.new(|cx| MessageScrollerState::new(3, cx));
+            let (handle, view) = gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| LiveReceipt {
+                    service,
+                    width: 790.,
+                    outer: outer.clone(),
+                })
+            })
+            .unwrap();
+            (handle, view, outer)
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(820.), px(820.)));
+        window.run_until_parked();
+        window.update(|_, cx| outer.update(cx, |s, cx| s.scroll_to_item(1, cx)));
+        window.run_until_parked();
+        (window, view, outer)
+    }
+
+    #[gpui_kit::test]
+    fn completed_history_wheel_in_chat(cx: &mut TestAppContext) {
+        check_history_wheel(cx, 137);
+    }
+
+    #[gpui_kit::test]
+    fn short_history_wheel_scrolls_chat(cx: &mut TestAppContext) {
+        check_history_wheel(cx, 3);
+    }
+
+    fn check_history_wheel(cx: &mut TestAppContext, count: usize) {
+        use gpui_kit::ScrollDelta;
+        let mut report: Value = serde_json::from_str(REPORTS[0]).unwrap();
+        report["run"]["projects"] = json!(["android"]);
+        report["run"]["state"] = json!("passed");
+        report["cases"].as_array_mut().unwrap().remove(0);
+        let case = &mut report["cases"][0];
+        case["stepCount"] = json!(count);
+        case["trace"] = Value::Array((1..=count).map(|i| {
+            json!({"stepId":i.to_string(),"title":format!("核对金额 {i}"),"durationMs":4000})
+        }).collect());
+        case["frames"] = Value::Array((1..=count.min(94)).map(|i| {
+            json!({"stepId":i.to_string(),"id":format!("frame-{i}"),"name":"screen.png","contentType":"image/png","bytes":68,"purged":false})
+        }).collect());
+        let service = Arc::new(Replay {
+            reports: vec![report],
+            ..Default::default()
+        })
+        .service();
+        let (mut window, view, outer) = receipt_window(service, cx);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-actions-more", cx);
+            w.render_frame(cx);
+            let pos = outer.read(cx).logical_scroll_top();
+            let list = "tl-actions-list";
+            let first = "tl-action-android:android-case:1:1";
+            let y = w.find(first).bounds().top();
+            let wheel = |lines| ScrollDelta::Lines(point(0., lines));
+            w.scroll(first, wheel(-1.), cx);
+            if count == 3 {
+                assert_ne!(outer.read(cx).logical_scroll_top(), pos);
+                return;
+            }
+            assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            let moved = w.find(first).bounds().top();
+            assert!(moved < y);
+            w.scroll(
+                "tl-action-shot-android:android-case:5:5",
+                ScrollDelta::Pixels(point(px(0.), px(-480.))),
+                cx,
+            );
+            assert_eq!(w.find(first).bounds().top(), moved - px(480.));
+            // A fixed lane header and empty padding must also route to the list.
+            let bounds = w.find(list).bounds();
+            for position in [
+                point(bounds.center().x, bounds.top() + px(10.)),
+                point(bounds.left() + px(2.), bounds.center().y),
+            ] {
+                let before = w.find(first).bounds().top();
+                w.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position,
+                        delta: wheel(-1.),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                w.render_frame(cx);
+                assert!(w.find(first).bounds().top() < before);
+                assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            }
+            w.scroll(list, wheel(-300.), cx);
+            w.scroll(list, wheel(-1.), cx);
+            assert!(w.find("tl-action-android:android-case:137:137").visible());
+            assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            w.scroll(list, wheel(300.), cx);
+            w.scroll(list, wheel(1.), cx);
+            assert_eq!(w.find(first).bounds().top(), y);
+            assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            view.update(cx, |s, cx| {
+                s.width = 324.;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            w.click(first, cx);
+            let before = w.find(first).bounds().top();
+            w.scroll(list, wheel(-2.), cx);
+            assert!(w.find(first).bounds().top() < before);
+            assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            w.scroll("tl-actions", wheel(1.), cx);
+            assert_ne!(outer.read(cx).logical_scroll_top(), pos);
+        });
+    }
+
+    fn live_receipt() -> Arc<Replay> {
+        let mut report: Value = serde_json::from_str(REPORTS[0]).unwrap();
+        report["run"]["projects"] = json!(["ios", "android"]);
+        report["run"]["state"] = json!("running");
+        report["run"]["startedAt"] = json!(chrono::Utc::now() - chrono::Duration::seconds(67));
+        report["run"]["endedAt"] = Value::Null;
+        let titles = [
+            "读取首单券规则",
+            "新账号登录",
+            "核对购物车",
+            "添加优惠券",
+            "结算商品金额",
+            "结算首单优惠",
+            "结算应付金额",
+            "提交首单并核对订单实付",
+            "订单实付金额",
+            "后端订单金额",
+            "恢复订单",
+            "核对恢复结果",
+        ];
+        for (i, c) in report["cases"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let n = 9 + i;
+            c["title"] = json!("新用户首单满 50 减 10");
+            c["attempts"] = json!([]);
+            c["deviceLabel"] = json!(["iPhone 18 Pro", "Pixel 7"][i]);
+            c["deviceKind"] = json!(["simulator", "device"][i]);
+            c["result"] = if i == 0 { json!("failed") } else { Value::Null };
+            c["plannedSteps"] = json!(12);
+            c["stepCount"] = json!(n);
+            let state = |j: usize| {
+                if j < n {
+                    "passed"
+                } else if j > n {
+                    "pending"
+                } else if i == 0 {
+                    "failed"
+                } else {
+                    "running"
+                }
+            };
+            c["stepPlan"]=Value::Array((1..=12).map(|j|json!({"stepId":(j<=n).then(||j.to_string()),"title":titles[j-1],"state":state(j)})).collect());
+            c["trace"]=Value::Array((1..=n).map(|j|json!({"stepId":j.to_string(),"title":titles[j-1],"durationMs":(state(j)!="running").then_some(if j==9 && i==0{15000}else{1400})})).collect());
+            c["stepStates"] = Value::Array((1..=n).map(|j| json!(state(j))).collect());
+            c["frames"]=Value::Array([2,8].iter().map(|j|json!({"stepId":j.to_string(),"id":format!("{i}-{j}"),"name":"screen.png","contentType":"image/png","bytes":68,"purged":false})).collect());
+        }
+        Arc::new(Replay {
+            progress: Mutex::new(Some(report)),
+            ..Default::default()
+        })
+    }
+    #[gpui_kit::test]
+    fn live_lane_progress_gallery_and_nested_history(cx: &mut TestAppContext) {
+        use gpui_kit::ScrollDelta;
+        thread_local! { static GALLERY: std::cell::RefCell<(usize,Vec<(String,String)>)> = Default::default(); }
+        let replay = live_receipt();
+        let mut service = replay.service();
+        service.navigate = |_, nav, _, _| {
+            let Navigation::Gallery { index, images, .. } = nav else {
+                panic!("expected gallery")
+            };
+            GALLERY.replace((
+                index,
+                images.into_iter().map(|i| (i.name, i.detail)).collect(),
+            ));
+        };
+        let (mut window, view, outer) = receipt_window(service, cx);
+        let first = "tl-action-ios:ios-case:1:1";
+        let eighth = "tl-action-ios:ios-case:8:8";
+        let failed = "tl-action-ios:ios-case:9:9";
+        let android = "tl-action-android:android-case:10:10";
+        let position = window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(first).is_none());
+            w.find(eighth);
+            w.find(failed);
+            assert!(w.try_find("tl-action-shot-ios:ios-case:9:9").is_none());
+            w.click("tl-shots", cx);
+            let (index, images) = GALLERY.take();
+            assert_eq!((index, images.len()), (0, 4));
+            assert_eq!(
+                images[1],
+                (
+                    "iOS · 第 8 步 · 提交首单并核对订单实付".into(),
+                    "iPhone 18 Pro · 模拟器".into()
+                )
+            );
+            w.click("tl-lane-shots-android", cx);
+            let (index, images) = GALLERY.take();
+            assert_eq!((index, images.len()), (0, 2));
+            assert!(
+                images
+                    .iter()
+                    .all(|(name, m)| name.starts_with("Android") && m == "Pixel 7 · 真机")
+            );
+            w.click("tl-action-shot-ios:ios-case:8:8", cx);
+            let (index, images) = GALLERY.take();
+            assert_eq!((index, images.len()), (1, 4));
+            w.click("tl-light-ios-11", cx);
+            assert!(w.try_find("tl-actions-list").is_none());
+            w.click("tl-actions-more", cx);
+            w.render_frame(cx);
+            w.find(first);
+            let y = w.find(first).bounds().top();
+            let pos = outer.read(cx).logical_scroll_top();
+            for delta in [100., -200., -200., 100., 100.] {
+                w.scroll("tl-actions-list", ScrollDelta::Lines(point(0., delta)), cx);
+                assert_eq!(outer.read(cx).logical_scroll_top(), pos);
+            }
+            w.scroll(
+                "tl-actions-list",
+                ScrollDelta::Pixels(point(px(0.), px(-93.))),
+                cx,
+            );
+            assert!(w.find(first).bounds().top() < y);
+            w.find(first).bounds().top()
+        });
+        window.executor().advance_clock(Duration::from_secs(2));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let y = w.find(first).bounds().top();
+            assert_eq!(position, y);
+            w.click("tl-actions-more", cx);
+            w.click("tl-actions-more", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(first).bounds().top(), y);
+            w.scroll("tl-actions-list", ScrollDelta::Lines(point(0., -200.)), cx);
+        });
+        let before = window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find(android).bounds().top()
+        });
+        {
+            let mut feed = replay.progress.lock().unwrap();
+            let ios = &mut feed.as_mut().unwrap()["cases"][0];
+            ios["stepCount"] = json!(10);
+            ios["trace"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"stepId":"cleanup","title":"恢复订单","durationMs":200}));
+        }
+        window.executor().advance_clock(Duration::from_secs(2));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-action-ios:ios-case:cleanup:10");
+            assert_eq!(before, w.find(android).bounds().top());
+            w.click(("tl-filter", 1usize), cx);
+            assert!(w.try_find(android).is_none());
+            w.click("tl-light-android-9", cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(w.try_find(first).is_none());
+            assert!(w.find(android).visible());
+            w.press("enter", cx);
+            w.click("tl-actions-more", cx);
+            view.update(cx, |s, cx| {
+                s.width = 324.;
+                cx.notify()
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("tl-light-ios-11").bounds().right() < px(335.));
+            assert!(w.find("tl-lane-shots-ios").bounds().right() < px(335.));
+        });
+    }
     #[gpui_kit::test]
     fn scrolling_away_and_back_reuses_completed_card_and_disclosure(cx: &mut TestAppContext) {
         struct Row {
@@ -2765,6 +3510,7 @@ mod visual {
                 cx.new(|_| Cards {
                     service,
                     run: run.clone(),
+                    hide_inspection: false,
                 })
             })
             .unwrap()
@@ -2812,6 +3558,7 @@ mod visual {
                 cx.new(|_| Cards {
                     service,
                     run: run.clone(),
+                    hide_inspection: false,
                 })
             })
             .unwrap()
@@ -2859,13 +3606,14 @@ mod visual {
             .to_owned();
         let status_id = format!("plugin-run-status-{}", service.provider.plugin);
         let project = service.provider.project.clone();
-        let (handle, _) = cx.update(|cx| {
+        let (handle, cards) = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(Opened::default());
             gpui_kit::open_window(Default::default(), cx, |_, cx| {
                 cx.new(|_| Cards {
                     service,
                     run: run.clone(),
+                    hide_inspection: false,
                 })
             })
             .unwrap()
@@ -2899,6 +3647,19 @@ mod visual {
             w.render_frame(cx);
             assert!(w.try_find(("tl-pj-pick", 1usize)).is_none());
         });
+        // Closing and reopening a receipt must not restore the old choice or repeat the write.
+        for hidden in [true, false] {
+            window.update(|w, cx| {
+                cards.update(cx, |view, cx| {
+                    view.hide_inspection = hidden;
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                w.simulate_next_frame(cx);
+                w.render_frame(cx);
+                assert!(w.try_find(("tl-pj-pick", 1usize)).is_none());
+            });
+        }
         let writes: Vec<_> = replay
             .calls
             .lock()
@@ -2933,7 +3694,11 @@ mod visual {
         let (handle, _) = cx.update(|cx| {
             gpui_kit::init(cx);
             gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| Cards { service, run })
+                cx.new(|_| Cards {
+                    service,
+                    run,
+                    hide_inspection: false,
+                })
             })
             .unwrap()
         });
@@ -3097,6 +3862,68 @@ mod visual {
             "ended traces must stop polling"
         );
     }
+}
+
+#[test]
+fn project_inspect_collapses_only_completed_cards_without_a_required_choice() {
+    use dolina_gpui::surface::{CallState::*, CardDisplay::*, ToolCall};
+    let provider = Arc::new(Replay::default()).service().provider;
+    let policy = SURFACE.card_policy.unwrap();
+    let display = |state, output: &str| {
+        let call = ToolCall {
+            method: "project_inspect",
+            state,
+            args: &Value::Null,
+            output,
+        };
+        policy(
+            &provider,
+            call,
+            &mut std::iter::empty(),
+            &mut std::iter::empty(),
+        )
+    };
+    let receipt = json!({"card":{
+        "title":"项目", "status":{"tone":"done","text":"已记住"},
+        "dirs":[{"name":"app","role":"Android","detail":"main"}]
+    }});
+    for output in [
+        receipt.to_string(),
+        json!({"structuredContent":receipt}).to_string(),
+        json!({"content":[{"type":"text","text":receipt.to_string()}]}).to_string(),
+    ] {
+        assert_eq!(display(Done, &output), Inline);
+        for state in [Pending, Running, Failed] {
+            assert_eq!(display(state, &output), Default);
+        }
+    }
+    let mut split = json!({"card":{
+        "title":"项目", "status":{"tone":"done","text":"已记住"},
+        "rows":[{"label":"业务源码","text":"app"}],
+        "action":{"kind":"pickDirectory","tool":"source_bind","label":"换目录…","primary":false}
+    }});
+    assert_eq!(display(Done, &split.to_string()), Inline);
+    split["card"]["action"]["primary"] = json!(true);
+    assert_eq!(display(Done, &split.to_string()), Append);
+
+    let mut choice = receipt.clone();
+    choice["card"]["dirs"][0]["action"] =
+        json!({"kind":"call","tool":"source_bind","label":"用于 Android"});
+    assert_eq!(display(Done, &choice.to_string()), Append);
+    let mut pending = receipt.clone();
+    pending["card"]["status"] = json!({"tone":"pending","text":"测试分支待确认"});
+    let conflicting = json!({
+        "structuredContent":pending,
+        "content":[{"type":"text","text":receipt.to_string()}]
+    });
+    assert_eq!(display(Done, &conflicting.to_string()), Append);
+    let error = json!({"isError":true,"structuredContent":receipt});
+    assert_eq!(display(Done, &error.to_string()), Append);
+    assert_eq!(
+        display(Done, r#"{"card":{"status":{"tone":"done"}}}"#),
+        Append
+    );
+    assert_eq!(display(Done, "invalid"), Append);
 }
 
 #[test]
@@ -3324,6 +4151,22 @@ fn only_finished_debug_receipts_in_the_same_series_roll_up() {
             ),
             Replace
         );
+    }
+    let large = json!({"structuredContent":{"runId":id,"run":{"state":"passed"},"events":vec![json!({"x":2}); 10000]},"content":[{"type":"text","text":"ignored"}]}).to_string();
+    for (output, completed) in [
+        (large, true),
+        (json!({"run":{"state":"passed"}}).to_string(), true),
+        (json!({"content":[{"type":"text","text":r#"{"state":"passed"}"#}]}).to_string(), true),
+        (json!({"structuredContent":{"runId":next_id,"state":"passed"}}).to_string(), false),
+        (json!({"isError":true,"state":"passed"}).to_string(), false),
+        (json!({"state":"running","run":{"state":"passed"}}).to_string(), false),
+        (r#"{"state":"passed","events":["#.to_string(), false),
+    ] {
+        let report = ToolCall { method: "run_report", output: &output, ..finished };
+        let folded = policy(&provider, second, &mut [report, first].into_iter(), &mut empty());
+        assert_eq!(matches!(folded, Group(_)), completed);
+        assert_eq!(policy(&provider, second, &mut [first, report].into_iter(), &mut empty()), Replace);
+        assert_eq!(policy(&provider, first, &mut empty(), &mut [report, second].into_iter()) == Covered, completed);
     }
     let Group(group) = policy(
         &provider,

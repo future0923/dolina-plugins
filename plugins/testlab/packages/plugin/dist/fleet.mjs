@@ -18,9 +18,25 @@ const inflight = new Set();
 
 export async function deviceOptions(service) {
   const {devices,issues} = await (service?.inventory??inventory)();
-  const options = devices.map(d => ({...d,
+  const available = service ? await withOfflineAvds(service,devices) : devices;
+  const options = available.map(d => ({...d,
     label: d.runtime?.replace(/^.*\.iOS-/, 'iOS ').replaceAll('-', '.') || d.platform}));
   return {options,issues};
+}
+
+// The Android SDK lists only running emulators. A detached local AVD must
+// still be selectable so it can be registered and started again.
+async function withOfflineAvds(service, devices) {
+  const prefix = 'simulatorOwner:android:';
+  const owners = service.db.prepare("SELECT name FROM runtime_options WHERE name GLOB 'simulatorOwner:android:*' AND value=1").all();
+  const result = [...devices];
+  for (const {name} of owners) {
+    const id = name.slice(prefix.length);
+    if (!/^TestLab_[a-f0-9]{32}$/.test(id) || result.some(d=>d.platform==='android' && d.id===id)) continue;
+    const config = await stat(join(service.dir,'avd',id+'.ini')).catch(()=>null);
+    if (config?.isFile()) result.push({platform:'android',kind:'emulator',id,name:id,state:'offline'});
+  }
+  return result;
 }
 
 // Display fields the host draws as they are: model name, system version and device frame.
@@ -33,20 +49,26 @@ function presented(device) {
   return {...device, model, os, frame: device.platform === 'ios' && !model.includes('iPad') ? 'island' : 'plain'};
 }
 
-async function screen(device) {
+async function screen(device, signal) {
   const temp = await mkdtemp(join(tmpdir(), 'testlab-screen-'));
   const raw = join(temp,'screen.png'), small = join(temp,'preview.jpg');
   try {
+    signal?.throwIfAborted();
     if (device.platform === 'ios' && device.kind === 'device') {
       await run('/usr/bin/xcrun',['devicectl','device','capture','screenshot','--quiet','--timeout','7',
         '--device',device.id,'--destination',raw],{timeout:9500});
-    } else if (device.platform === 'ios') await ios('io',device.id,'screenshot',raw);
+    } else if (device.platform === 'ios')
+      await run('/usr/bin/xcrun',['simctl','io',device.id,'screenshot',raw],{timeout:45000,signal});
     else {
-      const {stdout} = await run(adb,['-s',device.id,'exec-out','screencap','-p'],{encoding:'buffer',maxBuffer:12*1024*1024,timeout:8000});
+      const {stdout} = await run(adb,['-s',device.id,'exec-out','screencap','-p'],{encoding:'buffer',maxBuffer:12*1024*1024,timeout:8000,signal});
+      signal?.throwIfAborted();
       const {writeFile} = await import('node:fs/promises'); await writeFile(raw,stdout);
     }
     for (const size of device.kind === 'device' ? ['1440','800'] : ['340']) {
-      await run('/usr/bin/sips',['-Z',size,'-s','format','jpeg','-s','formatOptions','75',raw,'--out',small],{timeout:5000});
+      signal?.throwIfAborted();
+      const options={timeout:5000,signal};
+      if(process.platform==='darwin')await run('/usr/bin/sips',['-Z',size,'-s','format','jpeg','-s','formatOptions','75',raw,'--out',small],options);
+      else await run('magick',[raw,'-resize',size+'x'+size+'>','-quality','75',small],options);
       const bytes = await readFile(small);
       if (bytes.length <= 720000) return bytes.toString('base64');
     }
@@ -104,9 +126,14 @@ async function startSimulator(service, platform, id) {
 
 // Only the ID created by simctl in this Test Lab profile proves ownership.
 // A registration, a matching model or a "Test Lab" name is insufficient.
-function simulatorRecords(service) {
+function simulatorRecords(service,noWait=false) {
   const records = new Map();
+  const owners = new Set();
   service.projectDatabases((db, _info, file) => {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_options'").get()) {
+      for (const {name} of db.prepare("SELECT name FROM runtime_options WHERE name GLOB 'simulatorOwner:ios:*' AND value=1").all())
+        owners.add(name.slice('simulatorOwner:'.length));
+    }
     const rows = db.prepare("SELECT key, model, managed FROM devices WHERE key LIKE 'ios:%'").all();
     if (!rows.length) return;
     const queued = db.prepare("SELECT params FROM runs WHERE ended IS NULL AND state='queued'").all()
@@ -120,7 +147,8 @@ function simulatorRecords(service) {
       record.queued ||= queued.some(p => p.iosDevice ? p.iosDevice === model.id : p.projects?.includes('ios'));
       records.set(row.key, record);
     }
-  }, {includeUnlisted:true});
+  }, {includeUnlisted:true,noWait});
+  for (const [key,record] of records) record.managed ||= owners.has(key);
   return records;
 }
 
@@ -130,25 +158,43 @@ function eligible(model, live, record, state) {
     && ((state === 'idle' && live.state === 'Booted') || (state === 'offline' && live.state === 'Shutdown'));
 }
 
-export async function fleet(service, scan) {
+export async function fleet(service, scan, {stage=(_,work)=>work(),current=()=>true}={}) {
   const locked = syncSimulators(service);
   const entries = service.db.prepare('SELECT * FROM devices ORDER BY rowid').all();
-  const records = entries.some(e => e.key.startsWith('ios:')) ? simulatorRecords(service) : new Map();
   const issues=[...(scan.issues??[])];
-  const detected=await stableAndroid(scan.devices,issues);
-  const devices = await Promise.all(entries.map(async entry => {
+  let records=new Map();
+  if(entries.some(e=>e.key.startsWith('ios:')&&JSON.parse(e.model).kind==='simulator')) {
+    // Other projects can be mid-transaction. Disable maintenance on missing
+    // evidence, without blocking the event loop or weakening action checks.
+    try {records=await stage('registrations',()=>simulatorRecords(service,true),1000);}
+    catch(error){if(![5,6].includes(error.errcode))throw error;}
+  }
+  const command=name=>(program,args,options)=>stage(name,
+    signal=>run(program,args,{...options,signal}),options.timeout);
+  const detected=await stableAndroid(scan.devices,issues,command('avdName'));
+  const ready=live=>simulatorReady(live,command('boot'));
+  const rows=entries.map(async entry => {
     const model = JSON.parse(entry.model);
     const live = detected.find(d => d.platform === model.platform && d.id === model.id && d.kind === model.kind);
     if(model.kind==='emulator') model.serial=live?.serial;
     const starting = service.simulatorStarts?.has(entry.key);
-    const state = await deviceState(service, model, live);
+    const state = await deviceState(service, model, live, ready);
     const online = state === 'idle';
     const booting = state === 'booting';
     let captured = entry.captured;
     let preview = starting || !online || model.kind === 'device' ? null : entry.preview;
-    if (online && model.kind !== 'device' && (starting || !entry.captured || Date.now() - entry.captured > 30000)) {
-      const fresh = await screen({...model,id:live.serial??live.id}).catch(() => null);
-      if (fresh) { captured = Date.now(); mutation(service.db, 'preview').run(fresh,captured,entry.key); preview = fresh; }
+    if (online && current() && model.kind !== 'device' && (starting || !entry.captured || Date.now() - entry.captured > 30000)) {
+      // Optional thumbnails have their own short budget. Keep any previous
+      // image on timeout. Never overwrite a newer manual capture or a reset.
+      const fresh = await stage('preview',signal=>screen({...model,id:live.serial??live.id},signal),1200).catch(()=>null);
+      if (fresh && current()) {
+        const row=service.db.prepare('SELECT model,captured FROM devices WHERE key=?').get(entry.key);
+        if(row?.model===entry.model&&row.captured===entry.captured) {
+          captured = Date.now();
+          mutation(service.db, 'preview').run(fresh,captured,entry.key);
+          preview = fresh;
+        }
+      }
     }
     const held = [...service.active.entries()].find(([,slot]) => slot.deviceIds?.includes(`${model.platform}:${live?.serial??model.id}`));
     const lease=exploring(service,model.platform,model.id);
@@ -160,8 +206,17 @@ export async function fleet(service, scan) {
       note:lease?'设备正用于探索':held?'当前运行正在使用这台设备':busy?'设备正被占用':booting?'正在启动系统':online?(entry.build ? `已安装 ${entry.build}`:'已连接，可以运行测试'):
         state==='timeout'?'启动超时，请重新检测。':model.kind==='device'?'检查 USB 线和手机上的调试授权。':'模拟器已关机。',
       canReset:available,canDelete:available};
-  }));
-  const candidates = [...await imageOptions(),...detected.filter(d=>!entries.some(e=>e.key===`${d.platform}:${d.id}`) || d.kind === "simulator")];
+  });
+  const onTimeout=fallback=>error=>{
+    if(error.name==='TimeoutError')return fallback;
+    throw error;
+  };
+  const [devices,available,images]=await Promise.all([
+    Promise.all(rows),
+    stage('offlineAvds',()=>withOfflineAvds(service, detected),1500).catch(onTimeout(detected)),
+    stage('images',()=>imageOptions(),1500).catch(onTimeout([])),
+  ]);
+  const candidates = [...images,...available.filter(d=>!entries.some(e=>e.key===`${d.platform}:${d.id}`) || d.kind === "simulator")];
   return {devices,candidates:candidates.map(presented),issues,
     reset:{unavailable:'仅可重置 Test Lab 管理的空闲 iOS 模拟器',
       warning:'保留这台模拟器，清空所有应用、数据和登录状态后重新启动。所有使用这台设备的项目都会受到影响，无法撤销。'}};
@@ -244,6 +299,64 @@ export function unregisterPhone(service, {platform,id}, gesture) {
   } finally { release(); }
 }
 
+// This never calls shutdown, erase or delete. Preserve ownership separately
+// from registration so detaching the creator does not affect other projects.
+export async function unregisterDevice(service, {platform,id,kind='device'}, gesture, {ready=simulatorReady}={}) {
+  if (kind === 'device') return unregisterPhone(service,{platform,id},gesture);
+  if (gesture !== true) throw Error('请在设备页确认移除模拟器');
+  if (!((platform==='ios' && kind==='simulator') || (platform==='android' && kind==='emulator')) ||
+      typeof id!=='string' || !id.trim()) throw Error('无效的模拟器标识');
+  const key = platform+':'+id;
+  if (inflight.has(key)) throw Error('设备操作正在执行');
+  const entry = service.db.prepare('SELECT model FROM devices WHERE key=?').get(key);
+  const model = entry && JSON.parse(entry.model);
+  if (!model || model.kind!==kind || model.platform!==platform || model.id!==id) throw Error('未找到匹配的模拟器登记');
+  inflight.add(key);
+  const locks = [];
+  try {
+    locks.push(lockDevice(service,platform,id));
+    const {devices,issues} = await (service.inventory??inventory)({simulatorPlatforms:[platform]});
+    const live = devices.find(d=>d.platform===platform && d.id===id && d.kind===kind);
+    if (!live && issues?.some(i=>i.platform===platform)) throw Error('无法确认模拟器状态，请重新检测');
+    // Android runs lock the current adb transport, not the stable AVD name.
+    const ids = new Set([id]);
+    if (live?.serial && live.serial!==id) {
+      locks.push(lockDevice(service,platform,live.serial));
+      ids.add(live.serial);
+    }
+    const state = await deviceState(service,model,live,ready);
+    if (state==='booting') throw Error('模拟器正在启动，请稍后再移除');
+    const queued = service.db.prepare("SELECT params FROM runs WHERE ended IS NULL AND state='queued'").all()
+      .some(({params})=>{
+        const p = JSON.parse(params), target = p[platform+'Device'];
+        return target ? ids.has(target) : p.projects?.includes(platform);
+      });
+    for (const target of ids) {
+      const deviceKey = platform+':'+target;
+      if (service.network?.key===deviceKey) throw Error('请先停止这台模拟器的网络采集');
+      if (queued || exploring(service,platform,target) ||
+          [...service.active.values(), ...service.waiting.values()].some(s=>s.deviceIds?.includes(deviceKey)))
+        throw Error('设备有运行、探索或排队任务');
+    }
+    service.db.exec('BEGIN IMMEDIATE');
+    try {
+      mutation(service.db,'rememberSimulatorOwner').run(key);
+      const result = mutation(service.db,'unregisterSimulator').run(key,platform,id,kind);
+      if (result.changes !== 1) throw Error('未找到匹配的模拟器登记');
+      service.db.exec('COMMIT');
+    } catch (error) {
+      if (service.db.isTransaction) service.db.exec('ROLLBACK');
+      throw error;
+    }
+    service.simulatorStarts?.delete(key);
+    service.workspaceInventory = undefined;
+    return {platform,id};
+  } finally {
+    for (const release of locks) release();
+    inflight.delete(key);
+  }
+}
+
 export async function deleteSimulator(service, id, gesture, deps) {
   if (gesture !== true) throw Error('请在设备页确认删除模拟器');
   return changeSimulator(service, id, 'delete', deps);
@@ -266,7 +379,9 @@ export async function deviceAction(service, {action,id,platform,path}, gesture, 
     }
     if (action === 'register' && platform === 'ios') release = lockDevice(service, platform, id);
     const {devices,issues} = action === 'create' ? await deviceList({simulatorPlatforms:['ios']}) : await (service.inventory??inventory)();
-    const found = devices.find(d=>d.id===id && d.platform===platform);
+    const available = action==='register' && platform==='android' && !issues?.some(i=>i.platform===platform)
+      ? await withOfflineAvds(service,devices) : devices;
+    const found = available.find(d=>d.id===id && d.platform===platform);
     const entry = service.db.prepare('SELECT * FROM devices WHERE key=?').get(key);
     if(entry && found && JSON.parse(entry.model).kind!==found.kind)
       throw Error('DEVICE_CHANGED · 设备类型与登记不符，请重新核对');
@@ -275,7 +390,9 @@ export async function deviceAction(service, {action,id,platform,path}, gesture, 
     if (action==='register') {
       if (!found) throw Error('设备已断开，请重新检测');
       const {serial,...model}=found;
-      save(model,0); return {id};
+      const owned = ['simulator','emulator'].includes(model.kind) &&
+        service.db.prepare('SELECT 1 FROM runtime_options WHERE name=? AND value=1').get('simulatorOwner:'+key);
+      save(model,owned ? 1 : 0); return {id};
     }
     if (action==='create' && found?.platform==='ios' && found.deviceType) {
       const name = `Test Lab · ${found.name} · ${randomUUID().slice(0,6)}`;

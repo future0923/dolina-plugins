@@ -1,13 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const dist=resolve(process.env.TESTLAB_STAGED_PLUGIN||'packages/plugin','dist');
 const {Runs}=await import(pathToFileURL(join(dist,'runs.mjs')));
-const {deviceAction,unregisterPhone,fleet}=await import(pathToFileURL(join(dist,'fleet.mjs')));
+const {deviceAction,deviceOptions,unregisterPhone,unregisterDevice,fleet}=await import(pathToFileURL(join(dist,'fleet.mjs')));
 const {lockDevice}=await import(pathToFileURL(join(dist,'device-lock.mjs')));
 
 function fixture(t) {
@@ -80,4 +80,108 @@ test('rejects forged confirmation, wrong device kinds, active capture, queues an
       assert.ok(lookup(s,'android'));
     }
   } finally {s.db.close();other.db.close();}
+});
+
+const simulators=[
+  {platform:'ios',kind:'simulator',id:'fixture',name:'iPhone 17',state:'Shutdown'},
+  {platform:'android',kind:'emulator',id:'fixture',name:'Pixel 7',state:'device',serial:'emulator-5554'}
+];
+for(const device of simulators) {
+  const {platform,id,kind,serial}=device;
+  const key=platform+':'+id;
+  const ready=async()=>true;
+  test(platform+' simulator removal only detaches this project and grants no ownership',async t=>{
+    const [a,b]=fixture(t);
+    try {
+      for (const s of [a,b]) {
+        s.inventory=async()=>({devices:[device],issues:[]});
+        await deviceAction(s,{platform,id,action:'register'},true);
+      }
+      a.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?,?)').run('old','request','{}','passed',1,'start','end');
+      a.workspaceInventory={cached:true};
+      a.inventory=async options=>{
+        assert.deepEqual(options,{simulatorPlatforms:[platform]});
+        return {devices:[device],issues:[]};
+      };
+      assert.deepEqual(await unregisterDevice(a,device,true,{ready}),{platform,id});
+      assert.equal(a.workspaceInventory,undefined);
+      assert.equal(lookup(a,platform),undefined);
+      assert.ok(lookup(b,platform));
+      assert.equal(a.db.prepare('SELECT state FROM runs WHERE id=?').get('old').state,'passed');
+      await assert.rejects(unregisterDevice(a,device,true,{ready}),/未找到/);
+      a.inventory=b.inventory;
+      await deviceAction(a,{platform,id,action:'register'},true);
+      assert.equal(a.db.prepare('SELECT managed FROM devices WHERE key=?').get(key).managed,0);
+      if(platform==='ios') {
+        const [card]=(await fleet(a,await a.inventory())).devices;
+        assert.ok(!card.canReset&&!card.canDelete);
+      }
+    } finally {a.db.close();b.db.close();}
+  });
+
+  test(platform+' simulator checks gesture, identity, readiness, queue and both lock identities',async t=>{
+    const [s,other]=fixture(t);
+    try {
+      s.inventory=async()=>({devices:[device],issues:[]});
+      await deviceAction(s,{platform,id,action:'register'},true);
+      const remove=()=>unregisterDevice(s,device,true,{ready});
+      for(const gesture of [false,undefined,'true'])
+        await assert.rejects(unregisterDevice(s,{...device,gesture:true},gesture),/确认/);
+      await assert.rejects(unregisterDevice(s,{platform,id},true),/未找到/);
+      await assert.rejects(unregisterDevice(s,{platform,id,kind:kind==='simulator'?'emulator':'simulator'},true),/无效/);
+      for (const target of new Set([id,serial??id])) {
+        const targetKey=platform+':'+target;
+        const release=lockDevice(other,platform,target);
+        try {await assert.rejects(remove(),/占用/);} finally {release();}
+        s.network={key:targetKey};
+        await assert.rejects(remove(),/停止/);
+        s.network=null;
+        for(const slots of [s.active,s.waiting]) {
+          slots.set('job',{deviceIds:[targetKey]});
+          await assert.rejects(remove(),/任务/);
+          slots.clear();
+        }
+      }
+      s.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?,?)').run('pending','request',JSON.stringify({projects:[platform],[platform+'Device']:id}),'queued',process.pid,'start',null);
+      await assert.rejects(remove(),/排队/);
+      s.db.prepare("UPDATE runs SET ended='done',state='passed'").run();
+      s.inventory=async()=>({devices:[],issues:[{platform}]});
+      await assert.rejects(remove(),/状态/);
+      s.inventory=async()=>({devices:[{...device,state:platform==='ios'?'Booted':'device'}],issues:[]});
+      await assert.rejects(unregisterDevice(s,device,true,{ready:async()=>false}),/启动/);
+      assert.ok(lookup(s,platform));
+      s.simulatorStarts.clear();
+      await remove();
+    } finally {s.db.close();other.db.close();}
+  });
+}
+
+test('detaching a managed simulator preserves ownership for existing registrations and later registration',async t=>{
+  const [a,b]=fixture(t);
+  try {
+    const ios=simulators[0];
+    const android={platform:'android',id:'TestLab_'+'a'.repeat(32),kind:'emulator',name:'Pixel 7',state:'offline'};
+    const live={devices:[ios],issues:[]};
+    a.inventory=b.inventory=async()=>live;
+    await deviceAction(b,{...ios,action:'register'},true);
+    for(const d of [ios,android]) {
+      const key=d.platform+':'+d.id;
+      a.db.prepare('INSERT INTO devices(key,model,managed) VALUES(?,?,1)').run(key,JSON.stringify(d));
+      await unregisterDevice(a,d,true);
+      assert.equal(a.db.prepare('SELECT key FROM devices WHERE key=?').get(key),undefined);
+    }
+    const [card]=(await fleet(b,live)).devices;
+    assert.ok(card.canReset&&card.canDelete);
+    mkdirSync(join(a.dir,'avd'));
+    const ini=join(a.dir,'avd',android.id+'.ini');
+    writeFileSync(ini,'target=android-36');
+    assert.ok((await fleet(a,live)).candidates.some(d=>d.id===android.id));
+    assert.ok((await deviceOptions(a)).options.some(d=>d.id===android.id));
+    assert.ok(!(await deviceOptions(b)).options.some(d=>d.id===android.id));
+    for(const d of [ios,android]) {
+      await deviceAction(a,{...d,action:'register'},true);
+      assert.equal(a.db.prepare('SELECT managed FROM devices WHERE key=?').get(d.platform+':'+d.id).managed,1);
+    }
+    assert.equal(readFileSync(ini,'utf8'),'target=android-36');
+  } finally {a.db.close();b.db.close();}
 });

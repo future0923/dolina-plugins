@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
-import {lstatSync,readdirSync,realpathSync,rmSync} from 'node:fs';
-import {join} from 'node:path';
+import {lstatSync,opendirSync,readdirSync,realpathSync,rmSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {mutation} from './writer.mjs';
 import {runTitle} from './workflow.mjs';
 
@@ -45,6 +46,36 @@ function outputs(s,id,remove=false) {
 }
 export const archived=(db,id)=>value(db,'archived:'+id)===1;
 export const kept=(db,id)=>value(db,'keep:'+id)===1;
+// A worker can die after marking the account but before emitting any event.
+// Read the guard's durable claims once per sweep, including shared data files.
+// Never reserve a lock or infer release from a missing report or busy database.
+function pendingWrites(s) {
+  const root=join(dirname(s.dir),'test-data-locks');
+  const pending=new Set();
+  const deadline=performance.now()+100;
+  try {
+    if(!lstatSync(root).isDirectory())return null;
+    const dir=opendirSync(root);
+    try {
+      for(let entry; (entry=dir.readSync());) {
+        if(performance.now()>=deadline)return null;
+        if(!/^[0-9a-f]{64}\.sqlite$/.test(entry.name))continue;
+        if(!entry.isFile())return null;
+        const db=new DatabaseSync(join(root,entry.name),{readOnly:true,timeout:0});
+        try {
+          const claims=db.prepare('SELECT run FROM pending LIMIT 2').all();
+          if(!claims.length)continue;
+          if(claims.length!==1||typeof claims[0].run!=='string'||!claims[0].run)return null;
+          pending.add(claims[0].run);
+        } finally {db.close();}
+      }
+    } finally {dir.closeSync();}
+    return pending;
+  } catch {
+    // Defer only write-bound reports until the next clean snapshot.
+    return null;
+  }
+}
 function rows(s,now,days,scan) {
   const db=s.db;
   const queue=s.team?.reportQueue?.(s);
@@ -61,6 +92,7 @@ function rows(s,now,days,scan) {
     + (SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM diagnoses WHERE run=:id)
     + (SELECT coalesce(sum(length(CAST(source AS BLOB))),0) FROM rule_snapshots WHERE run=:id) details
     FROM events WHERE run=:id`);
+  let claims;
   return items.flatMap(r=>{
     const params=JSON.parse(r.params);
     if(!Array.isArray(params?.projects))return [];
@@ -70,15 +102,21 @@ function rows(s,now,days,scan) {
     const age=busy?0:Math.max(0,Math.floor((now-ended)/DAY));
     // The run is also the durable upload queue. An offline team must not lose
     // the last unsent report or a diagnosis added since the previous receipt.
-    const pending=!!queue&&!busy&&type==='regression'&&
+    const upload=!!queue&&!busy&&type==='regression'&&
       (queue.seen.get(r.id)?.revision??0)<queue.local.get(r.id)?.revision;
+    let recoveryPending=false;
+    if(params.writeBinding&&!upload&&!busy&&!r.keep&&age>=Math.min(days[type],days.files)) {
+      if(claims===undefined)claims=pendingWrites(s);
+      recoveryPending=claims===null||claims.has(r.id)||claims.has(params.writeOriginal);
+    }
+    const pending=upload||recoveryPending;
     const expired=!pending&&!busy&&!r.keep&&age>=days[type];
     const due=!pending&&!busy&&!r.keep&&(expired||age>=days.files);
     if(!scan&&!due)return [];
     const {logs,details}=sizes.get({id:r.id});
     const files=(bytes.get(r.id)?.n||0)+logs+outputs(s,r.id);
     const purged=!!bytes.get(r.id)?.purged;
-    return [{id:r.id,name:runTitle(params),type,busy,pending,purged,age,keep:!!r.keep,expired,details,files,
+    return [{id:r.id,name:runTitle(params),type,busy,pending,...(recoveryPending&&{recoveryPending}),purged,age,keep:!!r.keep,expired,details,files,
       release:(expired?details:0)+(due?files:0),purge:due&&files>0}];
   });
 }

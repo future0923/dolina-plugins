@@ -24,6 +24,18 @@ test('the packaged skill and slash command honor the same scope as project prefl
   for(const text of [skill,docs,authoringPolicy])assert.match(text,/preflight\.reuse/);
   for(const text of [skill,docs])assert.match(text,/helper_extract/);
   assert.match(slash.prompt,/reuse/);
+  for(const text of [skill,docs,slash.prompt])assert.match(text,/run_wait_any/);
+  for(const text of [skill,docs,authoringPolicy,slash.prompt])assert.match(text,/case_repair/);
+  for(const text of [skill,docs])assert.match(text,/caseFailures/);
+  for(const text of [skill,docs,authoringPolicy,slash.prompt]){
+    assert.match(text,/业务约束与现场样本/);
+    assert.match(text,/preflight\.reuse\.review/);
+    assert.match(text,/compareRunId/);
+    assert.match(text,/recheck/);
+    assert.match(text,/stepEvidence/);
+    assert.match(text,/run_list.{0,8}resume:true/);
+  }
+  assert.ok(manifest.files.includes('dist/run-impact.mjs'));
   for(const f of ['dist/coverage.cjs','dist/code-index.mjs'])assert.ok(manifest.files.includes(f));
   for(const text of [skill,docs,authoringPolicy])assert.match(text,/select\.step/);
   for(const name of ['ensurePage','waitPage','stateIn','sameRowAs','currentAccount','select.caseTag'])
@@ -37,6 +49,94 @@ test('the packaged skill and slash command honor the same scope as project prefl
     assert.match(text,/用户要求先审/);
     assert.doesNotMatch(text,/也先确认本次方案|方案同意后编写|环境变量缺失或必须本人操作/);
   }
+});
+
+test('authoring hints are bounded and never interpret a business assertion as a precondition',async t=>{
+  const {lookup}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-review-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  const file=join(tests,'review.spec.ts');
+  writeFileSync(file,`throw Error('project code must not execute')
+lab.check({actual:items.length,expected:0})
+lab.precondition({actual:items.length,expected:1})
+nodes.filter(n=>n.label==='Remove' && n.type==='Button')
+items.find(r=>r.name===selected)
+items.filter(r=>available.includes(r.name))
+lab.precondition({actual:!items.length,expected:true})
+lab.precondition({actual:0===items.length,expected:true})
+const choices=ios?['private A']:['private B']
+items.filter(r=>choices.includes(value(r)))
+items.find(r=>r.title==='private C')
+items.findIndex(r=>r.active && 'private D'===r.id)
+lab.check({actual:valid && s.status==='missing' && complete,expected:true})`);
+  const {review}=lookup({tests},{query:'review'});
+  assert.deepEqual(review.items.map(({line,kind})=>[line,kind]),[
+    [7,'empty-list'],[8,'empty-list'],[10,'fixed-candidate'],[11,'fixed-candidate'],[12,'fixed-candidate'],[13,'node-absence']]);
+  assert.equal(review.truncated,false);
+  assert.doesNotMatch(JSON.stringify(review),/private [ABCD]/);
+  writeFileSync(file,"items.filter(x=>x==='sample')\n".repeat(26));
+  const limited=lookup({tests}).review;
+  assert.equal(limited.items.length,12);
+  assert.equal(limited.truncated,true);
+  writeFileSync(file,"items.find(x=>x.name===selected)");
+  assert.deepEqual(lookup({tests}).review,{items:[],truncated:false});
+});
+
+test('authoring flags a hidden same-device restart and explicit cold start, not a normal launch',async t=>{
+  const {lookup}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-restarts-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  writeFileSync(join(tests,'navigation.spec.ts'),`async function refresh(){
+    const d=await openDevice({app:'private',relaunch:true})
+    await d.terminate()
+    await d.launch()
+    await d.terminate()
+    await other.launch()
+    await openDevice({relaunch:false})
+    await d.launch()
+  }`);
+  const review=lookup({tests}).review;
+  assert.deepEqual(review.items.map(x=>[x.line,x.kind]),[[2,'app-restart'],[3,'app-restart']]);
+  assert.doesNotMatch(JSON.stringify(review),/private/);
+});
+
+test('authoring review pairs flow checks only with static labels in the selected local case',async t=>{
+  const {lookup}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-contract-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  const manifest=join(tests,'testlab.flows.json');
+  const review=()=>lookup({tests},{query:'selection'}).review;
+  mkdirSync(join(tests,'helpers'));
+  writeFileSync(join(tests,'helpers/external.ts'),'export function external(lab){ lab.check({label:"outside"}) }');
+  writeFileSync(join(tests,'case.spec.ts'),`import {external} from "./helpers/external"
+throw Error("do not load this module")
+function local(lab){ lab.check({label:"local assertion"}) }
+const title=debug?"Debug @other":"Sample @sample"
+test(title,async({lab})=>{
+  await lab.check({label:"common"})
+  await lab.checkGroup([{label:"per project"}])
+  local(lab)
+  external(lab)
+  await lab.check({label:generateLabel()})
+})
+test("Sibling @sibling",async({lab})=>{ await lab.check({label:"other case"}) })`);
+  const flow={id:'selection',title:'Selection',projects:['ios','android'],grep:'@sample$',
+    requiredChecks:['common','local assertion'],requiredChecksByProject:{ios:['per project']}};
+  writeFileSync(manifest,JSON.stringify([flow]));
+  assert.deepEqual(review(),{items:[],truncated:false});
+  flow.requiredChecks.push('other case','outside','private assertion');
+  flow.requiredChecksByProject.android=['private assertion','private android'];
+  writeFileSync(manifest,JSON.stringify([flow]));
+  assert.deepEqual(review(),{items:[
+    {file:'case.spec.ts',line:5,kind:'check-contract',flow:1,unconfirmed:4}
+  ],truncated:false});
+  writeFileSync(manifest,JSON.stringify([{...flow,grep:'(.*)+'}]));
+  assert.deepEqual(review().items,[{file:'testlab.flows.json',line:1,kind:'check-contract',flow:1,unconfirmed:7}]);
+  writeFileSync(manifest,JSON.stringify(Array.from({length:16},(_,i)=>({...flow,id:'flow'+i}))));
+  assert.equal(review().items.length,12);
+  assert.equal(review().truncated,true);
+  writeFileSync(manifest,'[');
+  assert.deepEqual(review(),{items:[],truncated:true});
 });
 
 test('first-use guidance separates drafting, dependencies, team checkout and existing tests',t=>{
@@ -88,4 +188,125 @@ test('a clean project starts without example cases or a preset endpoint',async t
   assert.deepEqual(JSON.parse(readFileSync(join(tests,'testlab.environments.json'),'utf8')),{});
   assert.equal(gettingStarted({...info,tests,runner:true},authoring(tests)).stage,'first_case');
   await assert.rejects(initProject(tests),/PROJECT_NOT_EMPTY/);
+});
+
+test('the offline agent-device skill and license match the installed SDK and upstream release',async()=>{
+  const {createHash}=await import('node:crypto');
+  const json=file=>JSON.parse(readFileSync(join(pkg,file),'utf8'));
+  const manifest=json('dolina-plugin.json');
+  const version=json('dist/agent-device-lock.json').packages[''].dependencies['agent-device'];
+  assert.equal(version,'0.22.4');
+  assert.equal(json('templates/project/package.json').devDependencies['agent-device'],version);
+  const folder='skills/testlab/references/agent-device';
+  // Raw upstream files at https://github.com/callstack/agent-device/tree/v0.22.4
+  for(const [name,digest] of Object.entries({
+    'SKILL.md':'4a3b326eb2be683a2a694761b9d8f4877d63b73261eca0884eaf1cd91a92184e',
+    LICENSE:'64f25cb04776a886b0acd79fe7345a7ae09bed9952fa6774a5b2041ecba763f3',
+  })){
+    const file=folder+'/'+name;
+    assert.ok(manifest.files.includes(file));
+    assert.equal(createHash('sha256').update(readFileSync(join(pkg,file))).digest('hex'),digest);
+  }
+  assert.ok(!manifest.contributes.skills.includes(folder));
+  assert.match(readFileSync(join(pkg,'skills/testlab/SKILL.md'),'utf8'),/references\/agent-device\/SKILL\.md/);
+  assert.ok(readFileSync(join(pkg,'skills/testlab/references/devices.md'),'utf8').includes('/blob/v'+version+'/skills/agent-device/SKILL.md'));
+});
+
+test('draft review challenges incidental order, swallowed reads, fixed waits and circular expectations',async t=>{
+  const {lookup}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-author-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  const file=join(tests,'case.spec.ts');
+  writeFileSync(file,`const pick='private value'
+items.find(x=>x.name===pick)
+const first=candidates[0]
+record.filter(x=>x.active).at(0)
+read().catch(()=>[])
+function readValue(){try {read()} catch {return false}}
+page.waitForTimeout(1000)
+new Promise(resolve=>setTimeout(resolve,100))
+lab.check({actual:after,expected:after})
+test.setTimeout(30000)
+const coordinate=rect[0]
+try {read()} catch {throw Error('blocked')}
+items.find(x=>x.name===requested)
+lab.check({expected:before,actual:after})`);
+  const review=lookup({tests}).review;
+  assert.deepEqual(review.items.map(i=>i.kind),['fixed-candidate','fixed-position','fixed-position','error-as-state',
+    'error-as-state','fixed-delay','fixed-delay','self-check']);
+  assert.doesNotMatch(JSON.stringify(review),/private value/);
+  writeFileSync(file,"rows[0]\n".repeat(42)+"read().catch(()=>null)");
+  assert.equal(lookup({tests}).review.items[1].kind,'error-as-state');
+});
+
+test('a debug entry is selectable only from a trusted, literal kit import',async t=>{
+  const {indexSuite}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-debug-entry-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  const spec=join(tests,'sample.spec.ts');
+  const entries=source=>{
+    writeFileSync(spec,source);
+    const index=indexSuite(tests);
+    assert.deepEqual(index.skipped,[]);
+    return index.files.get('sample.spec.ts').cases.map(c=>c.debugId);
+  };
+  const invocation="debugStep('try-1','title',async()=>{})";
+  for(const declaration of [
+    "function debugStep(){}",
+    "import {debugStep} from './other'",
+    "import {another as debugStep} from '@dolina/testlab'",
+    "import type {debugStep} from '@dolina/testlab'",
+    "import {type debugStep} from '@dolina/testlab'",
+  ])assert.deepEqual(entries(declaration+'\n'+invocation),[undefined]);
+  const prefix="import {debugStep} from '@dolina/testlab'\n";
+  assert.deepEqual(entries(prefix+invocation),['try-1']);
+  assert.deepEqual(entries(prefix+'function local(debugStep){'+invocation+'}'),[undefined]);
+  for(const expr of ["'unsafe name'","'secret_code'","'1id'","name","'a'.repeat(2)","'"+"x".repeat(65)+"'"])
+    assert.deepEqual(entries(prefix+invocation.replace("'try-1'",expr)),[undefined]);
+});
+
+test('branch review separates absent requirements from data-dependent labels without leaking values',async t=>{
+  const {lookup}=await import(pathToFileURL(join(pkg,'dist/code-index.mjs')));
+  const tests=mkdtempSync(join(tmpdir(),'testlab-branch-'));
+  t.after(()=>rmSync(tests,{recursive:true,force:true}));
+  const flow={id:'audit',title:'Selection',projects:['ios','android'],grep:'@audit$',
+    requiredChecks:['private empty','private restored','private hidden','private fixed','private loop','private missing']};
+  writeFileSync(join(tests,'testlab.flows.json'),JSON.stringify([flow]));
+  const file='review.spec.ts';
+  writeFileSync(join(tests,file),`throw Error('never import')
+function verify(lab) {
+  const label=before.length?'private restored':'private empty'
+  lab.check({label})
+}
+test('sample @audit',async({lab})=>{
+  verify(lab)
+  if(visible) await lab.checkGroup([{label:'private hidden'}])
+  if(enabled) await lab.check({label:'private fixed'})
+  else await lab.check({label:'private fixed'})
+  for(const item of rows) await lab.check({label:'private loop'})
+})`);
+  const review=lookup({tests}).review;
+  assert.deepEqual(review.items,[
+    {kind:'check-contract',file,line:6,flow:1,unconfirmed:1},
+    {kind:'branch-check',file,line:3,flow:1,conditional:4},
+  ]);
+  assert.doesNotMatch(JSON.stringify(review),/private/);
+  const caller=extra=>`function verify(lab){lab.check({label:'private loop'})}
+function indirect(lab){verify(lab)}
+test('sample @audit',async({lab})=>{
+  if(ready)verify(lab)
+  ${extra}
+})`;
+  writeFileSync(join(tests,file),caller(''));
+  assert.deepEqual(lookup({tests}).review.items[1],{kind:'branch-check',file,line:4,flow:1,conditional:1});
+  writeFileSync(join(tests,file),caller('indirect(lab)'));
+  assert.equal(lookup({tests}).review.items.length,1);
+  writeFileSync(join(tests,file),`test('sample @audit',async({lab})=>{
+    const label='private empty'
+    if(before.length)await lab.check({label})
+    await lab.check({label})
+    await lab.check({label:before.length?'private restored':'private restored'})
+    await lab.checkGroup([{label:'private hidden'},{label:'private fixed'},{label:'private loop'},{label:'private missing'}])
+  })`);
+  assert.deepEqual(lookup({tests}).review,{items:[],truncated:false});
 });

@@ -6,7 +6,7 @@ import {preparing} from './prepare.mjs';
 import { Runs } from './runs.mjs';
 import { serveClient } from './protocol.mjs';
 import { endpoint } from './location.mjs';
-import { NativeDatabase, lockLegacy, writerState } from './writer.mjs';
+import { NativeDatabase, lockLegacy, startupBusy, startupBusyExit, writerState } from './writer.mjs';
 
 const { dir, project, socketPath } = endpoint();
 mkdirSync(dir, {recursive: true, mode: 0o700});
@@ -17,17 +17,21 @@ const native = process.argv[2]==='--native-writer';
 const owner = native ? process.ppid : null;
 function checkOwner() {
   if (native && (owner <= 1 || process.ppid !== owner)) process.exit(1);
+  // Windows keeps the original parent PID even after the writer exits.
+  if (native && process.platform==='win32') {
+    try {process.kill(owner,0);} catch {process.exit(1);}
+  }
 }
 checkOwner();
 let lock;
 if (!native) {
   try { lock=lockLegacy(dir,project); }
-  catch (error) { if (error.errcode===5) process.exit(0); throw error; }
+  catch (error) { if (startupBusy(error)) process.exit(startupBusyExit); throw error; }
 }
 const runs = new Runs(project,undefined,native ? new NativeDatabase(dir,project) : undefined);
 // The daemon lock is already held here, by this process or by our Rust parent.
 checkOwner();
-rmSync(socketPath, {force: true});
+if (process.platform!=='win32') rmSync(socketPath, {force: true});
 const clients=new Set();
 let idleTimer, checking=0, closing=false, draining=false;
 function busy() {
@@ -55,7 +59,7 @@ function admit(method,name,action) {
   checkState();
   // Finish outstanding work, including explicit release and cancellation.
   if (closing || (draining && !['jobs.cancel','jobs.lookup','jobs.status','jobs.result'].includes(method)
-    && !(method==='tools/call' && (['run_cancel','run_status','run_report'].includes(name) || (name==='explore_control' && action==='end')))))
+    && !(method==='tools/call' && (['run_cancel','run_status','run_wait_any','run_report'].includes(name) || (name==='explore_control' && action==='end')))))
     throw Error('测试库正在交接，暂停接收新任务');
   checking++;
   return () => {checking--; idle();};

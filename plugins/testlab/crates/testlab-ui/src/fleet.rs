@@ -96,6 +96,7 @@ impl Device {
         }
         match (self.kind.as_str(), self.platform.as_str(), action) {
             ("device", "android" | "ios", "unregister") => true,
+            ("simulator", "ios", "detach") | ("emulator", "android", "detach") => true,
             ("simulator", "ios", "reset") => self.can_reset,
             ("simulator", "ios", "delete") => self.can_delete,
             _ => false,
@@ -766,10 +767,10 @@ impl Dashboard {
         let mut lines = vec![Line::Caption(model_name(d).into())];
         let mut add = |label: &'static str, icon, op: &'static str| {
             let d = d.clone();
-            if matches!(op, "reset" | "unregister") {
+            if matches!(op, "reset" | "unregister" | "detach") {
                 lines.push(Line::Rule);
             }
-            lines.push(Line::Item(Item::new(label, icon, move |ws, w, cx| {
+            let mut item = Item::new(label, icon, move |ws, w, cx| {
                 if op == "network" {
                     let title = format!(
                         "{} · {} · {}",
@@ -793,7 +794,11 @@ impl Dashboard {
                 } else {
                     ws.fleet_select(op.into(), d.platform.clone(), d.id.clone(), w, cx);
                 }
-            })));
+            });
+            if matches!(op, "unregister" | "detach" | "delete") {
+                item = item.danger();
+            }
+            lines.push(Line::Item(item));
         };
         if d.state == "idle" {
             add("安装应用…", Lucide::Download, "install");
@@ -803,13 +808,16 @@ impl Dashboard {
         }
         if d.state == "offline" {
             add("重新检测", Lucide::RefreshCw, "probe");
-            if d.kind == "simulator" {
+            if d.kind == "simulator" || (d.kind == "emulator" && d.managed) {
                 add("启动", Lucide::Play, "start");
             }
         }
         add("网络采集…", Lucide::Server, "network");
         if d.maintenance_allowed("unregister") {
             add("移除真机", Lucide::Trash, "unregister");
+        }
+        if d.maintenance_allowed("detach") {
+            add("从项目移除", Lucide::Link, "detach");
         }
         if d.maintenance_allowed("reset") {
             add("重置", Lucide::RefreshCw, "reset");
@@ -869,6 +877,13 @@ impl Dashboard {
                 lines.push(Line::Rule);
             }
             lines.push(item(
+                "登记已有模拟器…".into(),
+                String::new(),
+                "registerSimulator",
+                Lucide::Monitor,
+                "使用本机已有的模拟器".into(),
+            ));
+            lines.push(item(
                 "登记真机…".into(),
                 String::new(),
                 "register",
@@ -904,39 +919,57 @@ impl Dashboard {
             return;
         };
         let mut lines = vec![];
+        let simulator = action == "registerSimulator";
         for d in &state.overview.candidates {
             if action == "create"
                 && (d.platform != platform || !matches!(d.kind.as_str(), "simulator" | "image"))
             {
                 continue;
             }
-            if action == "register"
-                && (d.kind != "device"
-                    || state
-                        .overview
-                        .devices
-                        .iter()
-                        .any(|r| r.platform == d.platform && r.id == d.id))
-            {
-                continue;
+            if action == "register" || simulator {
+                let eligible = if simulator {
+                    matches!(
+                        (d.platform.as_str(), d.kind.as_str()),
+                        ("ios", "simulator") | ("android", "emulator")
+                    )
+                } else {
+                    d.kind == "device"
+                };
+                if !eligible || state.overview.devices.iter()
+                    .any(|r| r.platform == d.platform && r.id == d.id)
+                {
+                    continue;
+                }
             }
+            let action = if simulator { "register" } else { action };
             let (p, id, a) = (d.platform.clone(), d.id.clone(), action.to_owned());
-            let name = format!("{} · {}", d.name, os(d));
-            lines.push(Line::Item(Item::new(
-                name,
-                Lucide::Smartphone,
-                move |ws, w, cx| ws.fleet_select(a.clone(), p.clone(), id.clone(), w, cx),
-            )));
+            let (name, icon) = if simulator {
+                (d.name.clone(), Lucide::Monitor)
+            } else {
+                (format!("{} · {}", d.name, os(d)), Lucide::Smartphone)
+            };
+            lines.push(Line::Item(
+                Item::new(name, icon, move |ws, w, cx| {
+                    ws.fleet_select(a.clone(), p.clone(), id.clone(), w, cx)
+                })
+                .note(simulator.then(|| os(d))),
+            ));
         }
         if lines.is_empty() {
-            w.push_notification("没有可选设备或已安装的系统镜像", cx);
+            let message = if simulator { "没有可登记的模拟器" } else { "没有可选设备或已安装的系统镜像" };
+            w.push_notification(message, cx);
             return;
         }
+        let place = if simulator {
+            MenuPlace::Dropdown(state.device_anchor.bounds())
+        } else {
+            MenuPlace::Pointer(w.mouse_position())
+        };
         self.host.menu.open(
             lines,
             "选择设备",
             None,
-            MenuPlace::Pointer(w.mouse_position()),
+            place,
             w,
             cx,
         );
@@ -980,8 +1013,8 @@ impl Dashboard {
         };
         let target = &page.target;
         let target = target.clone();
-        let args = json!({"action":action,"platform":platform,"id":id});
-        if matches!(action.as_str(), "reset" | "delete" | "unregister") {
+        let mut args = json!({"action":action,"platform":platform,"id":id});
+        if matches!(action.as_str(), "reset" | "delete" | "unregister" | "detach") {
             let Some(device) = page.reports.as_ref().and_then(|s| {
                 s.overview.devices.iter().find(|d| {
                     d.platform == platform && d.id == id && d.maintenance_allowed(&action)
@@ -989,7 +1022,10 @@ impl Dashboard {
             }) else {
                 return;
             };
-            let warning = if action == "unregister" {
+            let warning = if action == "detach" {
+                args["kind"] = json!(device.kind);
+                "仅移除当前项目的登记。保留本机模拟器、应用、数据和历史报告，其他项目不受影响。".into()
+            } else if action == "unregister" {
                 "仅从当前项目移除这台真机，保留手机上的应用、数据和历史测试报告。其他项目不受影响，之后可重新登记。".into()
             } else if action == "delete" {
                 "从本机删除这台模拟器及其所有应用、数据和登录状态。所有项目都会移除这台设备，无法撤销。".into()
@@ -1037,7 +1073,9 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) {
         let owner = cx.entity().downgrade();
-        let (title, icon, label) = if args["action"] == "unregister" {
+        let (title, icon, label) = if args["action"] == "detach" {
+            (format!("从项目移除 {name}？"), Lucide::Link, "从项目移除")
+        } else if args["action"] == "unregister" {
             (format!("移除真机 {name}？"), Lucide::Trash, "移除真机")
         } else if args["action"] == "delete" {
             (format!("删除 {name} 模拟器？"), Lucide::Trash, "删除模拟器")
@@ -1084,11 +1122,13 @@ impl Dashboard {
         };
         let deleting = args["action"] == "delete";
         let resetting = args["action"] == "reset";
-        let removing = args["action"] == "unregister";
+        let detaching = args["action"] == "detach";
+        let removing = detaching || args["action"] == "unregister";
         if deleting || resetting || removing {
             let Some(device) = page.overview.devices.iter().find(|d| {
                 args["platform"] == d.platform
                     && args["id"] == d.id
+                    && (!detaching || args["kind"] == d.kind)
                     && d.maintenance_allowed(args["action"].as_str().unwrap_or_default())
             }) else {
                 return;
@@ -1120,9 +1160,13 @@ impl Dashboard {
             let result = cx
                 .background_spawn(async move {
                     if removing {
+                        let mut request = json!({"platform":args["platform"],"id":args["id"]});
+                        if detaching {
+                            request["kind"] = args["kind"].clone();
+                        }
                         return target.call(
-                            target.source.unregister_phone.as_deref().ok_or("插件未声明移除真机")?,
-                            json!({"platform":args["platform"],"id":args["id"]}),
+                            target.source.unregister_phone.as_deref().ok_or("插件未声明移除设备")?,
+                            request,
                         );
                     }
                     if deleting {
@@ -1166,6 +1210,8 @@ impl Dashboard {
                             && page.tab == 2 && page.report.is_none() && page.requested.is_none()
                         {
                             page.shots.registered.insert(key);
+                        } else if detaching {
+                            w.push_notification("已从当前项目移除模拟器", cx);
                         } else if removing {
                             w.push_notification("已从当前项目移除真机", cx);
                         } else if deleting {

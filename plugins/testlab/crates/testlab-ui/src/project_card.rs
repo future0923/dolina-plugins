@@ -48,6 +48,48 @@ fn card_of(value: &Value) -> Option<Card> {
     serde_json::from_value(value.get("card")?.clone()).ok()
 }
 
+// Policy and rendering must agree on the same receipt. Skip preflight, branch
+// inventories and method indexes, including when replaying an MCP text envelope.
+fn inspection_card(output: &str) -> Option<Card> {
+    #[derive(Deserialize)]
+    struct Part {
+        r#type: String,
+        text: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Inspection {
+        #[serde(default)]
+        is_error: bool,
+        card: Option<Card>,
+        structured_content: Option<Box<Inspection>>,
+        content: Option<Vec<Part>>,
+    }
+    let reply: Inspection = serde_json::from_str(output).ok()?;
+    if reply.is_error {
+        return None;
+    }
+    let data = if let Some(data) = reply.structured_content {
+        *data
+    } else if let Some(parts) = reply.content {
+        let text = parts.into_iter().find(|part| part.r#type == "text")?.text?;
+        serde_json::from_str(&text).ok()?
+    } else {
+        reply
+    };
+    if data.is_error { None } else { data.card }
+}
+
+pub(super) fn can_collapse(output: &str) -> bool {
+    inspection_card(output).is_some_and(|card| {
+        // A multi-directory project without app sources can already be
+        // remembered but still needs the primary directory picker.
+        card.status.tone == "done"
+            && !card.action.is_some_and(|action| action.primary)
+            && card.dirs.iter().all(|dir| dir.action.is_none())
+    })
+}
+
 pub(super) fn render_card(
     key: String,
     target: Target,
@@ -55,21 +97,32 @@ pub(super) fn render_card(
     w: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let card = card_of(&run_card::payload(output)?)?;
-    Some(
-        w.use_keyed_state(run_card::card_key(&target, "project", &key), cx, |_, _| {
-            ProjectCard {
-                target,
-                card,
-                generation: 0,
-                busy: false,
-                error: None,
-                width: 0.,
-                act_width: 0.,
-            }
-        })
-        .into_any_element(),
-    )
+    let card = inspection_card(output)?;
+    let key = run_card::card_key(&target, "project", &key);
+    let editable = card.action.is_some() || card.dirs.iter().any(|dir| dir.action.is_some());
+    // A directory picker or binding can outlive the expanded row.
+    let key = if editable {
+        format!(
+            "{:?}:{:p}:{key}",
+            w.window_handle().window_id(),
+            Arc::as_ptr(&target.backend)
+        )
+    } else {
+        key
+    };
+    let create = |_: &mut Window, _: &mut Context<ProjectCard>| ProjectCard {
+        target,
+        card,
+        generation: 0,
+        busy: false,
+        error: None,
+        width: 0.,
+        act_width: 0.,
+    };
+    if editable {
+        return Some(run_card::recent(key, 16, w, cx, create));
+    }
+    Some(w.use_keyed_state(key, cx, create).into_any_element())
 }
 
 struct ProjectCard {

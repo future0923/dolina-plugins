@@ -8,6 +8,11 @@ const bytes = readFileSync(new URL('./writes.json', import.meta.url));
 const writesSha256 = createHash('sha256').update(bytes).digest('hex');
 const writes = Object.freeze(JSON.parse(bytes.toString('utf8')));
 
+// Only the legacy server that loses a startup lock may signal EX_TEMPFAIL.
+// Never interpret a native writer exit or a later RPC error as a retry.
+export const startupBusyExit=75;
+export const startupBusy=error=>error.code==='ERR_SQLITE_ERROR'&&error.errcode===5;
+
 // Always resolve against the installed relay, never a project, PATH or
 // inherited executable override. The sidecar checks packaging integrity,
 // not publisher identity. Trust is established by the host at installation.

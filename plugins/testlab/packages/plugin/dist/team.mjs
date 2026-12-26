@@ -5,6 +5,7 @@ import {existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSyn
 import {dirname, join} from 'node:path';
 import {readSuite, suiteDigest, materializeSuite, validateSuite} from './team-files.mjs';
 import {hash, sharedReport} from './team-report.mjs';
+import {privatePath} from './location.mjs';
 
 const key = (c) => hash(JSON.stringify([c.url,c.team,c.project,c.actor]));
 const validNum = n => Number.isSafeInteger(n) && n>=0;
@@ -12,13 +13,13 @@ const flowFile = 'testlab.flows.json';
 function privateDirectory(dir) {
   mkdirSync(dir,{recursive:true,mode:0o700});
   const s=lstatSync(dir);
-  if (!s.isDirectory() || s.isSymbolicLink() || s.uid!==process.getuid() || s.mode & 0o077) throw Error('团队配置目录必须为私有目录');
+  if (!s.isDirectory() || s.isSymbolicLink() || !privatePath(dir,s)) throw Error('团队配置目录必须为私有目录');
   return realpathSync(dir);
 }
 export function readPrivate(file,limit=8192) {
   const s=lstatSync(file,{throwIfNoEntry:false});
   if (!s) return null;
-  if (!s.isFile() || s.isSymbolicLink() || s.nlink!==1 || s.size>limit || s.uid!==process.getuid() || s.mode & 0o077) throw Error('团队配置必须为私有文件');
+  if (!s.isFile() || s.isSymbolicLink() || s.nlink!==1 || s.size>limit || !privatePath(file,s)) throw Error('团队配置必须为私有文件');
   try { const text=readFileSync(file,'utf8'); return {text,value:JSON.parse(text)}; }
   catch { throw Error('团队配置损坏'); }
 }
@@ -26,7 +27,7 @@ export function writePrivate(dir,name,value) {
   privateDirectory(dir);
   const file=join(dir,name);
   const existing=lstatSync(file,{throwIfNoEntry:false});
-  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink!==1 || existing.uid!==process.getuid() || existing.mode & 0o077)) {
+  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink!==1 || !privatePath(file,existing))) {
     throw Error('团队配置必须为私有文件');
   }
   const tmp=join(dir,randomUUID()+'.tmp');
@@ -330,7 +331,7 @@ class Team {
     const dir=join(output,'suite');
     mkdirSync(output,{recursive:true,mode:0o700});
     materializeSuite(dir,suite);
-    symlinkSync(realpathSync(join(tests,'node_modules')),join(dir,'node_modules'),'dir');
+    symlinkSync(realpathSync(join(tests,'node_modules')),join(dir,'node_modules'),'junction');
     return dir;
   }
   // The terminal rows of the original run DB are the durable queue, including

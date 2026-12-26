@@ -29,8 +29,11 @@
     "dist/outcomes.mjs",
     "dist/network.mjs",
     "dist/explore.mjs",
+    "dist/webview.mjs",
+    "dist/webview-android.mjs",
     "dist/fleet.mjs",
     "dist/http.mjs",
+    "dist/api-operation.mjs",
     "dist/init.mjs",
     "dist/jobs.mjs",
     "dist/location.mjs",
@@ -44,7 +47,12 @@
     "dist/ios-driver.mjs",
     "dist/run-targets.mjs",
     "dist/write-guard.mjs",
+    "dist/resource-lock.mjs",
+    "dist/case-repair.mjs",
+    "dist/run-impact.mjs",
+    "dist/runner-lease.mjs",
     "dist/workflow.mjs",
+    "dist/unattended.mjs",
     "dist/runs.mjs",
     "dist/storage.mjs",
     "dist/server.mjs",
@@ -59,6 +67,8 @@
     "dist/writes.json",
     "skills/testlab/SKILL.md",
     "skills/testlab/references/accounts.md",
+    "skills/testlab/references/agent-device/LICENSE",
+    "skills/testlab/references/agent-device/SKILL.md",
     "skills/testlab/references/android.md",
     "skills/testlab/references/authoring.md",
     "skills/testlab/references/concurrency.md",
@@ -72,7 +82,16 @@
     "templates/project/kit/device.d.mts",
     "templates/project/kit/device.mjs",
     "templates/project/kit/index.ts",
+    "templates/project/kit/roundtrip.mjs",
+    "templates/project/kit/roundtrip.d.mts",
+    "templates/project/kit/pages.mjs",
+    "templates/project/kit/pages.d.mts",
     "templates/project/kit/package.json",
+    "templates/project/kit/webview-android.mjs",
+    "templates/project/kit/webview-hybrid.mjs",
+    "templates/project/kit/webview-ios.mjs",
+    "templates/project/kit/webview-pixels.mjs",
+    "templates/project/kit/webview-timeline.mjs",
     "templates/project/package.json",
     "templates/project/playwright.config.ts",
     "templates/project/rules/coupon.json",
@@ -241,6 +260,10 @@
             "preview": {"allow":["digest"],"parts":["内容摘要 {digest}"]}
           }
         },
+        "case_repair": {
+          "category":"execute",
+          "approval":{"title":"处理测试方法定位修复","preview":{"allow":["action","helper","id"],"parts":["{action}","{helper}","{id}"]}}
+        },
         "helper_extract": {
           "category":"execute",
           "approval":{"title":"提取测试工程内的重复方法","preview":{"allow":["helper"],"parts":["{helper}"]}}
@@ -316,6 +339,9 @@
           "userAction": true,
           "notifyChanges": true
         },
+        "run_wait_any": {
+          "category": "read"
+        },
         "run_status": {
           "category": "read"
         },
@@ -344,6 +370,12 @@
         },
         "diagnosis_save": {
           "category": "execute"
+        },
+        "run_assist": {
+          "category": "execute"
+        },
+        "run_navigate": {
+          "category": "device"
         },
         "run_list": {
           "category": "read"
@@ -456,7 +488,7 @@
         "name": "test",
         "description": "让 Agent 设计、运行和诊断测试",
         "session": {"skill":"testlab","server":"testlab","scope":"tests","placeholder":"想测试哪个功能？"},
-        "prompt": "按用户目标开展 UI 或接口自动化测试，遵循随包 testlab 技能。目标明确且权限足够时直接推进。只有用户要求先审或仍需用户决定时才询问，沿用有效授权。咨询按需回答，编写前用 project_inspect 按目标检索 reuse，优先复用已验证的方法，提取重复操作后复测受影响用例。编写和试跑用 debug，优先局部验证并复用已有操作，按交付范围完整复验。正式回归用 regression。"
+        "prompt": "按用户目标开展 UI 或接口自动化测试，遵循随包 testlab 技能。目标明确且权限足够时直接推进。只有用户要求先审或仍需用户决定时才询问，沿用有效授权。咨询按需回答。先用反例验证关键分支，再上设备。独立场景分开调试，只有正式验收才全量跑。编写前区分业务约束与现场样本，按条件动态选择并绑定目标，保留必验结果。写完用原查询复查 preflight.reuse.review 和 branch-check。viaHelper 要核实适用范围。失败先查 localPlan 和恢复证据。已按最新代码完成完整正式验收时，不补跑调试或重复回归。编写前用 project_inspect 按目标检索 reuse，优先复用已验证的方法，遇到 recheck 先复核，stepEvidence 只作局部线索。中断后用 run_list 传 resume:true 只读续查。用 run_report 传 compareRunId 对照复验缺项，提取重复操作后复测受影响用例。已核实只读定位方法有误时按技能用 case_repair 隔离复验，保留原失败和业务断言。编写和试跑用 debug，优先局部验证并复用已有操作，按交付范围完整复验。正式回归用 regression。多端收到变化先查失败。codePinned 为真可直接修原测试代码，失败端已释放且数据已恢复、资源独立就立即单端复测。等待时保留 afterSeq，多条运行用 run_wait_any。"
       }
     ]
   }

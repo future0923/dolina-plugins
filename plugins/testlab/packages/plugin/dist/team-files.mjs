@@ -167,6 +167,13 @@ export function suiteDigest(suite) {
   return createHash('sha256').update(JSON.stringify(validateSuite(suite))).digest('hex');
 }
 
+// Keep run.begin.sharedDigest compatible with existing run records. Files
+// shared by the whole suite can affect even statically closed test imports.
+export function sharedSuiteDigest(suite) {
+  const shared=suite.files.filter(({path})=>path.startsWith('kit/')||/\.json$|\.config\.[cm]?[jt]s$/.test(path));
+  return createHash('sha256').update(JSON.stringify(shared)).digest('hex');
+}
+
 // Darwin exposes /tmp and /var as aliases of private directories. Resolve
 // those OS aliases only, rejecting symlinks anywhere else in the chosen path.
 function localDirectory(dir) {
@@ -196,7 +203,7 @@ function readText(path, remaining) {
   } finally { closeSync(fd); }
 }
 
-export function readSuite(dir) {
+export function readSuite(dir,{complete=false}={}) {
   const root = localDirectory(dir);
   const files = [];
   let remaining = bytesLimit, scanned = 0;
@@ -207,11 +214,23 @@ export function readSuite(dir) {
       for (let entry; (entry = entries.readSync());) {
         if (++scanned > 4096) throw Error('测试目录项目过多');
         const name = entry.name;
-        if (skip(name)) continue;
+        if (skip(name)) {
+          if(complete&&name.startsWith('.')&&!['.git','.gitignore','.DS_Store'].includes(name))
+            throw Error('REPAIR_INPUT · 请核对套件中的隐藏文件');
+          continue;
+        }
         const path = prefix + name;
         const descend = prefix ? entry.isDirectory() : folders.has(name);
         if (entry.isSymbolicLink() && (prefix || descend || allowed(path))) throw Error('套件不能包含符号链接');
-        if (!descend && !allowed(path)) continue;
+        if (!descend && !allowed(path)) {
+          if(complete){
+            // Only expose a short, ordinary directory name, never a hidden
+            // path, filename, file content or absolute project path.
+            const folder=!prefix&&entry.isDirectory()&&/^[a-z][a-z_-]{0,40}$/i.test(name)?name:undefined;
+            throw Object.assign(Error('REPAIR_INPUT · 测试套件中有无法隔离的输入文件'),{folder});
+          }
+          continue;
+        }
         const source = join(folder, name);
         if (descend) {
           if (!entry.isDirectory()) throw Error('测试目录无效');
@@ -228,6 +247,20 @@ export function readSuite(dir) {
   }
   visit(root,'',1);
   return canonical(files);
+}
+
+// Preflight never imports the project. Reuse the exact portable suite
+// reader, rather than maintaining a second (drifting) path allow-list.
+export function inspectInputs(dir){
+  try {
+    const suite=readSuite(dir,{complete:true});
+    return {ready:true,files:suite.files.length};
+  }catch(error){
+    const folder=error.folder;
+    return {ready:false,...(folder&&{folder}),
+      next:'测试工程无法完整生成代码摘要'+(folder?'，不支持顶层目录 '+folder:'')+
+        '。请核对目录、隐藏文件、链接和文件范围。离线验证脚本可放 support/，调整后复核导入和用例发现。不要删除用户文件。'};
+  }
 }
 
 export function materializeSuite(dir, suite) {

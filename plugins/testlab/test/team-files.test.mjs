@@ -24,7 +24,7 @@ test('the complete template round-trips as inert UTF-8 files', t => {
   const initial = readSuite(template);
   assert.deepEqual(initial.flows,[]);
   assert.deepEqual(initial.files.map(f=>f.path),[
-    'kit/device.d.mts','kit/device.mjs','kit/index.ts','kit/package.json','package.json','playwright.config.ts','rules/coupon.json','testlab.config.ts',
+    'kit/device.d.mts','kit/device.mjs','kit/index.ts','kit/package.json','kit/pages.d.mts','kit/pages.mjs','kit/roundtrip.d.mts','kit/roundtrip.mjs','kit/webview-android.mjs','kit/webview-hybrid.mjs','kit/webview-ios.mjs','kit/webview-pixels.mjs','kit/webview-timeline.mjs','package.json','playwright.config.ts','rules/coupon.json','testlab.config.ts',
     'testlab.environments.json','tests/api/checkout.spec.ts','tests/mobile/settings.spec.ts',
   ]);
   const dest = join(root,'import');
@@ -171,4 +171,23 @@ test('reviewed dynamic titles and per-project contracts survive publication with
     {requiredChecksByProject:{android:['']}},{requiredChecksByProject:[]}]) {
     assert.throws(()=>validateSuite(withFlows([{...first,...bad}])));
   }
+});
+
+test('authoring reports unpinnable offline scripts without evaluating them or changing publication scope',async t=>{
+  const {authoring}=await import('../packages/plugin/dist/workflow.mjs');
+  const {renameSync}=await import('node:fs');
+  const root=temporary(t);
+  cpSync(template,root,{recursive:true});
+  const prior=suiteDigest(readSuite(root));
+  mkdirSync(join(root,'offline'));
+  writeFileSync(join(root,'offline','example.mjs'),"throw Error('must never be evaluated')");
+  const issue=authoring(root).executionInputs;
+  assert.equal(issue.ready,false);
+  assert.equal(issue.folder,'offline');
+  assert.match(issue.next,/support/);
+  assert.doesNotMatch(JSON.stringify(issue),/example|must never/);
+  assert.equal(suiteDigest(readSuite(root)),prior);
+  renameSync(join(root,'offline'),join(root,'support'));
+  assert.equal(authoring(root).executionInputs.ready,true);
+  assert.notEqual(suiteDigest(readSuite(root,{complete:true})),prior);
 });

@@ -1,20 +1,21 @@
-import { test, expect } from '@dolina/testlab';
+import { test, expect, planSteps } from '@dolina/testlab';
 import { readFileSync } from 'node:fs';
 const rule = JSON.parse(readFileSync(new URL('../../rules/coupon.json', import.meta.url), 'utf8'));
 
+const steps = ['准备购物车', '按规则核对试算与实付'] as const;
 for (const [title, amountCents, discountCents] of [
   ['门槛以下', rule.thresholdCents - 1, 0], ['恰好满足门槛', rule.thresholdCents, rule.discountCents],
 ] as const) {
-  test('首单券 · ' + title, async ({ request, lab }) => {
+  test('首单券 · ' + title, planSteps(...steps), async ({ request, lab }) => {
     const create = await request.post('/test-support/users', {data: {type:'new'}});
     await expect(create).toBeOK();
     const {id} = await create.json();
     const headers = {'x-user-id':id};
     try {
-      await lab.step('准备购物车', async () => {
+      await lab.step(steps[0], async () => {
         await expect(await request.put(`/test-support/users/${id}/cart`, {data:{amountCents}})).toBeOK();
       });
-      await lab.step('按规则核对试算与实付', async () => {
+      await lab.step(steps[1], async () => {
         const startedAt = performance.now();
         const quote = await request.post('/orders/quote', {headers});
         await expect(quote).toBeOK();

@@ -59,4 +59,8 @@ Agent 可以用 `team_status` 查看团队、账号、最新版本和本机未�
 
 ## 开发与验证
 
-打包前在 `plugins/testlab` 目录执行 `npm ci --prefix team --include=dev`，构建脚本会把驱动、解析器和建表语句打进签名包。数据库联测只用隔离的回环 MySQL，设置 `TESTLAB_MYSQL_TEST_CONFIG` 指向测试配置后运行 `node --test test/mysql-team.test.mjs team/store.test.mjs`。测试会新建并清理测试库，不要指向业务数据库。
+打包前在 `plugins/testlab` 目录执行 `npm ci --prefix team --include=dev`，构建脚本会把驱动、解析器和建表语句打进签名包。
+
+验收装配包时使用 MySQL 8.4 的独立发行目录，以普通用户运行 `node script/check-mysql.mjs <mysqld 路径> <已解包的插件目录>`。macOS 和 Linux 使用 `bin/mysqld`，Windows 使用 `bin/mysqld.exe`。脚本临时初始化数据库，校验私有数据目录和回环端口，运行团队发布与合并、TLS 校验、旧库迁移三项测试，结束后停止实例并清理。确认三项都通过且无跳过。核对安装内容时另用 `node script/check-installed.mjs <已解包的插件目录> <当前安装目录>`。
+
+源码联测只用隔离的回环 MySQL，设置 `TESTLAB_MYSQL_TEST_CONFIG` 指向测试配置，`TESTLAB_MYSQL_TEST_CA` 指向该实例的私有 CA，运行 `node --test test/mysql-team.test.mjs team/store.test.mjs`。测试会新建并清理测试库，不要指向业务数据库。

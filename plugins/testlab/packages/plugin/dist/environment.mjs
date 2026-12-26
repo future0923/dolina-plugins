@@ -2,12 +2,10 @@ import {spawn} from 'node:child_process';
 import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {imagePackage,imageFiles,imageReady} from './android-fleet.mjs';
 import {join} from 'node:path';
-import {homedir} from 'node:os';
-import {doctor} from './devices.mjs';
+import {doctor,sdk} from './devices.mjs';
 import {detectXcodeTool,installXcodeTool} from './xcode-tools.mjs';
 import {prepareDevice,version} from './agent-device.mjs';
 
-const sdk=process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(),'Library','Android','sdk');
 const image=join(sdk,...imagePackage.split(';'));
 const manager=join(sdk,'cmdline-tools','latest','bin','sdkmanager');
 // sdkmanager treats a leftover package.xml as an installed image, even if

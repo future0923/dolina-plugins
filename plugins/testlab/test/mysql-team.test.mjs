@@ -15,10 +15,17 @@ const modulePath = name=>root ? pathToFileURL(join(root,'dist',name)) : '../pack
 const {serveClient}=await import(modulePath('protocol.mjs'));
 const {Runs}=await import(modulePath('runs.mjs'));
 
+function privateDatabase() {
+  const db=JSON.parse(readFileSync(config));
+  assert.equal(db.host,'127.0.0.1');
+  assert.ok(Number.isInteger(db.port)&&db.port>=1024&&db.port<=65535&&db.port!==3306);
+  assert.ok(!db.socketPath);
+  return db;
+}
+
 test('real MySQL: per-project team, first account administers, members, update merge and publish', {skip:!config}, async t=>{
   const mysql=(await import('../team/node_modules/mysql2/promise.js')).default;
-  const {ssl,...db}=JSON.parse(readFileSync(config));
-  assert.equal(db.host,'127.0.0.1');
+  const {ssl,...db}=privateDatabase();
   const conn=await mysql.createConnection({...db,ssl});
   const tmp=mkdtempSync(join(tmpdir(),'testlab-team-'));
   const services=[];
@@ -203,8 +210,7 @@ test('TLS modes distinguish untrusted CA from wrong identity without silent fall
   skip:!config || !process.env.TESTLAB_MYSQL_TEST_CA,
 }, async()=>{
   const {request}=await import(modulePath('mysql-driver.mjs'));
-  const db=JSON.parse(readFileSync(config));
-  assert.equal(db.host,'127.0.0.1');
+  const db=privateDatabase();
   for (const tls of ['verify_identity','verify_ca']) {
     await assert.rejects(request({...db,tls},null,'check'),/证书不受信任/);
   }
@@ -225,8 +231,10 @@ test('TLS modes distinguish untrusted CA from wrong identity without silent fall
 
 test('real MySQL: a team database from an earlier build upgrades on sign-in', {skip:!config}, async t=>{
   const mysql=(await import('../team/node_modules/mysql2/promise.js')).default;
-  const {request}=await import('../team/desktop.mjs');
-  const {ssl,...db}=JSON.parse(readFileSync(config));
+  // Reload the actual driver, not the source re-export when testing a signed package.
+  const driver=new URL(root ? modulePath('mysql-driver.mjs') : '../team/desktop.mjs',import.meta.url);
+  const {request}=await import(driver);
+  const {ssl,...db}=privateDatabase();
   const conn=await mysql.createConnection({...db,ssl});
   const database='tl_upgrade_'+randomBytes(4).toString('hex');
   await conn.query('CREATE DATABASE '+database);
@@ -238,7 +246,9 @@ test('real MySQL: a team database from an earlier build upgrades on sign-in', {s
   await conn.query(`ALTER TABLE ${database}.testlab_users DROP COLUMN is_admin, DROP COLUMN first_login_at`);
   await conn.query(`ALTER TABLE ${database}.testlab_suite_versions DROP COLUMN note`);
   // A restarted service loads the driver afresh.
-  const fresh=(await import('../team/desktop.mjs?restart')).request;
+  driver.searchParams.set('restart','1');
+  const fresh=(await import(driver)).request;
+  assert.notEqual(fresh,request);
   const session=await fresh(target,null,'login',{username:'admin',password});
   const verified=await fresh(target,{...session,project:'旧项目'},'verify');
   assert.equal(verified.admin,true);

@@ -172,7 +172,7 @@ fn step_state(step: &Step) -> &'static str {
 fn dot(state: &str) -> gpui_kit::Div {
     let dot = div().size(px(8.)).flex_none().rounded_full();
     match state {
-        "skipped" => dot.border_1().border_color(color(theme::FAINT)),
+        "skipped" | "definition" => dot.border_1().border_color(color(theme::FAINT)),
         "failed" => dot.bg(color(theme::RED)).shadow(vec![BoxShadow {
             inset: false,
             color: alpha(theme::RED, 0.16),
@@ -272,9 +272,87 @@ fn tree_row(
         cx,
     )
 }
+struct Steps<'a> {
+    key: &'a str,
+    cases: &'a [Case],
+    platforms: &'a dashboard::Platforms,
+    environment: &'a str,
+    definition: bool,
+}
+
+impl Steps<'_> {
+    fn dot(&self, step: &Step) -> gpui_kit::Div {
+        dot(if self.definition {
+            "definition"
+        } else {
+            step_state(step)
+        })
+    }
+
+    fn selected(&self, page: &Page) -> Option<(&Case, &Attempt, &Step)> {
+        let case = self.cases.get(page.case)?;
+        let attempt = case.attempts.get(page.attempt)?;
+        Some((case, attempt, attempt.steps.get(page.step?)?))
+    }
+}
+
+// Pending rows have no recording, evidence or focus target. As soon as a
+// real step owns a cell it is represented by that step in the tree.
+fn pending_row(project: &str, index: usize, title: &str, last: bool) -> impl IntoElement {
+    h_flex()
+        .id(format!("tl-pending-{project}-{index}"))
+        .test_support()
+        .h(px(30.))
+        .flex_none()
+        .relative()
+        .pl(px(38.))
+        .pr(px(12.))
+        .gap(px(9.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom(relative(if last { 0.5 } else { 0. }))
+                .left(px(17.))
+                .w(px(1.))
+                .bg(color(theme::LINE)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(relative(0.5))
+                .left(px(17.))
+                .w(px(13.))
+                .h(px(1.))
+                .bg(color(theme::LINE)),
+        )
+        .child(dot("definition"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(color(theme::MUTED))
+                .child(if title.is_empty() {
+                    format!("第 {} 步", index + 1)
+                } else {
+                    title.to_owned()
+                }),
+        )
+}
+
+fn plan_count(checks: bool, total: usize) -> String {
+    if checks {
+        format!("{total} 个核对项")
+    } else {
+        format!("{total} 步")
+    }
+}
+
 fn tree(
     page: &Page,
-    report: &Report,
+    data: &Steps,
     compact: bool,
     window: &mut Window,
     cx: &mut Context<Dashboard>,
@@ -288,38 +366,41 @@ fn tree(
             .gap(px(3.))
             .border_b_1()
             .border_color(color(theme::LINE_SOFT))
-            .child(
-                h_flex()
-                    .gap(px(2.))
-                    .p(px(3.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(color(theme::LINE_SOFT))
-                    .bg(color(theme::FIELD))
-                    .children([(false, "全部"), (true, "只看失败")].into_iter().map(
-                        |(failed, label)| {
-                            let active = failed == page.failed_only;
-                            trigger(
-                                h_flex()
-                                    .id(format!("tl-filter-{failed}"))
-                                    .aria_selected(active)
-                                    .h(px(24.))
-                                    .px(px(9.))
-                                    .rounded(px(6.))
-                                    .text_size(px(12.))
-                                    .text_color(color(if active {
-                                        theme::TEXT
-                                    } else {
-                                        theme::MUTED
-                                    }))
-                                    .when(active, |el| el.bg(color(theme::RAISED)).shadow_sm())
-                                    .child(label),
-                                Select::FailedOnly(failed),
-                                cx,
-                            )
-                        },
-                    )),
-            )
+            .when(data.definition, |row| row.child(detail("测试步骤")))
+            .when(!data.definition, |row| {
+                row.child(
+                    h_flex()
+                        .gap(px(2.))
+                        .p(px(3.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(color(theme::LINE_SOFT))
+                        .bg(color(theme::FIELD))
+                        .children([(false, "全部"), (true, "只看失败")].into_iter().map(
+                            |(failed, label)| {
+                                let active = failed == page.failed_only;
+                                trigger(
+                                    h_flex()
+                                        .id(format!("tl-filter-{failed}"))
+                                        .aria_selected(active)
+                                        .h(px(24.))
+                                        .px(px(9.))
+                                        .rounded(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(color(if active {
+                                            theme::TEXT
+                                        } else {
+                                            theme::MUTED
+                                        }))
+                                        .when(active, |el| el.bg(color(theme::RAISED)).shadow_sm())
+                                        .child(label),
+                                    Select::FailedOnly(failed),
+                                    cx,
+                                )
+                            },
+                        )),
+                )
+            })
             .child(div().flex_1())
             .child(detail("↑↓ 移动 · ←→ 收起展开").text_size(px(11.))),
     );
@@ -328,32 +409,57 @@ fn tree(
         .pt(px(4.))
         .pb(px(8.))
         .when(!compact, |body| {
+            let scroll = page.tree_scroll.clone();
             body.max_h((window.viewport_size().height - px(220.)).max(px(90.)))
+                .track_scroll(&scroll)
                 .overflow_y_scroll()
+                .on_scroll(move |_, _, cx| {
+                    // Keep a wheel or trackpad gesture in the tree even at its
+                    // edges. Short trees still let the report scroll normally.
+                    if scroll.max_offset().y > px(0.) {
+                        cx.stop_propagation();
+                    }
+                })
         });
     let mut groups = BTreeMap::<&str, Vec<(usize, &Case)>>::new();
-    for (i, c) in report.cases.iter().enumerate() {
+    for (i, c) in data.cases.iter().enumerate() {
         groups.entry(&c.project).or_default().push((i, c));
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(name, _)| dashboard::platform_rank(&report.platforms, name));
+    if data.definition {
+        groups.sort_by_key(|(_, cases)| cases[0].0);
+    } else {
+        groups.sort_by_key(|(name, _)| dashboard::platform_rank(data.platforms, name));
+    }
     for (platform, cases) in groups {
         let open = page.groups.contains(platform);
         let group_key = format!("group-{platform}");
         let group_amount = fold_fraction(page, &group_key, open, window, cx);
         let group_focus = window
-            .use_keyed_state(
-                format!("tl-{}-{group_key}", report.run.run_id),
-                cx,
-                |_, cx| cx.focus_handle(),
-            )
+            .use_keyed_state(format!("tl-{}-{group_key}", data.key), cx, |_, cx| {
+                cx.focus_handle()
+            })
             .read(cx)
             .clone();
         let bad = cases
             .iter()
             .filter(|(_, c)| c.result.as_deref() == Some("failed"))
             .count();
-        let count = if bad > 0 {
+        let count = if data.definition {
+            format!(
+                "{} 步",
+                cases
+                    .iter()
+                    .map(|(_, c)| c.attempts.first().map_or(0, |a| a.steps.len()))
+                    .sum::<usize>()
+            )
+        } else if cases.len() == 1 && !cases[0].1.step_plan.is_empty() {
+            let case = cases[0].1;
+            plan_count(
+                case.step_plan_kind.as_deref() == Some("checks"),
+                case.step_plan.len(),
+            )
+        } else if bad > 0 {
             format!("{} 失败 · {} 项", bad, cases.len())
         } else {
             format!("{} 项", cases.len())
@@ -372,7 +478,7 @@ fn tree(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(platform_label(&report.platforms, platform).to_owned()),
+                        .child(platform_label(data.platforms, platform).to_owned()),
                 )
                 .child(
                     detail(
@@ -380,10 +486,10 @@ fn tree(
                             .iter()
                             .find_map(|(_, c)| c.device_label.clone())
                             .unwrap_or_else(|| {
-                                if dashboard::platform_uses_device(&report.platforms, platform) {
+                                if dashboard::platform_uses_device(data.platforms, platform) {
                                     String::new()
                                 } else {
-                                    report.run.environment.clone()
+                                    data.environment.to_owned()
                                 }
                             }),
                     )
@@ -416,7 +522,11 @@ fn tree(
             group_height += 22.;
         }
         for (i, c) in cases {
-            let state = c.result.as_deref().unwrap_or("running");
+            let state = if data.definition {
+                "definition"
+            } else {
+                c.result.as_deref().unwrap_or("running")
+            };
             if page.failed_only && state != "failed" {
                 continue;
             }
@@ -424,11 +534,9 @@ fn tree(
             let case_key = format!("case-{i}");
             let case_amount = fold_fraction(page, &case_key, expanded, window, cx);
             let case_focus = window
-                .use_keyed_state(
-                    format!("tl-{}-{case_key}", report.run.run_id),
-                    cx,
-                    |_, cx| cx.focus_handle(),
-                )
+                .use_keyed_state(format!("tl-{}-{case_key}", data.key), cx, |_, cx| {
+                    cx.focus_handle()
+                })
                 .read(cx)
                 .clone();
             let attempt = if i == page.case {
@@ -476,6 +584,15 @@ fn tree(
             let Some(a) = attempt.filter(|_| case_amount > 0.) else {
                 continue;
             };
+            let pending: Vec<_> = c
+                .step_plan
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.state == StepState::Pending && cell.step_id.is_none())
+                .filter(|_| {
+                    (i != page.case || page.attempt + 1 == c.attempts.len()) && !page.failed_only
+                })
+                .collect();
             let mut visible = a
                 .steps
                 .iter()
@@ -485,7 +602,7 @@ fn tree(
             while let Some((j, s)) = visible.next() {
                 let indent = 18. * ancestors(a, s).filter(|p| p.in_tree()).count().min(4) as f32;
                 let selected = page.case == i && page.step == Some(j);
-                let last = visible.peek().is_none();
+                let last = visible.peek().is_none() && pending.is_empty();
                 let step_focus = page
                     .step_focus
                     .as_ref()
@@ -493,11 +610,9 @@ fn tree(
                     .cloned()
                     .unwrap_or_else(|| {
                         window
-                            .use_keyed_state(
-                                format!("tl-{}-s-{i}-{j}", report.run.run_id),
-                                cx,
-                                |_, cx| cx.focus_handle(),
-                            )
+                            .use_keyed_state(format!("tl-{}-s-{i}-{j}", data.key), cx, |_, cx| {
+                                cx.focus_handle()
+                            })
                             .read(cx)
                             .clone()
                     });
@@ -542,7 +657,7 @@ fn tree(
                                 .h(px(1.))
                                 .bg(color(theme::LINE)),
                         )
-                        .child(dot(step_state(s)))
+                        .child(data.dot(s))
                         .child(
                             h_flex()
                                 .flex_1()
@@ -600,10 +715,49 @@ fn tree(
                     cx,
                 ));
             }
+            for (n, (index, cell)) in pending.iter().enumerate() {
+                steps_height += 30.;
+                steps = steps.child(pending_row(
+                    platform,
+                    *index,
+                    &cell.title,
+                    n + 1 == pending.len(),
+                ));
+            }
             group_height += steps_height * case_amount;
             group_rows = group_rows.child(clipped(steps, steps_height, case_amount));
         }
         el = el.child(clipped(group_rows, group_height, group_amount));
+    }
+    if !data.definition
+        && !page.failed_only
+        && let Some(report) = page.report.as_deref()
+    {
+        let mut waiting: Vec<_> = report.step_plans_by_project.iter().collect();
+        waiting.sort_by_key(|(name, _)| dashboard::platform_rank(data.platforms, name));
+        for (project, plan) in waiting {
+            let checks = report
+                .step_plan_kinds_by_project
+                .get(project)
+                .is_some_and(|k| k == "checks");
+            el = el.child(
+                h_flex()
+                    .justify_between()
+                    .px(px(12.))
+                    .h(px(34.))
+                    .flex_none()
+                    .child(detail(platform_label(data.platforms, project).to_owned()))
+                    .child(detail(plan_count(checks, plan.len()))),
+            );
+            for (index, cell) in plan.iter().enumerate() {
+                el = el.child(pending_row(
+                    project,
+                    index,
+                    &cell.title,
+                    index + 1 == plan.len(),
+                ));
+            }
+        }
     }
     frame.child(el).into_any_element()
 }
@@ -761,11 +915,66 @@ fn comparison_distinguishes_action_metadata_from_recorded_values() {
     assert_eq!(rows(&step, &[]), expected);
 }
 
+struct StepClock(u64);
+
+impl Render for StepClock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        detail(format!("{}s", now_ms().saturating_sub(self.0) / 1000))
+            .text_size(px(12.))
+            .font_family(theme::mono(cx))
+            .flex_none()
+    }
+}
+
+fn progress(s: &Step, w: &mut Window, cx: &mut Context<Dashboard>) -> AnyElement {
+    let prompt = s
+        .title
+        .strip_prefix("人工操作 · ")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("正在执行 · {}", s.label()));
+    h_flex()
+        .id("tl-step-progress")
+        .test_support()
+        .gap(px(9.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(color(theme::LINE_SOFT))
+        .child(dot("running"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(color(theme::TEXT_2))
+                .child(prompt),
+        )
+        .when_some(s.at_ms, |row, at| {
+            let clock = w.use_keyed_state(format!("tl-step-clock-{at}"), cx, |_, cx| {
+                cx.spawn(async move |clock, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        if clock.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                StepClock(at)
+            });
+            row.child(clock)
+        })
+        .into_any_element()
+}
+
 fn checks(
     a: &Attempt,
     s: &Step,
     comparison: bool,
     narrow: bool,
+    live: bool,
+    window: &mut Window,
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
     let mut body = v_flex().gap(px(12.));
@@ -922,7 +1131,9 @@ fn checks(
             );
         }
         body = body.child(table);
-    } else if observations.peek().is_none() {
+    } else if observations.peek().is_none() && s.state(live) == StepState::Running {
+        body = body.child(progress(s, window, cx));
+    } else if observations.peek().is_none() && s.error.is_none() {
         body = body.child(notice(Lucide::CircleCheck, "这一步没有核对项"));
     }
     for (label, observed) in observations {
@@ -1448,9 +1659,23 @@ fn step_log(s: &Step) -> AnyElement {
     }
     frame().p(px(14.)).child(rows).into_any_element()
 }
-fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboard>) -> AnyElement {
+fn panel(
+    page: &Page,
+    data: &Steps,
+    width: f32,
+    window: &mut Window,
+    cx: &mut Context<Dashboard>,
+) -> AnyElement {
     let narrow = width <= SINGLE_COLUMN;
-    let Some((report, c, a, s)) = selection(page) else {
+    let Some((c, a, s)) = data.selected(page) else {
+        if let Some(report) = page.report.as_deref().filter(|r| {
+            !data.definition && matches!(r.run.state.as_str(), "running" | "queued" | "building")
+        }) {
+            return notice(
+                Lucide::Clock,
+                report.phase_title.as_deref().unwrap_or("正在准备运行…"),
+            );
+        }
         return notice(Lucide::List, "尚无步骤记录");
     };
     let mut head = v_flex()
@@ -1475,37 +1700,40 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
             h_flex()
                 .flex_wrap()
                 .gap(px(8.))
-                .child(dot(step_state(s)))
+                .child(data.dot(s))
                 .child(detail(format!(
                     "{} · {}",
-                    platform_label(&report.platforms, &c.project),
+                    platform_label(data.platforms, &c.project),
                     c.title
                 )))
                 .when_some(s.duration_ms, |e, ms| {
                     e.child(detail(format!("· {}", elapsed(ms as i64))))
                 })
                 .child(div().flex_1())
-                .child(trigger(
-                    h_flex()
-                        .id("tl-source")
-                        .gap(px(5.))
-                        .rounded(px(5.))
-                        .child(Icon::new(Lucide::Braces).size(px(13.)))
-                        .child(
-                            detail(format!(
-                                "{}:{}",
-                                Path::new(&c.file)
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy(),
-                                c.line
-                            ))
-                            .font_family(theme::mono(cx))
-                            .text_size(px(11.5)),
-                        ),
-                    Select::OpenSource,
-                    cx,
-                )),
+                .when(!c.file.is_empty(), |row| {
+                    let name = Path::new(&c.file)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    row.child(trigger(
+                        h_flex()
+                            .id("tl-source")
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .child(Icon::new(Lucide::Braces).size(px(13.)))
+                            .child(
+                                detail(if data.definition {
+                                    name.into_owned()
+                                } else {
+                                    format!("{name}:{}", c.line)
+                                })
+                                .font_family(theme::mono(cx))
+                                .text_size(px(11.5)),
+                            ),
+                        Select::OpenSource,
+                        cx,
+                    ))
+                }),
         )
         .child(
             div()
@@ -1598,7 +1826,13 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
         .gap(px(4.))
         .border_b_1()
         .border_color(color(theme::LINE_SOFT));
-    for (i, label) in ["对比", "截图", "接口", "日志"].into_iter().enumerate() {
+    let labels: &[&str] = if data.definition {
+        &["操作", "预期结果"]
+    } else {
+        &["对比", "截图", "接口", "日志"]
+    };
+    let count = labels.len();
+    for (i, &label) in labels.iter().enumerate() {
         let selected = i == page.evidence_tab;
         tabs = tabs.child(
             h_flex()
@@ -1639,10 +1873,10 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                 }))
                 .on_key_down(cx.listener(move |ws, e: &gpui_kit::KeyDownEvent, w, cx| {
                     let next = match e.keystroke.key.as_str() {
-                        "left" => (i + 3) % 4,
-                        "right" => (i + 1) % 4,
+                        "left" => (i + count - 1) % count,
+                        "right" => (i + 1) % count,
                         "home" => 0,
-                        "end" => 3,
+                        "end" => count - 1,
                         _ => return,
                     };
                     cx.stop_propagation();
@@ -1650,83 +1884,102 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                 })),
         );
     }
-    let content = match page.evidence_tab {
-        0 => checks(a, s, page.comparison_parent.is_some(), narrow, cx),
-        1 => {
-            let inherited = !s.artifacts.iter().any(|im| im.is_image())
-                && !artifacts::step_images(a, s).is_empty();
-            v_flex()
-                .gap(px(10.))
-                .when(inherited, |el| el.child(detail("所属步骤截图")))
-                .child(artifacts::view(page, stack_screenshot(width), window, cx))
-                .into_any_element()
-        }
-        2 if requests > 0
-            || report.network["total"].as_u64().unwrap_or_default() > 0
-            || !run_requests(report).is_empty() =>
-        {
-            http_records(report, http_step, page, narrow, window, cx)
-        }
-        2 => {
-            let calls = a
-                .steps
-                .iter()
-                .filter(|call| {
-                    call.parent_id.as_deref() == Some(s.step_id.as_str())
-                        && call.semantic.as_deref().map_or_else(
-                            || {
-                                call.category.as_deref() == Some("pw:api")
-                                    && matches!(
-                                        call.title.as_str(),
-                                        "GET"
-                                            | "POST"
-                                            | "PUT"
-                                            | "PATCH"
-                                            | "DELETE"
-                                            | "HEAD"
-                                            | "OPTIONS"
-                                    )
-                            },
-                            |kind| kind == "http",
-                        )
-                })
-                .collect::<Vec<_>>();
-            if calls.is_empty() {
-                notice(
-                    Lucide::Server,
-                    match report.network["state"]
-                        .as_str()
-                        .filter(|_| report.network["platform"] == c.project)
-                    {
-                        Some("waiting") => "代理待连接，尚未确认设备流量",
-                        Some("disconnected") => "代理已断开，记录可能不完整",
-                        Some("tls_error") => "HTTPS 无法解析，请检查测试证书",
-                        Some(_) => "此步骤未发现请求",
-                        None => "未开启网络采集",
-                    },
-                )
-            } else {
-                frame()
-                    .children(calls.into_iter().map(|call| {
-                        h_flex()
-                            .justify_between()
-                            .p(px(10.))
-                            .child(detail(call.title.clone()))
-                            .child(detail(
-                                call.duration_ms
-                                    .map(|ms| elapsed(ms as i64))
-                                    .unwrap_or_default(),
-                            ))
-                    }))
+    let content = if let Some(report) = page.report.as_deref().filter(|_| !data.definition) {
+        match page.evidence_tab {
+            0 => checks(
+                a,
+                s,
+                page.comparison_parent.is_some(),
+                narrow,
+                report.run.state == "running"
+                    && c.result.is_none()
+                    && page.attempt + 1 == c.attempts.len(),
+                window,
+                cx,
+            ),
+            1 => {
+                let inherited = !s.artifacts.iter().any(|im| im.is_image())
+                    && !artifacts::step_images(a, s).is_empty();
+                v_flex()
+                    .gap(px(10.))
+                    .when(inherited, |el| el.child(detail("所属步骤截图")))
+                    .child(artifacts::view(page, stack_screenshot(width), window, cx))
                     .into_any_element()
             }
+            2 if requests > 0
+                || report.network["total"].as_u64().unwrap_or_default() > 0
+                || !run_requests(report).is_empty() =>
+            {
+                http_records(report, http_step, page, narrow, window, cx)
+            }
+            2 => {
+                let calls = a
+                    .steps
+                    .iter()
+                    .filter(|call| {
+                        call.parent_id.as_deref() == Some(s.step_id.as_str())
+                            && call.semantic.as_deref().map_or_else(
+                                || {
+                                    call.category.as_deref() == Some("pw:api")
+                                        && matches!(
+                                            call.title.as_str(),
+                                            "GET"
+                                                | "POST"
+                                                | "PUT"
+                                                | "PATCH"
+                                                | "DELETE"
+                                                | "HEAD"
+                                                | "OPTIONS"
+                                        )
+                                },
+                                |kind| kind == "http",
+                            )
+                    })
+                    .collect::<Vec<_>>();
+                if calls.is_empty() {
+                    notice(
+                        Lucide::Server,
+                        match report.network["state"]
+                            .as_str()
+                            .filter(|_| report.network["platform"] == c.project)
+                        {
+                            Some("waiting") => "代理待连接，尚未确认设备流量",
+                            Some("disconnected") => "代理已断开，记录可能不完整",
+                            Some("tls_error") => "HTTPS 无法解析，请检查测试证书",
+                            Some(_) => "此步骤未发现请求",
+                            None => "未开启网络采集",
+                        },
+                    )
+                } else {
+                    frame()
+                        .children(calls.into_iter().map(|call| {
+                            h_flex()
+                                .justify_between()
+                                .p(px(10.))
+                                .child(detail(call.title.clone()))
+                                .child(detail(
+                                    call.duration_ms
+                                        .map(|ms| elapsed(ms as i64))
+                                        .unwrap_or_default(),
+                                ))
+                        }))
+                        .into_any_element()
+                }
+            }
+            _ if s.artifacts.iter().any(|a| a.content_type == "text/plain") => v_flex()
+                .gap(px(10.))
+                .child(step_log(s))
+                .child(artifacts::view(page, stack_screenshot(width), window, cx))
+                .into_any_element(),
+            _ => step_log(s),
         }
-        _ if s.artifacts.iter().any(|a| a.content_type == "text/plain") => v_flex()
-            .gap(px(10.))
-            .child(step_log(s))
-            .child(artifacts::view(page, stack_screenshot(width), window, cx))
-            .into_any_element(),
-        _ => step_log(s),
+    } else if page.evidence_tab == 0 {
+        notice(Lucide::FileText, &definition::action(s))
+    } else {
+        notice(
+            Lucide::Target,
+            definition::expected(s).unwrap_or("这一步没有核对项"),
+        )
     };
     let content = v_flex().px(px(PANEL_PADDING)).py(px(16.)).child(content);
     let content = if cx.reduce_motion() {
@@ -1766,9 +2019,9 @@ fn panel(page: &Page, width: f32, window: &mut Window, cx: &mut Context<Dashboar
                 .child(
                     detail(format!(
                         "附上这一步的引用，放进{}的输入框，你确认后再发送",
-                        report
-                            .source_title
+                        page.report
                             .as_ref()
+                            .and_then(|r| r.source_title.as_ref())
                             .map_or_else(|| "新对话".into(), |title| format!("对话「{title}」"))
                     ))
                     .text_color(color(theme::FAINT))
@@ -2084,19 +2337,41 @@ fn diagnosis(
 
 pub(super) fn split(
     page: &Page,
-    report: &Report,
     width: f32,
     window: &mut Window,
     cx: &mut Context<Dashboard>,
 ) -> AnyElement {
-    if report.cases.is_empty() {
+    let data = if let Some(saved) = &page.definition {
+        if page.step.is_none() {
+            return notice(Lucide::List, "这条用例没有提供步骤明细");
+        }
+        Steps {
+            key: &saved.key,
+            cases: &saved.cases,
+            platforms: &saved.platforms,
+            environment: "",
+            definition: true,
+        }
+    } else if let Some(report) = page
+        .report
+        .as_deref()
+        .filter(|r| !r.cases.is_empty() || !r.step_plans_by_project.is_empty())
+    {
+        Steps {
+            key: &report.run.run_id,
+            cases: &report.cases,
+            platforms: &report.platforms,
+            environment: &report.run.environment,
+            definition: false,
+        }
+    } else {
         return notice(Lucide::List, "这次运行尚无用例结果");
-    }
+    };
     if width <= SINGLE_COLUMN {
         return if page.picked {
-            panel(page, width, window, cx)
+            panel(page, &data, width, window, cx)
         } else {
-            tree(page, report, true, window, cx)
+            tree(page, &data, true, window, cx)
         };
     }
     h_flex()
@@ -2106,13 +2381,13 @@ pub(super) fn split(
             div()
                 .w(px(TREE_WIDTH))
                 .flex_none()
-                .child(tree(page, report, false, window, cx)),
+                .child(tree(page, &data, false, window, cx)),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(panel(page, width, window, cx)),
+                .child(panel(page, &data, width, window, cx)),
         )
         .into_any_element()
 }

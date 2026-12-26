@@ -5,10 +5,11 @@ import {deviceModule} from './agent-device.mjs';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { openDevice, inspect, permissionPrompt } from '../templates/project/kit/device.mjs';
+import { openDevice, scene, inspect, nativeObservation, permissionPrompt, webViewAppMatches } from '../templates/project/kit/device.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {exploreWebView,inspectionAdvice} from './webview.mjs';
 import { lockDevice } from './device-lock.mjs';
 
 const exec=promisify(execFile);
@@ -69,24 +70,33 @@ function save(s) {
   return presented(data);
 }
 
+export function describeSnapshot(tree){
+  return {elements:inspect(tree),observation:nativeObservation(tree),
+    permission:permissionPrompt(tree),precondition:manualPrecondition(tree)};
+}
+
 async function snapshot(s, record) {
+  s.snapshotId=null;
   const began = Date.now();
   const tree = await s.driver.snapshot();
-  const next = inspect(tree);
-  const permission = permissionPrompt(tree);
-  const precondition = manualPrecondition(tree);
-  let image;
-  try {image=await capturePreview(s);}
-  catch(error){if(!error.message?.startsWith('SENSITIVE_SCREEN'))throw error;}
+  const frame=describeSnapshot(tree);
+  const {elements:next,observation,permission,precondition}=frame;
+  // Finish the bounded read before an error can release the device lease.
+  const [preview,discovery]=await Promise.allSettled([capturePreview(s),exploreWebView(s,frame)]);
+  if(preview.status==='rejected'&&!preview.reason?.message?.startsWith('SENSITIVE_SCREEN'))throw preview.reason;
+  const image=preview.value,webView=discovery.value;
   const nav = tree.nodes.find(n=>n.kind==='navigation-bar');
   const page = image ? nav?.identifier || nav?.label : undefined;
-  s.observation = {count:next.length, page, duration:Date.now()-began};
+  s.observation = {...observation,count:next.length, page, duration:Date.now()-began};
   if (!s.launch) {
     s.launch = {duration:s.started-s.launchStarted, count:next.length, page};
     if(image)s.appName = tree.appName || (s.platform==='ios' ? tree.nodes[0]?.label : undefined);
   }
   if (record) record.result = s.observation;
   s.snapshotId=randomUUID();
+  s.scene=scene(tree);
+  s.webViewBound=!!observation.webViews && !permission && !tree.visibility?.partial &&
+    tree.foreground!==false && !tree.locked && webViewAppMatches(tree,s.app);
   s.elements=next;
   s.image=image;
   // Frame bytes live in the artifact store, never in the growing action list.
@@ -106,17 +116,19 @@ async function snapshot(s, record) {
       throw error;
     }
   } else save(s);
-  return {purpose:'explore',sessionId:s.id,snapshotId:s.snapshotId,elements:next,
-    ...(permission&&{permission}), ...(precondition&&{precondition})};
+  return {purpose:'explore',sessionId:s.id,snapshotId:s.snapshotId,elements:next,observation,
+    ...(webView&&{webView}), ...(permission&&{permission}), ...(precondition&&{precondition})};
 }
 async function stop(s) {
   if (s.closing) return s.closing;
   s.closing = (async () => {
     clearTimeout(s.timer);
+    let closed=false;
     try {
       await s.driver?.close();
+      closed=true;
     } finally {
-      s.state='ended';
+      s.state=closed?'ended':'interrupted';
       s.ended=Date.now();
       s.expires=0;
       const key=s.platform+':'+s.serial;
@@ -136,8 +148,8 @@ async function stop(s) {
   })();
   return s.closing;
 }
-function renew(s){clearTimeout(s.timer);s.expires=Math.min(Date.now()+TTL,s.deadline);s.timer=setTimeout(()=>{if(s.busy){s.expirePending=true;return;}void stop(s).catch(()=>{});},Math.max(0,s.expires-Date.now()));}
-function owner(s,conversation){if(s.owner && conversation!==s.owner)throw Error('探索租约属于其他对话');}
+function renew(s){clearTimeout(s.timer);s.expires=Math.min(Date.now()+TTL,s.deadline);s.timer=setTimeout(()=>{if(!s.busy)void stop(s).catch(()=>{});},Math.max(0,s.expires-Date.now()));}
+function owner(s,conversation){if(conversation!==s.owner)throw Error('探索租约属于其他对话');}
 export async function start(service,args,conversation){
   const {platform,device,app,activity,budget={}}=args;if(!['ios','android'].includes(platform)||typeof device!=='string'||typeof app!=='string'||!/^[\w.-]{2,180}$/.test(app))throw Error('请选择已登记设备及有效的 App 标识');
   if(activity!==undefined && (typeof activity!=='string'||!/^[\w.$-]{1,180}$/.test(activity)))throw Error('无效的 activity');
@@ -153,20 +165,24 @@ export async function start(service,args,conversation){
   if(found?.kind==='simulator' && found.state==='Shutdown')
     throw Error('DEVICE_OFFLINE · 模拟器尚未启动。使用 app_prepare，或 device_manage(action=start) 启动已有应用的设备');
   if(!found||!['device','Booted'].includes(found.state))throw Error('DEVICE_OFFLINE · 设备尚未就绪，请检查连接和解锁状态');
+  if(typeof conversation!=='string'||!conversation.trim())throw Error('探索需要当前对话标识');
   const serial=found.serial??found.id,release=lockDevice(service,platform,serial);
-  const s={id:randomUUID(),scope:service.team?.scope,service,owner:conversation,platform,device,serial,deviceName:model.name || found.name,app,release,launchStarted:Date.now(),started:Date.now(),actions:[],state:'starting',max,deadline:0};live.set(s.id,s);
+  const s={id:randomUUID(),scope:service.team?.scope,service,owner:conversation,platform,device,serial,kind:model.kind,deviceName:model.name || found.name,app,release,launchStarted:Date.now(),started:Date.now(),actions:[],state:'starting',max,deadline:0};live.set(s.id,s);
   try{
     trackApp(service,conversation,platform,device,app);
-    await requireInstalled(found,app);
+    await requireInstalled(found,app,service.probeInstallation);
     const sdk = await import(deviceModule(service));
-    if(platform==='android')await ensureAndroidScreen(serial);
-    s.driver = await openDevice({platform,serial,app,activity,sdk,relaunch:false});
-    s.state='active';
+    await keepAwake(s);
+    s.driver = await openDevice({platform,serial,app,activity,sdk,projectDir:service.tests,relaunch:false},release);
     s.started=Date.now();
     s.deadline=s.started+minutes*60000;
+    const first=await snapshot(s);
+    if(Date.now()>=s.deadline)throw Error('探索租约已到期');
+    s.state='active';
     renew(s);
-    return await snapshot(s);
-  } catch(e) { await stop(s).catch(()=>{}); throw e; }
+    save(s);
+    return first;
+  } catch(e) { await stop(s); throw e; }
 }
 // Android may lock itself during a long exploration. Check the screen before
 // every device action, the same way exploration start does, so a swipe-only
@@ -186,8 +202,12 @@ export function status(service,{sessionId,frameId}) {
   if(!live.has(sessionId)&&result.state!=='ended'){result.state='interrupted';result.expires=0;}
   return presented(result);
 }
-export async function manage(service,{sessionId,action,snapshotId,ref,text,direction,findings},conversation,userGesture=false){
-  const s=live.get(sessionId);if(!s||s.service!==service||s.state!=='active'||s.closing)throw Error('探索租约已结束');if(!userGesture)owner(s,conversation);if(s.busy)throw Error('正在执行探索动作');if(Date.now()>=s.expires){await stop(s);throw Error('探索租约已到期');}
+export async function manage(service,{sessionId,action,snapshotId,ref,text,direction,findings,web,includeNetwork=false,observeMs=0},conversation,userGesture=false){
+  const s=live.get(sessionId);
+  if(!s||s.service!==service||s.scope!==service.team?.scope||s.state!=='active'||s.closing)throw Error('探索租约已结束');
+  if(!userGesture||!['extend','end'].includes(action))owner(s,conversation);
+  if(s.busy)throw Error('正在执行探索动作');
+  if(Date.now()>=s.expires){await stop(s);throw Error('探索租约已到期');}
   s.busy=true;try{
     if(action==='end'){
       if (findings!==undefined) {
@@ -197,33 +217,73 @@ export async function manage(service,{sessionId,action,snapshotId,ref,text,direc
       await stop(s);return {sessionId,state:'ended'};
     }
     if(action==='extend'){s.deadline=Math.min(s.started+120*60000,Math.max(s.deadline,Date.now()+TTL));renew(s);save(s);return {sessionId,expires:s.expires};}
+    const current=()=>{
+      const remaining=s.expires-Date.now();
+      if(remaining<=0)throw Error('探索租约已到期');
+      if(s.scope!==service.team?.scope||s.closing)throw Error('探索租约已结束');
+      return remaining;
+    };
+    const fresh=snapshotId&&snapshotId===s.snapshotId;
+    if(action==='sampleWebView'||action==='inspectWebView'){
+      // The kit checks samePage before and after each capture. Consume the
+      // frame even on failure, never wake the phone or refresh it implicitly.
+      const result={purpose:'explore',sessionId};
+      if(!fresh)return {...result,outcome:'stale'};
+      s.snapshotId=null;
+      const inspect=action==='inspectWebView';
+      if(!s.scene||!s.webViewBound)return inspect?{...result,webViewTarget:{channel:'none',status:'unbound'}}:
+        {...result,webViewSample:{status:'unbound',samples:0,whiteSamples:0,spanMs:0}};
+      const check={
+        samePage:tree=>{current();return s.scene===scene(tree)&&webViewAppMatches(tree,s.app);},
+        timeoutMs:Math.min(30000,current()),
+      };
+      const evidence=inspect?{webViewTarget:await s.driver.hybrid({...check,action:'inspect',web,includeNetwork,observeMs})}:
+        {webViewSample:await s.driver.sampleWebView(check)};
+      current();
+      const next=inspect&&inspectionAdvice(evidence.webViewTarget);
+      return {...result,...evidence,...(next&&{next})};
+    }
+    if(action!=='snapshot'&&!fresh)return {outcome:'stale',...await snapshot(s)};
     await keepAwake(s);
     if(action==='snapshot')return await snapshot(s);
     if(s.actions.length>=s.max)throw Error('探索已达到动作上限');
-    if(action==='scroll'||action==='back'){
-      if(action==='scroll'&&direction!==undefined&&!['up','down','left','right'].includes(direction))throw Error('direction 只能是 up、down、left 或 right');
-      const before=Date.now();
-      s.snapshotId=null;
-      const result=action==='scroll'?await s.driver.scroll(direction??'down'):await s.driver.back();
-      const record={action,label:action==='scroll'?({up:'向上',down:'向下',left:'向左',right:'向右'})[direction??'down']:'系统返回',...(action==='scroll'&&{direction:direction??'down'}),...result,duration:Date.now()-before};
-      s.actions.push(record);
-      renew(s);
-      save(s);
-      return {outcome:record.outcome,...await snapshot(s,record)};
-    }
-    if(!snapshotId||snapshotId!==s.snapshotId)return {outcome:'stale',...await snapshot(s)};
-    const item=s.elements.find(e=>e.ref===ref);if(!item || !item.enabled || !['tap','clear','type'].includes(action))throw Error('元素或动作不可用');
+    const navigation=action==='scroll'||action==='back';
+    const item=s.elements.find(e=>e.ref===ref);
+    if(!navigation&&(!item?.enabled||!['tap','clear','type'].includes(action)))throw Error('元素或动作不可用');
     if(action==='type'&&(typeof text!=='string'||text.length>4096))throw Error('输入超过限制');
+    if(action==='scroll'&&direction!==undefined&&!['up','down','left','right'].includes(direction))throw Error('direction 只能是 up、down、left 或 right');
     const before=Date.now();
+    const record={action,outcome:'unknown',duration:0};
+    if(action==='back')record.label='系统返回';
+    else if(action==='scroll'){
+      record.direction=direction??'down';
+      record.label=({up:'向上',down:'向下',left:'向左',right:'向右'})[record.direction];
+    }else Object.assign(record,{label:item.label,locator:item.locator});
     s.snapshotId=null;
-    const result=await s.driver.act(action,item.locator,action==='type'?text:'',false);
-    if (result.outcome==='stale') return {outcome:'stale',...await snapshot(s)};
-    const record={action,label:item.label,locator:item.locator,...result,duration:Date.now()-before};
-    s.actions.push(record);
-    renew(s);
+    const accept=tree=>{
+      current();
+      if(!s.scene||s.scene!==scene(tree))return false;
+      // A crash between dispatch and acknowledgement must not turn this
+      // gesture into a replayable step. Never store input text.
+      s.actions.push(record);
+      save(s);
+      current();
+      return true;
+    };
+    let result;
+    if(navigation){
+      if(!accept(await s.driver.snapshot()))return {outcome:'stale',...await snapshot(s)};
+      try {result=action==='scroll'?await s.driver.scroll(record.direction):await s.driver.back();}
+      catch {result={outcome:'unknown'};}
+    }else{
+      result=await s.driver.act(action,item.locator,action==='type'?text:'',false,accept);
+      if(result.outcome==='stale')return {outcome:'stale',...await snapshot(s)};
+    }
+    Object.assign(record,result,{duration:Date.now()-before});
+    if(Date.now()<s.expires)renew(s);
     save(s);
     return {outcome:record.outcome,...(record.reason&&{reason:record.reason}),...await snapshot(s,record)};
-  }finally{s.busy=false;if(s.expirePending&&!s.closing&&Date.now()>=s.expires)await stop(s);s.expirePending=false;}
+  }finally{s.busy=false;if(!s.closing&&Date.now()>=s.expires)await stop(s);}
 }
 export function draft(service,args) {
   const trace=status(service,args);
@@ -250,5 +310,6 @@ export function draft(service,args) {
     'export async function replay(device: Device, inputs: string[] = []) {',
     ...(input?['  if (inputs.length < '+input+') throw Error("请提供回放所需的输入");']:[]),
     ...lines,'}',''].join('\n');
-  return {sessionId:trace.sessionId,fileName:'探索草稿.spec.ts',code};
+  return {sessionId:trace.sessionId,fileName:'探索草稿.spec.ts',code,
+    review:'轨迹只代表本次现场。保存用例前，保留业务指定的目标，其余从实际可用数据中选取并绑定身份。换账号、顺序和历史记录复核。'};
 }

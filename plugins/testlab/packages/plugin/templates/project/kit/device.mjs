@@ -1,13 +1,40 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {existsSync} from 'node:fs';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
-import { tmpdir, homedir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import {runHybrid} from './webview-hybrid.mjs';
+import {androidSdkRoot} from './webview-android.mjs';
+import {sampleRegion} from './webview-pixels.mjs';
+import {summarizeFrames} from './webview-timeline.mjs';
 
 const targets=new WeakMap();
+// Permit files survive a relay crash. A disconnected write scope must not
+// keep driving a device just because its stale file still exists.
+const writeConnections=new WeakMap();
+const navigators=new WeakMap();
+const assignedDrivers=new Set();
+
+// Compare the visible scene in memory. Ignore ephemeral driver refs and
+// system clocks. No page values or fingerprints are stored in the trace.
+// XCTest serializes geometry dictionaries in arbitrary key order. Keep all
+// dimensions and any additional fields, but compare them in a stable order.
+function geometry(value){
+  return value&&Object.keys(value).sort().map(key=>[key,value[key]]);
+}
+export function scene(tree){
+  if(tree.truncated||!tree.nodes.length||['unsettled','loading'].includes(tree.postGestureOutcome))return;
+  const nodes=tree.nodes.filter(n=>!n.systemBar&&n.visible!==false&&n.visibleToUser!==false)
+    .map(n=>[n.type,n.kind,n.identifier,n.resourceId,n.label,n.text,n.contentDescription,n.value,
+      n.enabled,n.checked,n.selected,n.focused,geometry(n.rect),n.interactionBlocked]);
+  if(nodes.length)return createHash('sha256').update(JSON.stringify([tree.appName,geometry(tree.viewport),nodes])).digest('hex');
+}
+
 
 // Device refs live for one capture. Only stable, unambiguous selectors cross
 // the boundary to Test Lab or a saved Playwright case.
@@ -18,6 +45,14 @@ function fields(node) {
     label: secret ? undefined : node.contentDescription || node.label,
     text: secret || node.textClipped ? undefined : node.text ?? node.label,
   };
+}
+// A different timestamp or a sibling changing state can change the whole
+// scene. This local comparison is only a diagnostic, never a locator or proof.
+function tapSite(node){
+  const {label,text}=fields(node);
+  const kind=node.type||node.kind;
+  if(!kind||!(label||text)||!node.rect||!visible(node))return;
+  return createHash('sha256').update(JSON.stringify([kind,label,text,geometry(node.rect)])).digest('hex');
 }
 function visible(node) {
   return node.ref && !node.systemBar && node.visibleToUser !== false && node.visible !== false &&
@@ -38,7 +73,104 @@ export function sensitiveScreen(tree) {
     ))
   ));
 }
+// Only structural facts. A native WebView is not evidence that its DOM is
+// accessible, that a page is blank or that an application is at fault.
+const isWebView=n=>shown(n)&&[n.type,n.role,n.kind].some(value=>
+  /^(?:android\.webkit\.|XCUIElementType|WK)?web-?view$/i.test(value));
+export function nativeObservation(tree) {
+  const state=tree.truncated?'incomplete':!tree.nodes.length?'empty':
+    ['unsettled','loading'].includes(tree.postGestureOutcome)?tree.postGestureOutcome:'stable';
+  const webViews=tree.nodes.filter(isWebView).length;
+  return {state,webViews};
+}
+
+// agent-device may mark an otherwise usable viewport partial because a
+// scrollable list continues off screen. No node or list is proven by this.
+function scrollOnlyVisibility(reasons) {
+  return Array.isArray(reasons)&&reasons.length>0&&reasons.every(r=>
+    r==='offscreen-nodes'||r==='scroll-hidden-above'||r==='scroll-hidden-below');
+}
+export function canInspectViewport(tree) {
+  if(!Array.isArray(tree?.nodes)||tree.foreground===false||tree.locked||
+    nativeObservation(tree).state!=='stable'||tree.nodes.some(isAlert)||permissionPrompt(tree))return false;
+  if(!tree.visibility?.partial)return true;
+  const {width,height}=tree.viewport??{};
+  return scrollOnlyVisibility(tree.visibility.reasons)&&Number.isFinite(width)&&width>0&&
+    Number.isFinite(height)&&height>0;
+}
+
+export function webViewAppMatches(tree,app) {
+  const ids=[tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,...tree.nodes.filter(isWebView).flatMap(n=>[n.packageName,n.bundleId])].filter(Boolean);
+  return ids.length>0&&ids.every(id=>id===app);
+}
+
+// Nested accessibility wrappers may describe one region. They do not
+// identify a DOM target. Siblings or different bounds remain ambiguous.
+function visualTarget(tree,app,samePage) {
+  const {state}=nativeObservation(tree);
+  const views=tree.nodes.filter(isWebView);
+  if(!['stable','loading'].includes(state)||!views.length||views.length>8||
+    tree.visibility?.partial||tree.foreground===false||tree.locked||permissionPrompt(tree))
+    return {gap:'unbound'};
+  if(!webViewAppMatches(tree,app)||views.some(n=>blocked(tree,n))||
+    !views.some(n=>{
+      const parents=ancestors(tree,n);
+      return views.every(other=>other===n||parents.includes(other));
+    }))return {gap:'unbound'};
+  const {width:w,height:h}=tree.viewport??{};
+  const {x,y,width,height}=views[0].rect??{};
+  const overlaps=r=>r&&r.x<x+width&&r.y<y+height&&r.x+r.width>x&&r.y+r.height>y;
+  // A native placeholder can be a sibling over the whole WebView while
+  // Android still exposes the underlying node as hittable.
+  const outer=views.find(n=>!ancestors(tree,n).some(isWebView));
+  if(!outer||tree.nodes.some(n=>shown(n)&&overlaps(n.rect)&&(
+    n.inputMethodWindow||n.systemBar||n!==outer&&n.parentIndex===outer.parentIndex
+  )))return {gap:'unbound'};
+  if(![x,y,width,height,w,h].every(Number.isFinite)||x<0||y<0||x+width>w||y+height>h||
+    views.some(({rect:r})=>r?.x!==x||r.y!==y||r.width!==width||r.height!==height)||
+    overlaps(tree.keyboard?.frame)||
+    samePage(tree)!==true)return {gap:'unbound'};
+  if(state==='loading')return {gap:'loading'};
+  return {revision:scene(tree),rect:{x,y,width,height},aspect:w/h,region:{x:x/w,y:y/h,width:width/w,height:height/h}};
+}
+
+const webKey=value=>typeof value==='string'&&!!value.trim()&&value.length<=256;
+const webIdentity=['app','page','context','frame','step'];
+// A reader supplies independent, fresh bindings around its observations.
+// Never forward its raw data, DOM, identifiers, errors or network details.
+function webFacts(sample,expected,from,to,allowRender) {
+  if(!sample)return {status:'unavailable'};
+  const {before,after,dom,render,networkFailure}=sample;
+  const matches=value=>webIdentity.every(key=>value?.[key]===expected[key]);
+  const bound=value=>matches(value)&&value.foreground===true&&value.unique===true&&
+    value.unobscured===true&&Number.isFinite(value.at);
+  if(!bound(before)||!bound(after)||!webKey(before.generation)||before.generation!==after.generation||
+    before.at<from||after.at<before.at||after.at>to)return {status:'unbound'};
+  const result={status:'observed',readyState:'unknown',target:'unknown',render:'unknown',
+    networkFailure:'unknown',display:'unverified'};
+  if(['loading','interactive','complete'].includes(dom?.readyState)) {
+    result.readyState=dom.readyState;
+    if(['visible','covered','hidden','missing','ambiguous'].includes(dom.target))result.target=dom.target;
+  }
+  const attributed=event=>matches(event)&&event.generation===before.generation&&
+    Number.isFinite(event.at)&&event.at>=expected.startedAt&&event.at<=after.at;
+  if(allowRender&&attributed(render)&&render.at>=before.at&&render.region===expected.region&&
+    ['content','blank'].includes(render.state)){
+    result.render=render.state;
+    // Only a continuous foreground observation can prove a duration.
+    // DOM readiness or two isolated blank snapshots cannot replace it.
+    if(render.state==='blank'&&Number.isFinite(render.blankSince)&&render.blankSince>=0&&render.blankSince<=render.at){
+      result.blankMs=Math.floor(render.at-Math.max(expected.startedAt,render.blankSince));
+      if(expected.blankLimitMs!==undefined&&result.blankMs>=expected.blankLimitMs)result.display='blank-limit-exceeded';
+    }
+  }
+  if(expected.includeNetwork===true&&attributed(networkFailure)&&
+    ['transport','http','timeout'].includes(networkFailure.kind))result.networkFailure=networkFailure.kind;
+  return result;
+}
+
 export function inspect(snapshot) {
+  const settled=nativeObservation(snapshot).state==='stable';
   const counts = new Map();
   const nodes = snapshot.nodes.filter(visible).map(node => {
     // Typed values such as phone numbers change between runs and make poor locators.
@@ -52,7 +184,7 @@ export function inspect(snapshot) {
     if (!choice) continue;
     const [strategy,value] = choice;
     elements.push({role:node.type || node.kind, label:choices.find(([key])=>key!=='id')?.[1] || value,
-      enabled:node.enabled !== false && !blocked(snapshot,node), locator:{strategy,value}, ref:'e'+(elements.length+1)});
+      enabled:settled && node.enabled !== false && !blocked(snapshot,node) && !uncertainButton(snapshot,node), locator:{strategy,value}, ref:'e'+(elements.length+1)});
     if (elements.length === 200) break;
   }
   return elements;
@@ -68,19 +200,63 @@ function ancestors(tree,node) {
   return parents;
 }
 
+// A flattened accessibility tree can give a button its container's entire
+// frame even when its title is clipped in the rendered app. A large frame
+// alone proves nothing. Require both the inherited bounds and a displaced,
+// much smaller title. Neither ref can establish a safe activation point.
+function uncertainButton(tree,node) {
+  if(!node.label||!node.rect)return false;
+  const button=n=>/^(?:XCUIElementType)?Button$/.test(n.type);
+  const title=n=>/^(?:XCUIElementType)?StaticText$/.test(n.type);
+  if(!button(node)&&!title(node))return false;
+  const same=(a,b)=>b&&['x','y','width','height'].every(k=>Math.abs(a[k]-b[k])<1);
+  const suspect=b=>{
+    const r=b.rect;
+    if(!r||!Number.isInteger(b.index)||!Number.isInteger(b.parentIndex)||
+       !tree.nodes.some(p=>p.index===b.parentIndex&&p!==b&&same(r,p.rect)))return false;
+    return tree.nodes.some(t=>{
+      if(!title(t)||t.label!==b.label||!t.rect||
+         (t.parentIndex!==b.index&&t.parentIndex!==b.parentIndex)||(!button(node)&&t!==node))return false;
+      const a=t.rect;
+      return a.height>0&&r.height>=6*a.height&&a.width>0&&a.x>=r.x&&a.y>=r.y&&
+        a.x+a.width<=r.x+r.width&&a.y+a.height<=r.y+r.height&&
+        Math.abs((a.y+a.height/2)-(r.y+r.height/2))>a.height;
+    });
+  };
+  return button(node)?suspect(node):tree.nodes.some(b=>button(b)&&b.label===node.label&&
+    (b.index===node.parentIndex||b.parentIndex===node.parentIndex)&&suspect(b));
+}
+
+const blockReasons={
+  occluded:'驱动报告有遮挡',interaction:'控件未开放交互',hit:'驱动报告点击测试未命中',
+  ancestor:'上层容器隐藏或被遮挡',modal:'存在其他弹窗',clip:'目标中心被上层容器裁剪',
+  viewport:'目标中心在视口外',keyboard:'目标中心在键盘范围内',frame:'屏幕已锁定或应用不在前台',
+  anchor:'同行锚点不可见或被遮挡',geometry:'无法确认目标与视口的相交区域'
+};
 function blocked(tree,node) {
+  if(tree.locked||tree.foreground===false)return 'frame';
   // UIKit also marks disabled controls as non-hittable. Keep explicit
   // occlusion, modal, viewport and keyboard checks independent of this flag.
-  if(node.interactionBlocked==='covered' || node.coveredBy)return true;
-  if(node.enabled!==false && (node.hittable===false || node.userInteractionEnabled===false))return true;
+  if(node.interactionBlocked==='covered' || node.coveredBy)return 'occluded';
   const parents=ancestors(tree,node);
-  if(parents.some(p=>!shown(p)||p.interactionBlocked==='covered'||p.coveredBy) ||
-     tree.nodes.some(n=>isAlert(n)&&n!==node&&!parents.includes(n)))return true;
+  if(parents.some(p=>!shown(p)||p.interactionBlocked==='covered'||p.coveredBy))return 'ancestor';
+  if(tree.nodes.some(n=>isAlert(n)&&n!==node&&!parents.includes(n)))return 'modal';
+  if(node.enabled!==false&&node.userInteractionEnabled===false)return 'interaction';
+  const hit=node.enabled!==false&&node.hittable===false?'hit':undefined;
   const band=tree.keyboard?.frame, r=node.rect;
-  if(!r)return false;
+  if(!r)return hit;
+  if(![r.x,r.y,r.width,r.height].every(Number.isFinite))return 'geometry';
   const x=r.x+r.width/2,y=r.y+r.height/2;
-  if(tree.viewport && (x<0 || y<0 || x>=tree.viewport.width || y>=tree.viewport.height))return true;
-  return !!(band && !node.keyboardOwned && x>=band.x && y>=band.y && x<band.x+band.width && y<band.y+band.height);
+  // Accessibility containers do not necessarily clip their descendants.
+  // Only apply a non-empty parent's rectangle with an explicit clipping flag.
+  if(parents.some(p=>{
+    const a=p.rect;
+    return a && (p.clipsToBounds===true||p.clipChildren===true) &&
+      (x<a.x||y<a.y||x>=a.x+a.width||y>=a.y+a.height);
+  }))return 'clip';
+  if(x<0 || y<0 || (tree.viewport&&(x>=tree.viewport.width || y>=tree.viewport.height)))return 'viewport';
+  if(band && !node.keyboardOwned && x>=band.x && y>=band.y && x<band.x+band.width && y<band.y+band.height)return 'keyboard';
+  return hit;
 }
 
 // Some iOS snapshots expose a button title as its own hittable target.
@@ -124,20 +300,118 @@ function actionFailure(error) {
 
 function selector(input) {
   const item=typeof input==='string'?{strategy:'id',value:input}:input;
-  if(!item||!['id','label','text'].includes(item.strategy)||typeof item.value!=='string'||!item.value.trim()||
+  if(!item||Object.hasOwn(item,'rowSegment')||!['id','label','text'].includes(item.strategy)||typeof item.value!=='string'||!item.value.trim()||
      (item.role!==undefined&&(typeof item.role!=='string'||!item.role.trim())))throw Error('INVALID_LOCATOR · 需要明确的定位条件');
   return node=>fields(node)[item.strategy]===item.value && (!item.role||[node.type,node.role,node.kind].includes(item.role));
 }
 
-// Evaluate all alternatives in one tree. A label that points at another
-// control is ambiguous even if an id candidate matched first.
+// A project may opt into a narrow, case-sensitive identifier variant.
+// Never fold a package namespace, business text or editable value.
+function identifierWords(value,strategy) {
+  if(typeof value!=='string'||privateValue.test(value))return;
+  const start=strategy==='id'?value.lastIndexOf('/')+1:0;
+  const name=value.slice(start).trim();
+  if(!/^[A-Za-z][A-Za-z0-9]*(?:(?:_| +)[A-Za-z0-9]+)+$/.test(name))return;
+  return value.slice(0,start)+name.replace(/_| +/g,' ');
+}
+
+function rowOwner(tree,node){
+  return ancestors(tree,node).find(p=>[p.type,p.role,p.kind].some(kind=>
+    /^(?:XCUIElementType)?(?:Cell|Row|List[-_ ]?Item|TableRow)$/i.test(kind)));
+}
+
+// Two cards may share one accessibility Cell and a vertical centre. Only
+// accept a complete sibling in the open horizontal gap between exact labels.
+// Losing a boundary cannot establish absence or justify another route.
+function segmentMatch(tree,locator){
+  const {rowSegment:segment,...target}=locator;
+  const only=(obj,keys)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&
+    Object.keys(obj).every(k=>keys.includes(k));
+  const exact=obj=>only(obj,['strategy','value','role']);
+  if(!only(segment,['start','end'])||!exact(target)||!target.role||
+      ![segment.start,segment.end].every(a=>exact(a)&&['label','text'].includes(a.strategy)))
+    throw Error('INVALID_LOCATOR · 行内区间需要两个精确文字锚点和一个带角色的目标，不能组合其他定位方式');
+  const accepts=selector(target),start=selector(segment.start),end=selector(segment.end);
+  const observation=nativeObservation(tree);
+  const result=(status='unknown',matches=0,node,reason='segment-geometry')=>{
+    if(status==='unknown'){
+      if(observation.state==='stable')observation.state='incomplete';
+      observation.reason=reason;
+    }
+    return {tree,node,status,matches,observation,opted:true,segment:true};
+  };
+  const unknown=reason=>result('unknown',0,undefined,reason);
+  if(observation.state!=='stable'||tree.foreground===false||tree.locked||permissionPrompt(tree))return unknown('unsafe-frame');
+  // agent-device also calls a complete viewport partial when there are more
+  // rows above/below it. Only a positive match with three fully observed,
+  // independently hittable siblings can be established in that viewport.
+  const partial=tree.visibility?.partial,reasons=tree.visibility?.reasons;
+  if(partial&&(!scrollOnlyVisibility(reasons)||
+      !Number.isFinite(tree.viewport?.width)||!Number.isFinite(tree.viewport?.height)))
+    return unknown('partial-visibility');
+  const shownNodes=tree.nodes.filter(n=>!n.systemBar&&shown(n));
+  const left=shownNodes.filter(start),right=shownNodes.filter(end);
+  if(left.length>1||right.length>1)return result('ambiguous');
+  if(left.length!==1||right.length!==1)return unknown('anchor-missing');
+  const a=left[0],b=right[0],parent=a.parentIndex;
+  const uniqueIndex=index=>Number.isInteger(index)&&tree.nodes.filter(n=>n.index===index).length===1;
+  const ref=n=>typeof n.ref==='string'?n.ref.replace(/^@/,''):'';
+  const bound=n=>uniqueIndex(n.index)&&n.index!==parent&&/^([^@\s]+)$/.test(ref(n))&&
+    tree.nodes.filter(other=>ref(other)===ref(n)).length===1;
+  const valid=r=>r&&[r.x,r.y,r.width,r.height].every(Number.isFinite)&&r.width>0&&r.height>0;
+  const inside=r=>r.x>=0&&r.y>=0&&(!tree.viewport||
+    (r.x+r.width<=tree.viewport.width&&r.y+r.height<=tree.viewport.height));
+  const aligned=(l,r)=>Math.abs(l.y+l.height/2-r.y-r.height/2)<Math.min(l.height,r.height)/2;
+  if(a===b||b.parentIndex!==parent||!uniqueIndex(parent)||!shownNodes.some(n=>n.index===parent)||
+     ![a,b].every(n=>bound(n)&&!n.textClipped&&valid(n.rect)&&inside(n.rect)&&
+        !n.coveredBy&&n.interactionBlocked!=='covered')||
+     a.rect.x+a.rect.width>=b.rect.x||!aligned(a.rect,b.rect))return result();
+  const first=a.rect.x+a.rect.width,last=b.rect.x;
+  const matches=[];
+  for(const node of shownNodes){
+    if(!accepts(node)||node.parentIndex!==parent)continue;
+    const r=node.rect;
+    if(!valid(r))return result();
+    if(r.x>=last||r.x+r.width<=first)continue;
+    if(!aligned(a.rect,r)||!aligned(b.rect,r)){
+      if(r.y<Math.max(a.rect.y+a.rect.height,b.rect.y+b.rect.height)&&
+         r.y+r.height>Math.min(a.rect.y,b.rect.y))return result();
+      continue;
+    }
+    if(r.x<first||r.x+r.width>last||!inside(r))return result();
+    matches.push(node);
+  }
+  if(matches.length>1)return result('ambiguous',matches.length);
+  const [node]=matches;
+  if(!node||!bound(node))return unknown('target-unbound');
+  if(partial&&![a,b,node].every(n=>n.hittable===true&&!blocked(tree,n)))return unknown('partial-visibility');
+  const reason=blocked(tree,node);
+  if(reason){observation.reason=reason;return result('covered',1,node);}
+  if(uncertainButton(tree,node))return result('unknown',1,node,'uncertain-button-bounds');
+  return result(node.enabled===false?'disabled':'ready',1,node);
+}
+
+// Resolve all exact alternatives before considering a variant. In particular,
+// neither a disabled nor a covered exact match can be bypassed by an alias.
 function match(tree,locator) {
   const items=Array.isArray(locator)?locator:[locator];
   if(!items.length||items.length>8)throw Error('INVALID_LOCATOR · 需要 1 到 8 个定位条件');
-  const matches=new Set();
-  let ambiguous=false;
+  if(items.some(item=>item&&Object.hasOwn(item,'rowSegment'))){
+    if(Array.isArray(locator))throw Error('INVALID_LOCATOR · 行内区间不能放入候选列表');
+    return segmentMatch(tree,locator);
+  }
+  const exact=new Set(),variants=new Set();
+  const opted=items.some(item=>item?.wordSeparators===true);
+  // A visible control without a driver ref can still disprove uniqueness.
+  // Do not skip a stronger exact match to act on its spelling variant.
+  const candidate=opted ? n=>!n.systemBar&&shown(n) : visible;
+  let ambiguous=false,unprovenRow=false,unboundAnchor=false;
+  const hiddenAnchors=new Set();
   for(const item of items){
     const accepts=selector(item);
+    const expand=item.wordSeparators===true;
+    if(expand&&(!item.role||item.strategy==='text'))throw Error('INVALID_LOCATOR · 词间分隔符候选需要角色和 id 或 label');
+    const words=expand&&identifierWords(item.value,item.strategy);
     let scope;
     if(item.within!==undefined){
       const inside=selector(item.within);
@@ -146,27 +420,64 @@ function match(tree,locator) {
       if(regions.length!==1)continue;
       scope=regions[0];
     }
-    let row;
+    let anchor,row,hiddenAnchor;
     if(item.sameRowAs!==undefined){
-      const anchor=selector(item.sameRowAs);
-      const rows=tree.nodes.filter(n=>visible(n)&&anchor(n)&&(!scope||ancestors(tree,n).includes(scope)));
+      const isAnchor=selector(item.sameRowAs);
+      const rows=tree.nodes.filter(n=>candidate(n)&&isAnchor(n)&&(!scope||ancestors(tree,n).includes(scope)));
       if(rows.length>1)ambiguous=true;
-      if(rows.length!==1||!rows[0].rect)continue;
-      row=rows[0].rect;
+      if(rows.length!==1)continue;
+      anchor=rows[0];
+      if(!anchor.ref){unboundAnchor=true;continue;}
+      // A title need not itself be interactive. Do reject an offscreen or
+      // covered title as proof that this is the intended record.
+      const why=blocked(tree,anchor);
+      hiddenAnchor=anchor.textClipped||why&&!['hit','interaction'].includes(why);
+      row=rowOwner(tree,anchor);
+      if(!row&&!anchor.rect)continue;
     }
     for(const n of tree.nodes){
-      if(row && !(n.rect && Math.abs(n.rect.y+n.rect.height/2-row.y-row.height/2)<Math.min(n.rect.height,row.height)/2))continue;
-      if(visible(n)&&accepts(n)&&(!scope||ancestors(tree,n).includes(scope)))matches.add(n);
+      if(!candidate(n))continue;
+      const precise=accepts(n);
+      if(!precise&&(!words||n.password||n.editable||![n.type,n.role,n.kind].includes(item.role)||
+        identifierWords(fields(n)[item.strategy],item.strategy)!==words))continue;
+      if(scope&&!ancestors(tree,n).includes(scope))continue;
+      if(anchor){
+        if(!precise&&anchor===n)continue;
+        const owner=rowOwner(tree,n);
+        if(row||owner){
+          if(row!==owner)continue;
+        }else{
+          const r=anchor.rect;
+          if(!(n.rect && Math.abs(n.rect.y+n.rect.height/2-r.y-r.height/2)<Math.min(n.rect.height,r.height)/2))continue;
+          // Coincident rectangles alone cannot bind a name variant to an object.
+          if(!precise&&!scope)unprovenRow=true;
+        }
+      }
+      if(hiddenAnchor)hiddenAnchors.add(n);
+      (precise?exact:variants).add(n);
     }
   }
+  const matches=exact.size?exact:variants;
   const node=matches.size===1&&!ambiguous?[...matches][0]:undefined;
-  const status=tree.truncated||!tree.nodes.length||['unsettled','loading'].includes(tree.postGestureOutcome)?'unknown'
-    :ambiguous||matches.size>1?'ambiguous':!node?'missing':blocked(tree,node)?'covered':node.enabled===false?'disabled':'ready';
-  return {node,tree,status,matches:matches.size};
+  const observation=nativeObservation(tree);
+  if(opted&&observation.state==='stable'&&(tree.visibility?.partial||tree.foreground===false||tree.locked||
+    unboundAnchor||(node&&!node.ref)||(!exact.size&&unprovenRow)))observation.state='incomplete';
+  const covered=node&&(hiddenAnchors.has(node)?'anchor':blocked(tree,node));
+  if(covered&&observation.state==='stable')observation.reason=covered;
+  if(node&&!covered&&observation.state==='stable'&&uncertainButton(tree,node)){
+    observation.state='incomplete';
+    observation.reason='uncertain-button-bounds';
+  }
+  const status=observation.state!=='stable'?'unknown'
+    :ambiguous||matches.size>1?'ambiguous':!node?'missing':covered?'covered':node.enabled===false?'disabled':'ready';
+  const matchedBy=opted&&node?(exact.size?'exact':'word-separators'):undefined;
+  return {node,tree,status,matches:matches.size,matchedBy,observation,opted};
 }
 
-function summary({status,matches,node,tree}) {
+function summary({status,matches,node,matchedBy,observation}) {
   const state={status,matches};
+  if(matchedBy)state.matchedBy=matchedBy;
+  if(observation.webViews||observation.reason||observation.state!=='stable')state.observation=observation;
   if(node)for(const key of ['enabled','selected','checked','focused']){
     if(typeof node[key]==='boolean')state[key]=node[key];
   }
@@ -183,9 +494,81 @@ function limit(n,min,max) {
   return n;
 }
 
-function blockedError(status) {
+// Per public call, so two concurrent reads and nested project callbacks
+// cannot attribute each other's activity to the wrong wait. All durations
+// except helperMs are measured locally. Never retain SDK response objects.
+const androidReads=new AsyncLocalStorage();
+function readMeter(){
+  return {requests:0,frames:0,requestMs:0,longestMs:0,treeMs:0,conditionMs:0,intervalMs:0};
+}
+function measureTree(read){
+  const meter=androidReads.getStore();
+  if(!meter)return read();
+  const start=performance.now();
+  try{return read();}finally{meter.treeMs+=performance.now()-start;}
+}
+function readTiming(meter){
+  if(!meter?.requests)return;
+  const facts={...meter};
+  for(const key of Object.keys(facts))if(key.endsWith('Ms'))facts[key]=Math.round(facts[key]);
+  return facts;
+}
+function timingText(t){
+  const parts=['agent-device '+t.requests+' 次 '+t.requestMs+' ms，最长 '+t.longestMs+' ms，收到 '+t.frames+' 帧'];
+  if(t.pendingRequestMs!==undefined)parts.push('请求未结束 '+t.pendingRequestMs+' ms');
+  if(t.helperSamples)parts.push('手机采集 '+t.helperSamples+' 帧 '+t.helperMs+' ms（含在请求内）');
+  if(t.presentationFailure)parts.push('驱动处理控件树受阻 '+t.presentationFailure);
+  if(t.retry)parts.push('只读补采 1 次 '+t.retry);
+  if(t.failure)parts.push('读屏失败 '+t.failure);
+  parts.push('本地控件树 '+t.treeMs+' ms，条件 '+t.conditionMs+' ms，轮询间隔 '+t.intervalMs+' ms');
+  return parts.join(' · ');
+}
+// agent-device 0.22.4 reports cancellation both on explicit disconnect and
+// on AbortSignal timeout. Only an identical cause ties it to our soft timer.
+function requestCancelled(error){
+  if(error?.code==='COMMAND_FAILED'&&error.details?.reason==='request_canceled')return true;
+  return (!error?.code||error.code==='COMMAND_FAILED')&&!error?.details?.reason&&error?.message==='request canceled';
+}
+const readCancellations=new WeakSet();
+function cancelledRead(){
+  const error=Object.assign(Error('READ_CANCELLED · 读屏请求已取消，先只读核对前台与页面'),
+    {code:'READ_CANCELLED',phase:'snapshot'});
+  readCancellations.add(error);
+  return error;
+}
+function cancelledGesture(error,label='操作'){
+  const blocked=error?.details?.dispatched==='no';
+  const code=blocked?'ACTION_BLOCKED':'ACTION_UNCERTAIN';
+  const reason=label+(blocked?'请求已取消，驱动确认未发送':'请求已取消，结果未知，请先回读，勿重复操作');
+  return Object.assign(Error(code+' · '+reason),{code,phase:'gesture',
+    ...(blocked?{targetDispatch:'not-started'}:{effect:'unverified'})});
+}
+function androidTimeout(error){
+  if(error?.details?.androidCaptureFailureReason==='accessibility-timeout')return 'accessibility';
+  if(/^Android snapshot helper failed: adb timed out\b/i.test(error?.message)||
+      /^adb timed out\b/i.test(error?.details?.androidSnapshotHelperFailureReason))return 'adb';
+}
+
+const internalTimeouts=new WeakSet();
+function waitTimeout(message,options) {
+  const error=Object.assign(Error('WAIT_TIMEOUT · '+message,options),{code:'WAIT_TIMEOUT'});
+  internalTimeouts.add(error);
+  return error;
+}
+
+function observationError(error,observation) {
+  if(!observation)return error;
+  if(observation.webViews)error.message+=' · 原生快照含 WebView，网页内容需另行核实';
+  return Object.assign(error,{observation});
+}
+
+function blockedError(status,observation) {
   const reason={unknown:'页面未稳定或快照不完整',ambiguous:'存在多个候选，请限定范围',covered:'元素被遮挡或不在可操作区域',disabled:'元素不可用',missing:'没有匹配元素'};
-  return Error('LOCATOR_'+status.toUpperCase()+' · '+(reason[status]||'未满足条件'));
+  if(status==='covered'&&Object.hasOwn(blockReasons,observation?.reason))reason.covered=blockReasons[observation.reason];
+  if(observation?.reason==='uncertain-button-bounds')
+    reason.unknown='控件范围与标题位置不一致，不能确认可见或可点击，请核对同一步截图';
+  const code='LOCATOR_'+status.toUpperCase();
+  return observationError(Object.assign(Error(code+' · '+(reason[status]||'未满足条件')),{code}),observation);
 }
 
 function point(snapshot, node) {
@@ -237,21 +620,28 @@ export function permissionPrompt(tree) {
   return {kind,label};
 }
 
-function dialogTarget(tree,rules,app) {
+function dialogBlocked(reason) {
+  return Object.assign(Error('DIALOG_BLOCKED · '+reason),{code:'DIALOG_BLOCKED'});
+}
+function dialogTarget(tree,rules,app,settlePaste=false) {
   const alerts=tree.nodes.filter(isAlert);
   const prompt=permissionPrompt(tree);
   if (prompt && (prompt.kind!=='paste' || tree.nodes.some(n=>shown(n)&&controller(n))))
-    throw Error('DIALOG_BLOCKED · '+prompt.label+'需要确认，请核对请求方和用途');
+    throw dialogBlocked(prompt.label+'需要确认，请核对请求方和用途');
   if (!alerts.length) return;
   const alert=alerts[0], title=alert.label || alert.contentDescription || alert.text;
   const matches=rules.filter(r=>r.app===app && r.title===title);
   const rule=matches[0];
-  if (alerts.length!==1 || matches.length!==1 || !Number.isInteger(alert.index) ||
+  // A shared startup hook and a case can register the same decision.
+  // Only collapse identical decisions, never pick between different actions.
+  if (matches.some(r=>r.kind!==rule.kind || r.button!==rule.button))
+    throw dialogBlocked('同一弹窗的处理规则冲突');
+  if (alerts.length!==1 || !rule || !Number.isInteger(alert.index) ||
       !title?.trim() || (alert.bundleId && alert.bundleId!==app && alert.bundleId!=='com.apple.springboard') ||
       (prompt && rule.kind!=='paste') || !Object.hasOwn(actions,rule.kind) || !actions[rule.kind].includes(rule.button) ||
       (rule.kind==='paste' && !/粘贴|paste/i.test(title)) ||
       (rule.kind==='update' && !/更新|升级|update/i.test(title)))
-    throw Error('DIALOG_BLOCKED · 发现未确认的弹窗，请检查后继续');
+    throw dialogBlocked('发现未确认的弹窗，请检查后继续');
   const byIndex=new Map(tree.nodes.map(node=>[node.index,node]));
   const inside=node=>{
     const visited=new Set();
@@ -262,10 +652,25 @@ function dialogTarget(tree,rules,app) {
     }
     return false;
   };
-  const buttons=tree.nodes.filter(n=>visible(n) && inside(n) && n.enabled!==false && n.hittable!==false &&
-    /^(?:XCUIElementType|android\.widget\.)?Button$/i.test(n.type || n.role) &&
-    (fields(n).label || fields(n).text)===rule.button);
-  if (buttons.length!==1) throw Error('DIALOG_BLOCKED · 缺少唯一可用的弹窗按钮');
+  // Report only the guard that failed. Keep title, labels and refs out of diagnostics.
+  const candidates=tree.nodes.filter(n=>/^(?:XCUIElementType|android\.widget\.)?Button$/i.test(n.type || n.role) &&
+    (fields(n).label || fields(n).text)===rule.button && inside(n));
+  const shownButtons=candidates.filter(visible);
+  const enabled=shownButtons.filter(n=>n.enabled!==false);
+  const buttons=enabled.filter(n=>n.hittable!==false);
+  const obstruction=buttons.length===1 && blocked(tree,buttons[0]);
+  const reason=!candidates.length?'弹窗内未匹配到指定按钮':
+    !shownButtons.length?'按钮不可见或缺少引用':
+    !enabled.length?'按钮已禁用':
+    !buttons.length?blockReasons.hit:
+    buttons.length>1?'存在多个可用候选':
+    obstruction?(blockReasons[obstruction]??'按钮受阻'):
+    uncertainButton(tree,buttons[0])?'按钮边界不确定':undefined;
+  // A system paste sheet may be animating. A single recognized refusal
+  // can be re-read, never pressed until the normal guards pass on a new ref.
+  if(settlePaste&&rule.kind==='paste'&&candidates.length===1&&enabled.length===1&&
+      !buttons.length&&blocked(tree,enabled[0])==='hit')return {rule,settling:true};
+  if(reason)throw dialogBlocked('缺少唯一可用的弹窗按钮 · '+reason);
   return {rule,ref:'@'+buttons[0].ref.replace(/^@/,'')};
 }
 
@@ -273,24 +678,59 @@ function deviceHost(stateDir) {
   const env = {...process.env};
   delete env.TESTLAB_WRITE_SOCKET;
   for (const k in env) if (/^(AGENT_DEVICE_|NODE_OPTIONS$|NODE_PATH$)/i.test(k)) delete env[k];
-  const android = env.ANDROID_HOME || env.ANDROID_SDK_ROOT || join(homedir(),'Library','Android','sdk');
-  env.PATH = [dirname(process.execPath),join(android,'platform-tools'),join(android,'emulator'),env.PATH].filter(Boolean).join(delimiter);
+  const android = androidSdkRoot();
+  // A spread of Windows process.env may retain "Path" with different case.
+  if(process.platform==='win32')for(const key of Object.keys(env))if(/^path$/i.test(key))delete env[key];
+  env.PATH = [dirname(process.execPath),join(android,'platform-tools'),join(android,'emulator'),process.env.PATH].filter(Boolean).join(delimiter);
   return {env,cwd:stateDir};
 }
 
 // Test Lab owns this daemon for the lifetime of a mobile run. Keeping ownership
 // outside Playwright lets us release the device even after a worker is killed.
-export async function startRuntime(sdk) {
+function confirmedStop(report) {
+  const empty=list=>Array.isArray(list)&&!list.length;
+  return report?.stopped===true&&report.mode==='graceful'&&report.cleanupConfidence==='known'&&
+    report.providerReleases?.status==='completed'&&empty(report.providerReleases.pending)&&
+    empty(report.claimsOrphaned)&&empty(report.claimsSuperseded)&&empty(report.claimsUnattributable)&&
+    (report.warnings===undefined||empty(report.warnings));
+}
+export async function startRuntime(sdk,leases=[]) {
   const stateDir = await mkdtemp(join(tmpdir(),'tl-'));
   const host = deviceHost(stateDir);
   const cleanup = () => rm(stateDir,{recursive:true,force:true,maxRetries:3});
+  let connection;
+  const held=[];
+  async function stop() {
+    // The runner has closed. Keep the evidence directory on unconfirmed
+    // shutdown, including a resolved stop with a pending provider release.
+    try {
+      try {
+        for(const lease of held)lease.drained();
+      } finally {
+        if(connection.started){
+          const result=await sdk.stopDaemon(connection,{host,clean:true});
+          if((held.length||result!==undefined)&&!confirmedStop(result))throw Error();
+        }
+      }
+      for(const lease of held)lease.confirm();
+    } catch {
+      throw Error('DEVICE_RELEASE_UNVERIFIED · 设备驱动未确认释放，已隔离，勿重复操作');
+    }
+    await cleanup();
+  }
   try {
-    const connection = await sdk.ensureDaemon({stateDir,host});
-    return {stateDir,host,async stop() {
-      try { if (connection.started) await sdk.stopDaemon(connection,{host,clean:true}); }
-      finally { await cleanup(); }
-    }};
-  } catch (error) { await cleanup(); throw error; }
+    connection=await sdk.ensureDaemon({stateDir,host});
+    if(leases.length&&!connection.started)throw Error('DEVICE_SCOPE · 无法确认本次驱动归属');
+    for(const lease of leases){
+      lease.attach({pid:connection.daemon?.pid,dir:stateDir});
+      held.push(lease);
+    }
+    return {stateDir,host,stop};
+  } catch (error) {
+    if(connection?.started)await stop();
+    else if(!connection)await cleanup();
+    throw error;
+  }
 }
 
 // A Test Lab service that exits during an upgrade or crash leaves its device
@@ -317,16 +757,32 @@ export async function reclaimOrphanedSession(sdk,error,{inspect:info=processInfo
   const proc=await info(daemon.pid);
   if(!proc||proc.ppid!==1||!/agent-device/.test(proc.command))return false;
   const host=deviceHost(dir);
-  try { await sdk.createAgentDeviceClient({session:owner.session,stateDir:dir},{host}).sessions.close({noRecord:true,signal:AbortSignal.timeout(15000)}); } catch {}
   try {
-    const connection=await sdk.ensureDaemon({stateDir:dir,host});
-    await sdk.stopDaemon(connection,{host,clean:true});
-  } catch {}
+    // ensureDaemon could create a replacement. Address only the lifetime
+    // observed above and let the SDK check the registration again.
+    const connection={stateDir:dir,daemon:{pid:daemon.pid,processStartTime:daemon.processStartTime},started:false};
+    if(!confirmedStop(await sdk.stopDaemon(connection,{host,clean:true})))return false;
+  } catch {return false;}
   await rm(dir,{recursive:true,force:true,maxRetries:3}).catch(()=>{});
   return true;
 }
 
-export async function openDevice({platform, app, activity, serial, relaunch=false, dialogs, screenshots=true, fallback, sdk}) {
+export async function openDevice(config,lease) {
+  const key=process.env.TESTLAB_NAVIGATION===config.platform&&process.env.TESTLAB_DEVICE_STATE_DIR;
+  if(key&&assignedDrivers.has(key))throw Error('DEVICE_BUSY · 当前执行器已持有设备');
+  if(key)assignedDrivers.add(key);
+  const release=()=>{if(key)assignedDrivers.delete(key);};
+  try {return await connectDevice(config,lease,release);}
+  catch(error){release();throw error;}
+}
+
+export async function navigateOnce({device,inspect},choose,permit,signal) {
+  const navigate=navigators.get(device);
+  if(!navigate||typeof inspect!=='function')return {reason:'navigation-unavailable'};
+  return navigate(inspect,choose,permit,signal);
+}
+
+async function connectDevice({platform, app, projectDir, activity, serial, relaunch=false, dialogs, screenshots=true, fallback, sdk, androidState},lease,release) {
   if(![true,false,'all','failures'].includes(screenshots))throw Error('无效的截图设置');
   // Capture every step by default, login and verification pages included.
   const allScreens=screenshots===true||screenshots==='all';
@@ -340,48 +796,324 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
   const iosXctestrunFile=ios&&runId&&serial===assigned&&process.env.TESTLAB_IOS_XCTESTRUN;
   if ((!ios && platform !== 'android') || !serial || !app) throw Error('请指定平台、设备和应用');
   const shared = !sdk && process.env.TESTLAB_DEVICE_STATE_DIR;
+  // Probe the real device only for the real driver: the default package or the
+  // service-managed module, which the service marks. Injected drivers and
+  // mocks receive no adb calls unless the caller also injects the probes.
+  const managedDriver=!process.env.TESTLAB_DEVICE_SDK||process.env.TESTLAB_ANDROID_PROBES==='adb';
+  const androidProbes=ios?undefined:androidState??(!sdk&&managedDriver?'adb':undefined);
+  const probes=async()=>androidProbes==='adb'?await import('./webview-android.mjs'):androidProbes;
   sdk ||= await import(process.env.TESTLAB_DEVICE_SDK || 'agent-device');
-  const runtime = shared ? undefined : await startRuntime(sdk);
+  const runtime = shared ? undefined : await startRuntime(sdk,lease?[lease]:[]);
   const stateDir = shared || runtime.stateDir;
   const host = deviceHost(stateDir);
-  const options = (ms=30000) => ({noRecord:true,signal:AbortSignal.timeout(ms),...(iosXctestrunFile&&{iosXctestrunFile})});
+  const requestOptions = ms => ({noRecord:true,signal:AbortSignal.timeout(ms),...(iosXctestrunFile&&{iosXctestrunFile})});
+  const draining=new Set();
+  // The SDK may ignore cancellation. Return to the caller at the deadline
+  // but quarantine the connection until the SDK call has actually settled.
+  async function bounded(work,signal) {
+    let abort;
+    const timeout=new Promise((_,reject)=>{
+      abort=()=>{
+        pending.add(work);
+        draining.add(work);
+        const settled=()=>{pending.delete(work);draining.delete(work);};
+        work.then(settled,settled);
+        reject(signal.reason);
+      };
+      if(signal.aborted)abort();
+      else signal.addEventListener('abort',abort,{once:true});
+    });
+    try{return await Promise.race([work,timeout]);}
+    finally{signal.removeEventListener('abort',abort);}
+  }
+  const options = (ms=30000) => {
+    active();
+    if(draining.size)throw Error('DEVICE_BUSY · 上次驱动调用尚未结束，请等待后核实现场');
+    if(closing)throw Error('DEVICE_CLOSED · 设备会话已关闭');
+    return requestOptions(Math.ceil(ms));
+  };
   const target = {platform,app,...(ios ? {udid:serial} : {serial,activity})};
-  const session = 'testlab-'+crypto.randomUUID();
+  const sessionId=crypto.randomUUID();
+  const session = 'testlab-'+sessionId;
+  // Only the paired device transport may survive between calls. The adapter
+  // must rebind the foreground app and page for each new operation.
+  const iosPageLease=ios?{}:undefined;
   const sink=globalThis[Symbol.for('testlab.mobile.evidence')];
-  let client, device, closing, unregister;
+  let client, device, closing, unregister, navigating=false;
+  // The audit stream is independent of screenshots, user text, step names,
+  // privacy scopes and the bounded diagnostic log. No refs or data values.
+  let auditSequence=0,auditFailed=false,sending=false;
+  const permit=process.env.TESTLAB_ACTION_PERMIT;
+  function audit(kind,phase='done'){
+    if(!sink?.auditDevice)return;
+    try{
+      sink.auditDevice({session:sessionId,seq:++auditSequence,kind,phase});
+    }catch{
+      auditFailed=true;
+      throw Object.assign(Error('DEVICE_AUDIT · 未能记录设备操作'),{code:'DEVICE_AUDIT'});
+    }
+  }
+  function active(){
+    if(auditFailed)throw Object.assign(Error('DEVICE_AUDIT · 设备操作记录不完整'),{code:'DEVICE_AUDIT'});
+    const recorder=sink??globalThis[Symbol.for('testlab.mobile.evidence')];
+    try{
+      // A device can be created by a setup hook outside the lab fixture.
+      recorder?.assertActive?.();
+      if(permit&&!existsSync(permit)||writeConnections.get(device)?.destroyed)throw Error();
+    }catch{
+      throw Object.assign(Error('DEVICE_STOPPED · 本次运行已停止'),{code:'DEVICE_STOPPED',targetDispatch:'not-started'});
+    }
+  }
+  // In strict runs a stale accessibility ref cannot prove which element
+  // would receive a press. A normal scroll window may contain offscreen
+  // rows, but unknown omissions, a foreign window or duplicate refs cannot.
+  function requireActionFrame(tree,target){
+    if(!sink?.auditDevice)return;
+    const ref=n=>typeof n.ref==='string'?n.ref.replace(/^@/,''):'';
+    const ids=[tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
+      tree.androidSnapshot?.foregroundWindowPackage,target.packageName,target.bundleId];
+    const reasons=tree.visibility?.reasons;
+    const unsafePartial=tree.visibility?.partial&&!scrollOnlyVisibility(reasons);
+    if((!permissionPrompt(tree)&&ids.some(id=>id&&id!==app))||unsafePartial||
+        !ref(target)||tree.nodes.filter(n=>ref(n)===ref(target)).length!==1||
+        (!target.rect&&target.hittable!==true)){
+      throw Object.assign(Error('LOCATOR_UNKNOWN · 无法确认当前应用与唯一可交互目标'),
+        {code:'LOCATOR_UNKNOWN',targetDispatch:'not-started'});
+    }
+  }
+  async function issue(kind,send,web=false){
+    active();
+    if(sending||draining.size||closing)throw Error('DEVICE_BUSY · 设备操作仍在进行或会话已关闭');
+    sending=true;
+    try{
+      audit(kind,'start');
+      let reply,started=false;
+      try{
+        // Stop can be committed while the intent is written. Gate the actual
+        // SDK call again with no asynchronous hop after this check.
+        active();
+        started=true;
+        reply=await send();
+      }catch(error){
+        audit(kind,!started||error?.details?.dispatched==='no'?'blocked':'unknown');
+        throw error;
+      }
+      audit(kind,web&&reply?.status!=='sent'?'unknown':'done');
+      return reply;
+    }finally{sending=false;}
+  }
+  // Even a crash followed by automatic relaunch can hide a stale view.
+  // Probe only the service-bound app, never an injected SDK or local mock.
+  async function processIdentity(){
+    if(ios||!sink?.auditDevice||!shared||!runId||expected!==app||serial!==assigned)return;
+    try{
+      const {androidProcess}=await import('./webview-android.mjs');
+      active();
+      return await androidProcess(serial,app);
+    }catch{return;}
+  }
+  let initialProcess;
+  const pending=new Set();
+  let exclusiveOperation=false,previousTap,sequence=0;
+  const track=(call,exclusive=false,key)=>async(...args)=>{
+    if(closing)throw Error('DEVICE_CLOSED · 设备会话已关闭');
+    if(navigating)throw Error('DEVICE_BUSY · 正在核实导航前提');
+    if(exclusiveOperation||(exclusive&&pending.size))throw Error('DEVICE_BUSY · 设备正在读取或操作');
+    if(exclusive)exclusiveOperation=true;
+    // Associate only adjacent, sequential actions. Intervening calls invalidate
+    // the comparison. Don't retain text, selectors, device refs or screenshots.
+    const origin=pending.size?undefined:previousTap;
+    previousTap=undefined;
+    sequence++;
+    const run=()=>key==='waitPage'||key==='waitUntil'?call(args[0],args[1],origin):call(...args);
+    const meter=ios?undefined:readMeter();
+    const work=Promise.resolve().then(()=>meter?androidReads.run(meter,run):run());
+    pending.add(work);
+    try {return await work;}
+    catch(error){
+      const timing=readTiming(meter);
+      if(timing&&error instanceof Error&&Object.isExtensible(error)&&!error.readTiming&&
+          (internalTimeouts.has(error)||readCancellations.has(error)||error.code==='ACTION_UNCERTAIN'||
+            error.code==='ACTION_BLOCKED'||typeof error.code==='string'&&error.code.startsWith('LOCATOR_'))){
+        error.readTiming=timing;
+        error.message+=' · '+timingText(timing);
+      }
+      // Waits that end in LOCATOR_MISSING or a tap precondition never reach
+      // poll's timeout hook. Any failed read or uncertain action may be the
+      // first sign of a mid-run outage, so probe here as a backstop.
+      if(!ios&&error&&!error.networkProbed&&(internalTimeouts.has(error)||readCancellations.has(error)||
+          typeof error.code==='string'&&error.code.startsWith('LOCATOR_')))await checkNetworkOnTimeout();
+      throw error;
+    }finally{pending.delete(work);if(exclusive)exclusiveOperation=false;}
+  };
   function close() {
     return closing ||= (async () => {
       unregister?.();
+      if(device)navigators.delete(device);
       if(device)targets.delete(device);
+      while(pending.size)await Promise.allSettled(pending);
+      const lastProcess=initialProcess&&await processIdentity();
+      await checkNetwork('close');
       try {
-        await client?.sessions.close(options(10000));
+        try {await iosPageLease?.close?.();}
+        finally {await client?.sessions.close(requestOptions(10000));}
       } finally {
         await runtime?.stop();
       }
+      release();
+      audit(!lastProcess?'processUnknown':lastProcess===initialProcess?'processStable':'processChanged');
+      audit('closed');
     })();
   }
-  let firstSnapshot=false;
+  let firstSnapshot=false,terminated=false,attached=false,owned=false,networkState;
+  // agent-device ends the app it opened when its session closes. On Android,
+  // bring the app forward like the launcher and attach without ownership,
+  // so a finished run or preflight leaves the app where the next one starts.
+  // Explicit restarts and custom activities keep the driver-owned launch.
+  async function attachAndroid(){
+    const shell=await probes();
+    if(!shell||activity)return;
+    active();
+    const front=await shell.androidForeground(serial,app);
+    if(front===undefined)return;
+    active();
+    if(!front&&!await shell.androidBringToFront(serial,app,{timeoutMs:20000}))return;
+    if(!attached){
+      await client.apps.open({platform,serial,...options(60000),snapshot:false});
+      attached=true;
+    }
+    return {attached:true,resumed:!front};
+  }
+  async function checkNetwork(phase){
+    try{
+      const shell=await probes();
+      if(!shell)return;
+      active();
+      networkState=await shell.androidNetwork(serial);
+      if(networkState==='offline')await sink?.deviceNetwork?.('offline',phase);
+    }catch{networkState=undefined;}
+    return networkState;
+  }
+  // A device can lose its network mid-run. A wait that then times out must
+  // not be reported as a logout, an empty list or a product defect. Probe at
+  // most once per few seconds, only after a wait already failed, and never
+  // let the probe replace the original error.
+  let lastNetworkProbe;
+  async function checkNetworkOnTimeout(){
+    if(lastNetworkProbe!==undefined&&performance.now()-lastNetworkProbe<3000)return;
+    lastNetworkProbe=performance.now();
+    try{await checkNetwork('check');}catch{}
+  }
   async function open(restart) {
-    const result=await client.apps.open({...target,...options(170000),snapshot:false,relaunch:restart});
+    const restarted=restart||terminated;
+    const result=await issue(restarted?'restart':'launch',async()=>{
+      if(!restarted&&!owned){
+        try{
+          const done=await attachAndroid();
+          if(done)return done;
+        }catch(error){
+          if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
+        }
+      }
+      owned=true;
+      return client.apps.open({...target,...options(170000),snapshot:false,relaunch:restart});
+    });
     firstSnapshot=ios;
+    terminated=false;
+    if(restarted)await sink?.restart?.();
     return result;
   }
   const launch = () => open(relaunch);
-  async function snapshot(ms=90000) {
+  async function snapshot(ms=90000,waiting=false) {
     const request=options(ms);
+    if(!ios){
+      const meter=androidReads.getStore();
+      const end=performance.now()+ms;
+      // One settled cancellation or explicit helper timeout may warrant a
+      // fresh read. Never replay a gesture or race an SDK ignoring cancellation.
+      for(;;){
+        const canRetry=waiting&&meter&&!meter.retry&&ms>=12000;
+        const soft=canRetry?AbortSignal.timeout(Math.min(10000,Math.floor(ms*0.6))):undefined;
+        const signal=soft?AbortSignal.any([request.signal,soft]):request.signal;
+        const start=performance.now();
+        if(meter)meter.requests++;
+        let work;
+        try{
+          active();
+          work=Promise.resolve(client.capture.snapshot({...request,signal}));
+          const result=await bounded(work,request.signal);
+          if(meter){
+            meter.frames++;
+            const meta=result?.androidSnapshot;
+            // agent-device 0.22.4 reports helper elapsed time on some frames.
+            // The remainder includes transport and driver work, not just ADB.
+            if(meta?.backend==='android-helper'){
+              if(Number.isFinite(meta.elapsedMs)&&meta.elapsedMs>=0&&meta.elapsedMs<=120000){
+                meter.helperSamples=(meter.helperSamples??0)+1;
+                meter.helperMs=(meter.helperMs??0)+meta.elapsedMs;
+              }
+              const phase=meta.presentationFailure?.phase;
+              if(['deadline','complexity','regular-invariant'].includes(phase))meter.presentationFailure=phase;
+            }
+          }
+          return result;
+        }catch(error){
+          if(request.signal.aborted){
+            if(meter&&draining.has(work))meter.pendingRequestMs=performance.now()-start;
+            throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});
+          }
+          const failure=androidTimeout(error);
+          const cancelled=requestCancelled(error)||error?.name==='AbortError'||error?.code==='ABORT_ERR';
+          const local=soft?.aborted&&signal.reason===soft.reason&&
+            (error===soft.reason||cancelled&&error?.cause===soft.reason);
+          if(canRetry&&(failure||local)&&end-performance.now()>=2000&&!closing&&!draining.size){
+            meter.retry=failure??'cancelled';
+            audit('retry');
+            continue;
+          }
+          if(!failure&&(cancelled||local)){
+            if(meter)meter.failure='cancelled';
+            throw cancelledRead();
+          }
+          if(!failure)throw error;
+          if(meter)meter.failure=failure;
+          // Do not forward device names, command lines or diagnostic paths.
+          const timeout=waitTimeout('读取设备页面超时');
+          timeout.message='Android snapshot helper failed: '+failure+' timed out';
+          throw Object.assign(timeout,{phase:failure});
+        }finally{
+          if(meter){
+            const elapsed=performance.now()-start;
+            meter.requestMs+=elapsed;
+            meter.longestMs=Math.max(meter.longestMs,elapsed);
+          }
+        }
+      }
+    }
     // XCTest can briefly lose the viewport during navigation or relaunch.
     // Retry only the read, within the original deadline. Never replay a gesture.
     for(let attempt=0;;attempt++) {
       try {
-        const result=await client.capture.snapshot(request);
+        active();
+        if(attempt)audit('retry');
+        const result=await bounded(Promise.resolve(client.capture.snapshot(request)),request.signal);
         firstSnapshot=false;
         return result;
       } catch (error) {
-        if(request.signal.aborted)throw Error('WAIT_TIMEOUT · 读取设备页面超时',{cause:error});
-        if(!ios || attempt>=4 || !error?.message?.includes('regular iOS snapshot presentation requires a valid viewport'))throw error;
+        if(request.signal.aborted)throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});
+        if(attempt>=4 || !error?.message?.includes('regular iOS snapshot presentation requires a valid viewport'))throw error;
         try {await delay(250*2**attempt,undefined,{signal:request.signal});}
-        catch {throw Error('WAIT_TIMEOUT · 读取设备页面超时',{cause:error});}
+        catch {throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});}
       }
+    }
+  }
+  // Never classify a failed dialog, scroll or back command as a snapshot
+  // cancellation just because it was invoked while locating a target.
+  async function gesture(label,send){
+    try{return await send();}
+    catch(error){
+      if(!ios&&requestCancelled(error))throw cancelledGesture(error,label);
+      throw error;
     }
   }
   // Opt in to automatic dismissal. [] means "stop on any dialog". Raw
@@ -389,37 +1121,75 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
   async function page(policy=dialogs,deadline=Infinity) {
     const seen=new Set();
     for (;;) {
-      const tree=await snapshot(Math.max(1,Math.min(90000,deadline-Date.now())));
-      if(Date.now()>=deadline)throw Error('WAIT_TIMEOUT · 等待页面超时');
-      if (policy===undefined) return tree;
-      let target=dialogTarget(tree,policy,app);
+      if(performance.now()>=deadline)throw waitTimeout('等待页面超时');
+      const tree=await snapshot(Math.max(1,Math.min(90000,deadline-performance.now())),Number.isFinite(deadline));
+      if(performance.now()>=deadline)throw observationError(Object.assign(waitTimeout('读取设备页面超时'),{phase:'snapshot'}),nativeObservation(tree));
+      if (policy===undefined||policy===null) return tree;
+      let target=dialogTarget(tree,policy,app,ios);
       if (!target) return tree;
-      if (seen.has(target.rule) || seen.size>=3) throw Error('DIALOG_BLOCKED · 弹窗未消失或连续弹窗过多');
-      if(allScreens&&sink?.dialog) {
-        await sink.dialog();
+      if (seen.has(target.rule) || seen.size>=3) throw dialogBlocked('弹窗未消失或连续弹窗过多');
+      if(target.settling||allScreens&&sink?.dialog) {
+        if(target.settling)await delay(Math.max(0,Math.min(300,deadline-performance.now())));
+        if(allScreens&&sink?.dialog)await sink.dialog();
         // The image may take time. Discard the old ref and revalidate the exact rule.
-        if(Date.now()>=deadline)throw Error('WAIT_TIMEOUT · 等待页面超时');
-        const current=await snapshot(Math.max(1,Math.min(90000,deadline-Date.now())));
+        if(performance.now()>=deadline)throw waitTimeout('等待页面超时');
+        const current=await snapshot(Math.max(1,Math.min(target.settling?5000:90000,deadline-performance.now())));
         const fresh=dialogTarget(current,policy,app);
         if(!fresh)return current;
-        if(fresh.rule!==target.rule||Date.now()>=deadline)throw Error('DIALOG_BLOCKED · 弹窗状态已变化');
+        if(fresh.rule!==target.rule||performance.now()>=deadline)throw dialogBlocked('弹窗状态已变化');
         target=fresh;
       }
       seen.add(target.rule);
-      await client.interactions.press({ref:target.ref,...options(Math.max(1,Math.min(30000,deadline-Date.now())))});
-      await delay(Math.max(0,Math.min(300,deadline-Date.now())));
+      const request=options(Math.max(1,Math.min(30000,deadline-performance.now())));
+      await gesture('弹窗操作',()=>issue('dialog',()=>client.interactions.press({ref:target.ref,...request})));
+      await delay(Math.max(0,Math.min(300,deadline-performance.now())));
     }
+  }
+  async function confirmBackTarget(locator){
+    const end=performance.now()+5000;
+    let previous;
+    for(let i=0;i<2;i++){
+      await delay(300);
+      let tree;
+      try{tree=await page([],end);}catch{return false;}
+      if(tree.locked||tree.foreground===false||tree.visibility?.partial||
+         [tree.appId,tree.bundleId,tree.attachedAppBundleId,tree.appBundleId].some(id=>id&&id!==app))return false;
+      const {status,node,matchedBy}=measureTree(()=>match(tree,locator));
+      if(status!=='ready'||matchedBy==='word-separators'||node.packageName&&node.packageName!==app)return false;
+      const key=JSON.stringify([fields(node),node.type,geometry(node.rect),node.selected,node.checked]);
+      if(i&&previous!==key)return false;
+      previous=key;
+    }
+    return performance.now()<end;
   }
   async function returnTo(locator,{back=0,navigate,restart=false}={}) {
     if (!Number.isInteger(back) || back<0 || back>5) throw Error('返回次数必须是 0 到 5');
     const reached=async()=>{
-      const result=match(await page(dialogs??[]),locator);
-      if(['ambiguous','covered'].includes(result.status)||result.tree.truncated)throw blockedError(result.status);
-      return !!result.node;
+      const tree=await page(dialogs??[]);
+      const result=measureTree(()=>match(tree,locator));
+      if(['ambiguous','covered'].includes(result.status)||
+        result.status==='unknown'&&(result.opted||result.observation.state!=='empty'||sink?.auditDevice))
+        throw blockedError(result.status,result.observation);
+      return result.status==='ready'||result.status==='disabled';
     };
     if (await reached()) return 'current';
     for (let i=0;i<back;i++) {
-      await client.command.back(options());
+      const request=options(),started=performance.now();
+      try {await issue('back',()=>client.command.back(request));}
+      catch(error){
+        if(ios||!requestCancelled(error))throw error;
+        const failure=cancelledGesture(error,'返回');
+        // Only our own expired request can be reconciled. Never follow an
+        // uncertain back with another action, even a configured dialog press.
+        if(failure.effect==='unverified'&&request.signal.aborted&&error.cause===request.signal.reason){
+          if(await confirmBackTarget(locator)){
+            await sink?.note?.('返回回执超时 · 两次回读已确认到达目标',Math.round(performance.now()-started),false,'back');
+            return 'back';
+          }
+          failure.message+=' · 未能稳定核实返回目标，已停止导航';
+        }
+        throw failure;
+      }
       await delay(400);
       if (await reached()) return 'back';
     }
@@ -434,14 +1204,46 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
     }
     throw Error('NAVIGATION_BLOCKED · 未到达目标页面，未重启应用');
   }
-  async function poll(observe,{timeoutMs=firstSnapshot?45000:15000,intervalMs=250,stableMs=0}={}) {
-    const end=Date.now()+limit(timeoutMs,1,120000);
+  const deadline=({timeoutMs=firstSnapshot?45000:15000}={})=>performance.now()+limit(timeoutMs,1,120000);
+  async function poll(observe,timing={},end=deadline(timing)) {
+    const {timeoutMs=firstSnapshot?45000:15000,intervalMs=250,stableMs=0}=timing;
     limit(intervalMs,10,10000);
     limit(stableMs,0,timeoutMs);
-    let previous,since,last;
+    let previous,since,last,completed=0,matched=0,started,scrollOnly=0;
+    // A late read can consume the tail of a wait after many successful
+    // captures. Only count finished observations, never serialize page data.
+    const timedOut=async error=>{
+      if((error?.code!=='WAIT_TIMEOUT'&&!readCancellations.has(error))||error.waitProgress)return error;
+      if(!ios){await checkNetworkOnTimeout();error.networkProbed=true;}
+      if(!error.observation&&last?.observation)observationError(error,last.observation);
+      const state=!completed?'none':last.ok?'stabilizing':
+        last.observation?.state!=='stable'&&last.observation?.state||last.status||'unmet';
+      const reason={none:'尚无完整观察',stabilizing:'命中后尚未满足稳定时长',loading:'页面加载中',
+        unsettled:'页面未稳定',incomplete:'快照不完整',empty:'快照为空',missing:'未找到目标',
+        covered:'目标被遮挡',disabled:'目标不可用',unknown:'无法判断目标',unmet:'条件未满足'};
+      const blocker=state==='covered'&&last.observation?.reason;
+      if(blocker&&Object.hasOwn(blockReasons,blocker))reason.covered=blockReasons[blocker];
+      error.waitProgress={completed,matched,last:state,...(blocker&&{blocker}),...(scrollOnly&&{scrollOnly})};
+      if(error.phase==='snapshot'&&started!==undefined&&!readCancellations.has(error)){
+        error.waitProgress.pendingMs=Math.max(0,Math.round(performance.now()-started));
+        error.message+=' · 第 '+(completed+1)+' 次观察耗时 '+error.waitProgress.pendingMs+' ms 未完成';
+      }
+      error.message+=' · 已完成 '+completed+' 次观察，命中 '+matched+' 次，'+
+        (completed?'上次':'')+(reason[state]??reason.unmet);
+      if(!completed&&error.phase==='snapshot'&&!readCancellations.has(error))error.message+=' · 首次读屏未完成，先确认驱动已空闲，再只读核对前台与页面';
+      else if(completed&&!matched&&state==='unmet')error.message+=' · 已读到页面，先查实际分支和等待条件，勿原样重等';
+      if(scrollOnly&&state==='unmet'&&!matched)
+        error.message+=' · '+scrollOnly+' 帧仅有屏外内容标记，检查是否误把可滚动页面整页排除';
+      return error;
+    };
     do {
-      last=await observe(end);
-      const now=Date.now();
+      started=performance.now();
+      try{last=await observe(end);}
+      catch(error){throw await timedOut(error);}
+      completed++;
+      if(last.scrollOnly)scrollOnly++;
+      if(last.ok)matched++;
+      const now=performance.now();
       if(last.ok && now<=end){
         if(previous!==last.key || since===undefined)since=now;
         if(now-since>=stableMs)return last.value;
@@ -449,43 +1251,109 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
       } else since=undefined;
       if(now>=end)break;
       const remaining=last.ok && since!==undefined ? stableMs-(now-since) : intervalMs;
-      await delay(Math.min(end-now,intervalMs,remaining));
-    }while(Date.now()<end);
-    if(last?.status && last.status!=='ready')throw blockedError(last.status);
-    throw Error('WAIT_TIMEOUT · 目标状态未稳定');
+      // Timers round down fractional milliseconds. Never start another
+      // capture when the next scheduled sample is already out of budget.
+      // Only slow default polling on repeated, stable page misses. Preserve
+      // explicit sampling contracts and poll normally near the deadline.
+      const pause=last.sameFrames>=4&&timing.intervalMs===undefined&&timeoutMs>=5000&&end-now>2000?
+        Math.min(1500,250*(last.sameFrames-1),end-now-1000):Math.min(intervalMs,remaining);
+      const meter=androidReads.getStore();
+      const start=performance.now();
+      await delay(Math.ceil(Math.min(end-now,pause)));
+      if(meter)meter.intervalMs+=performance.now()-start;
+      if(pause>=end-now)break;
+    }while(performance.now()<end);
+    if(!ios){await checkNetworkOnTimeout();if(last)last.networkProbed=true;}
+    if(last?.status && last.status!=='ready'){const failure=blockedError(last.status,last.observation);failure.networkProbed=true;throw failure;}
+    throw await timedOut(waitTimeout('目标状态未稳定'));
   }
-  function locate(locator, wait=true, enabled=false, timing) {
+  function locate(locator, wait=true, enabled=false, timing,end) {
     return poll(async end=>{
-      const found=match(await page(dialogs,end),locator);
+      const tree=await page(dialogs,end);
+      const found=measureTree(()=>match(tree,locator));
       const {node,status}=found;
+      if(found.observation.reason==='uncertain-button-bounds'&&(wait||!enabled))
+        throw blockedError(status,found.observation);
       if(status==='ambiguous' || (enabled && status==='covered')){
-        if(wait)throw blockedError(status);
+        if(wait)throw blockedError(status,found.observation);
       }
       const ok=status==='ready'||(!enabled&&status==='disabled');
       // Compare stable properties, never device refs from another capture.
-      const key=node&&JSON.stringify([fields(node),node.rect,node.selected,node.checked,status]);
-      return {ok:ok||!wait,key,status,value:ok?found:undefined};
-    },timing);
+      const key=node&&JSON.stringify([fields(node),geometry(node.rect),node.selected,node.checked,status]);
+      return {ok:ok||!wait,key,status,observation:found.observation,value:ok?found:undefined};
+    },timing,end);
   }
-  const waitPage=(check,{stopWhen,...timing}={})=>poll(async end=>{
-    const tree=await page(dialogs,end);
-    const ready=!tree.truncated&&tree.nodes.length&&!['unsettled','loading'].includes(tree.postGestureOutcome);
-    if(!ready)return {ok:false};
-    let timer;
-    try {
-      const timeout=new Promise((_,reject)=>{
-        timer=setTimeout(()=>reject(Error('WAIT_TIMEOUT · 等待状态超时')),Math.max(1,end-Date.now()));
-      });
-      const inspect=async()=>{
-        if(stopWhen?.(tree)===true)throw Error('WAIT_BLOCKED · 页面已进入指定的终止状态');
-        return await check(tree)===true;
-      };
-      const ok=await Promise.race([inspect(),timeout]);
-      return {ok,value:tree};
-    } finally {clearTimeout(timer);}
-  },timing);
-  async function waitUntil(check,timing) {
-    await waitPage(check,timing);
+  async function waitPage(check,{stopWhen,...timing}={},until,observeOnly=false,origin){
+    let compared,previousScene,route,sameFrames=0,reported=false;
+    const sample=async phase=>{
+      try {await sink?.waitSample?.({phase,route,frames:sameFrames});}catch{/* advisory only */}
+    };
+    const observe=async end=>{
+      const tree=await page(observeOnly?null:dialogs,end);
+      if(origin)compared=tree;
+      const observation=measureTree(()=>nativeObservation(tree));
+      if(tree.locked||tree.foreground===false)throw blockedError('covered',{...observation,reason:'frame'});
+      if(observation.state!=='stable'){
+        sameFrames=0;
+        return {ok:false,observation};
+      }
+      const meter=androidReads.getStore();
+      const start=performance.now();
+      let timer;
+      try {
+        const timeout=new Promise((_,reject)=>{
+          timer=setTimeout(()=>reject(Object.assign(waitTimeout('等待状态超时'),{phase:'condition'})),Math.max(1,end-performance.now()));
+        });
+        const inspect=async()=>{
+          if(stopWhen?.(tree)===true)throw Error('WAIT_BLOCKED · 页面已进入指定的终止状态');
+          return await check(tree)===true;
+        };
+        const ok=await Promise.race([inspect(),timeout]);
+        if(ok){
+          sameFrames=0;
+          return {ok,value:tree,observation};
+        }
+        // Compare only completed negative observations. A static native tree
+        // does not prove that pixels, network data, or a WebView are static.
+        const scrollOnly=tree.visibility?.partial===true&&canInspectViewport(tree);
+        const kind=tree.nodes.some(isAlert)||permissionPrompt(tree)?'dialog':
+          tree.visibility?.partial&&!scrollOnly?'partial':observation.webViews?'webview':
+          scrollOnly?'viewport':'native';
+        const current=scene(tree);
+        sameFrames=!current?0:current===previousScene&&route===kind?sameFrames+1:1;
+        previousScene=current;
+        route=kind;
+        if(sameFrames===4&&!reported){
+          reported=true;
+          await sample('sampling');
+        }
+        return {ok,value:tree,observation,scrollOnly,sameFrames};
+      } finally {
+        clearTimeout(timer);
+        if(meter)meter.conditionMs+=performance.now()-start;
+      }
+    };
+    try{return await poll(observe,timing,until);}
+    catch(error){
+      if(internalTimeouts.has(error)&&sameFrames>=4&&error.waitProgress&&error.phase!=='condition'){
+        Object.assign(error.waitProgress,{sameFrames,route});
+        error.message+=' · 末段连续 '+sameFrames+' 帧原生画面一致，核对 '+route;
+        await sample('timeout');
+      }
+      if(error?.code==='WAIT_TIMEOUT'&&origin&&compared){
+        const current=scene(compared);
+        if(current){
+          error.message+=' · 点击前后原生画面'+(current===origin.revision?'一致':'有变化');
+          if(origin.site&&compared.nodes.some(n=>tapSite(n)===origin.site&&!blocked(compared,n)))
+            error.message+=' · 原位置仍可见同名同类控件';
+          if(origin.parent)error.message+=' · 点击目标标为不可点击，上层有可点击控件';
+        }
+      }
+      throw error;
+    }
+  }
+  async function waitUntil(check,timing,origin) {
+    await waitPage(check,timing,undefined,false,origin);
     return true;
   }
   // The caller explicitly identifies both the destination and safe origins.
@@ -493,34 +1361,45 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
   async function ensurePage(check,{from,navigate,...timing}={}) {
     if(!navigate)return waitPage(check,timing);
     if(typeof from!=='function'||typeof navigate!=='function')throw Error('PAGE_ROUTE · 需要出发页面条件和导航方法');
+    const until=deadline(timing);
     let destination=false;
     const tree=await waitPage(t=>{
       destination=check(t);
       const origin=destination===false?from(t):false;
       if(typeof destination!=='boolean'||typeof origin!=='boolean')throw Error('PAGE_ROUTE · 页面条件应同步返回布尔值');
       return destination||origin;
-    },timing);
+    },timing,until);
     if(destination)return tree;
     await navigate(tree);
-    return waitPage(check,timing);
+    return waitPage(check,timing,until);
   }
   async function scrollTo(locator,{direction='down',maxScrolls=5,...timing}={}) {
     if(!['up','down','left','right'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
     limit(maxScrolls,0,30);
-    let passes=0,previous;
+    let passes=0;
+    const seen=new Set();
     return poll(async end=>{
       const tree=await page(dialogs??[],end);
-      const {status,node}=match(tree,locator);
-      if(status==='ambiguous'||status==='covered')throw blockedError(status);
-      if(status==='ready'||status==='disabled')return {ok:true,key:JSON.stringify([fields(node),node.rect]),value:node};
-      if(status==='unknown')return {ok:false,status};
-      if(passes>=maxScrolls)throw blockedError(status);
-      const key=JSON.stringify(tree.nodes.filter(visible).map(n=>[fields(n),n.rect]));
-      if(key===previous||tree.postGestureOutcome==='no-effect')throw Error('SCROLL_STOPPED · 页面没有变化');
-      previous=key;
+      const {status,node,observation}=measureTree(()=>match(tree,locator));
+      if(status==='ambiguous'||status==='covered'||observation.reason==='uncertain-button-bounds')throw blockedError(status,observation);
+      if(status==='ready'||status==='disabled')return {ok:true,key:JSON.stringify([fields(node),geometry(node.rect)]),value:node};
+      if(status==='unknown')return {ok:false,status,observation};
+      if(passes>=maxScrolls)throw blockedError(status,observation);
+      const key=JSON.stringify(tree.nodes.filter(visible).map(n=>[fields(n),geometry(n.rect)]));
+      if(seen.has(key)||tree.postGestureOutcome==='no-effect')throw Error('SCROLL_STOPPED · 页面没有变化或已回到原位置');
+      seen.add(key);
       passes++;
-      await client.interactions.scroll({direction,...options(Math.max(1,end-Date.now()))});
-      return {ok:false,status};
+      const remaining=end-performance.now();
+      if(remaining<=0)throw observationError(waitTimeout('滚动前核验超时'),observation);
+      const request=options(remaining);
+      try{
+        await gesture('滚动',()=>issue('scroll',()=>bounded(Promise.resolve(client.interactions.scroll({direction,...request})),request.signal)));
+      }catch(error){
+        if(!request.signal.aborted||error?.phase==='gesture')throw error;
+        throw Object.assign(Error('ACTION_UNCERTAIN · 滚动结果未确认，请先核对页面'),
+          {code:'ACTION_UNCERTAIN',phase:'gesture',effect:'unverified'});
+      }
+      return {ok:false,status,observation};
     },timing);
   }
   async function screenshot(ms=30000) {
@@ -545,23 +1424,211 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
     } catch {throw Error('FALLBACK_INCONCLUSIVE · 辅助读取未取得可验证的状态');}
     finally{image?.fill(0);}
   }
-  async function act(action, locator, text, wait=true) {
+  const allowNetwork=()=>process.env.TESTLAB_SKIP_CAPTURE!=='1'&&!sink?.hidden?.()&&!sink?.blocked?.();
+  async function hybrid(request){
+    const started=Date.now();
+    try{
+      const result=await runHybrid(request,{
+        app,platform,serial,projectDir,iosPageLease,allowNetwork,active,
+        webDispatch:(action,send)=>issue(action,send,true),
+        match(tree,locator){
+          const found=measureTree(()=>match(tree,locator));
+          // An inaccessible exact candidate is not proof of absence. Do not
+          // route around a hidden native control by invoking a web handler.
+          if(found.status==='missing'){
+            const candidates=(Array.isArray(locator)?locator:[locator]).map(selector);
+            if(tree.nodes.some(n=>!n.systemBar&&!visible(n)&&candidates.some(accepts=>accepts(n))))
+              return {...found,status:'hidden'};
+          }
+          return found;
+        },
+        snapshot:(end,signal)=>bounded(page(null,end),signal),
+        valid:tree=>webViewAppMatches(tree,app)&&nativeObservation(tree).state==='stable'&&
+          tree.foreground!==false&&!tree.locked&&!tree.visibility?.partial&&!permissionPrompt(tree)&&!tree.nodes.some(isAlert),
+        region:tree=>visualTarget(tree,app,()=>true),
+        async send({node,tree,segment},action,text,end,signal){
+          const target=ios&&!segment&&action==='tap'?buttonTitle(tree,node)??node:node;
+          requireActionFrame(tree,target);
+          const opts=options(Math.max(1,end-performance.now()));
+          const request={...opts,ref:'@'+target.ref.replace(/^@/,''),signal:AbortSignal.any([opts.signal,signal])};
+          request.signal.throwIfAborted();
+          await issue(action,()=>bounded(Promise.resolve(action==='tap'?client.interactions.press(request):
+            client.interactions.fill({...request,text,textStdin:true})),request.signal));
+          return {status:'sent'};
+        },
+      });
+      if(result.channel==='web')await sink?.webTarget?.(result,Date.now()-started);
+      else await sink?.note?.('混合页面 '+result.channel+' '+result.status,Date.now()-started,false);
+      return result;
+    }catch(error){
+      if(error?.diagnostic)await sink?.webTarget?.(error.diagnostic,Date.now()-started);
+      else await sink?.note?.('混合页面核验',Date.now()-started,true);
+      throw error;
+    }
+  }
+  async function sampleWebView({samePage,timeoutMs=15000}={}) {
+    if(typeof samePage!=='function')throw Error('INVALID_OBSERVATION · 需要核实当前页面');
+    const end=deadline({timeoutMs});
+    const frames=[];
+    const allowed=()=>allScreens&&!sink?.blocked?.();
+    const finish=async state=>{
+      if(state)frames.push({at:performance.now(),state});
+      const summary=summarizeFrames(frames);
+      await sink?.webView?.(summary);
+      return summary;
+    };
+    if(!allowed())return finish('unavailable');
+    let revision,signal;
+    const read=async()=>visualTarget(await page(null,end),app,samePage);
+    try{
+      for(let i=0;i<2;i++){
+        if(i){
+          if(end-performance.now()<=500)return finish('timeout');
+          await delay(500);
+        }
+        const target=await read();
+        if(target.gap)return finish(target.gap);
+        if(!target.revision||(i&&target.revision!==revision))return finish('unbound');
+        revision=target.revision;
+        if(!allowed())return finish('unavailable');
+        const ms=end-performance.now();
+        if(ms<=0)return finish('timeout');
+        signal=options(ms).signal;
+        const sample=async()=>{
+          const bytes=await screenshot(ms);
+          try{
+            const at=performance.now();
+            if(signal.aborted||bytes.length<24||
+              Math.abs(bytes.readUInt32BE(16)-target.aspect*bytes.readUInt32BE(20))>0.01)return {at,state:'unknown'};
+            return {at,state:await sampleRegion(bytes,target.region)};
+          }finally{bytes.fill(0);}
+        };
+        const frame=await bounded(sample(),signal);
+        const after=await read();
+        if(performance.now()>=end)return finish('timeout');
+        if(!allowed())return finish('unavailable');
+        if(after.gap)return finish(after.gap);
+        if(after.revision!==revision)return finish('unbound');
+        frames.push(frame);
+        if(frame.state!=='white')break;
+      }
+      return finish();
+    }catch(error){
+      return finish(signal?.aborted||performance.now()>=end||error?.code==='WAIT_TIMEOUT'?'timeout':'unavailable');
+    }
+  }
+  async function observeWebView(request) {
+    const expected={...request,app,includeNetwork:request?.includeNetwork===true&&allowNetwork()};
+    const {samePage,startedAt,timeoutMs,blankLimitMs,region}=expected;
+    const end=deadline({timeoutMs});
+    if(!webIdentity.every(key=>webKey(expected[key]))||typeof samePage!=='function'||
+      !Number.isFinite(startedAt)||startedAt<0||startedAt>performance.now()||
+      (region!==undefined&&!webKey(region))||
+      (blankLimitMs!==undefined&&(!region||!Number.isSafeInteger(blankLimitMs)||blankLimitMs<=0)))
+      throw Error('INVALID_OBSERVATION · 请核实页面、上下文、步骤和时间范围');
+    let native,signal;
+    const check=async()=>{
+      // Do not use the project's auto-dismiss policy during an observation.
+      const tree=await page(null,end);
+      native=nativeObservation(tree);
+      const view=tree.nodes.find(isWebView);
+      if(native.state!=='stable'||tree.visibility?.partial||native.webViews!==1||
+        [tree.appId,tree.bundleId,view.bundleId,view.packageName].some(id=>id&&id!==app)||
+        tree.nodes.some(isAlert)||permissionPrompt(tree)||blocked(tree,view)||
+        samePage(tree)!==true)return;
+      return scene(tree);
+    };
+    try{
+      const revision=await check();
+      if(!revision)return {native,status:'unbound'};
+      if(typeof fallback?.observeWebView!=='function')return {native,status:'unavailable'};
+      const allowRender=!!region&&!!screenshots&&!sink?.blocked?.();
+      const from=performance.now();
+      if(from>=end)return {native,status:'timeout'};
+      signal=options(end-from).signal;
+      const sample=await bounded(Promise.resolve(fallback.observeWebView({
+        platform,app,signal,allowRender,includeNetwork:expected.includeNetwork===true,
+        step:expected.step,startedAt,
+      })),signal);
+      // Reduce immediately, before a subsequent async read can mutate the sample.
+      const facts=webFacts(sample,expected,from,performance.now(),allowRender&&!sink?.blocked?.());
+      if(await check()!==revision)return {native,status:'changed'};
+      if(performance.now()>=end)return {native,status:'timeout'};
+      return {native,...facts};
+    } catch(error){
+      return {native,status:signal?.aborted||performance.now()>=end||error?.code==='WAIT_TIMEOUT'?'timeout':'unavailable'};
+    }
+  }
+  // Variant names are observational hints only unless the project supplies
+  // an object check on the dispatch frame and a separate effect check.
+  async function tapVerified(locator,{before,after,...timing}={}) {
+    if(typeof before!=='function'||typeof after!=='function')
+      throw Error('VERIFICATION_REQUIRED · 需要对象与操作结果核验');
+    const end=deadline(timing);
+    const trace={};
+    const receipt=await act('tap',locator,undefined,true,undefined,{before,timing,end,trace});
+    let observed;
+    try{
+      // Never auto-dismiss a dialog while checking effects, including a lost reply.
+      observed=await waitPage(after,timing,end,true,trace.origin);
+    }catch(error){
+      const detail=internalTimeouts.has(error)||readCancellations.has(error)?' · '+error.message:'';
+      throw Object.assign(Error('ACTION_UNCERTAIN · 未核实操作结果，请先回读，勿重复点击'+detail,{cause:error}),
+        {code:'ACTION_UNCERTAIN',effect:'unverified'});
+    }
+    if(receipt.outcome==='unknown')throw Object.assign(
+      Error('ACTION_UNCERTAIN · '+(trace.cancelled?'操作请求已取消':'操作回执丢失')+'，已观察到目标状态，勿重复点击'),
+      {code:'ACTION_UNCERTAIN',effect:'observed',...(trace.cancelled&&{phase:'gesture'})});
+    return observed;
+  }
+  async function act(action, locator, text, wait=true,accept,{before,timing,end,trace}={}) {
     if(!['tap','type','clear'].includes(action))throw Error('INVALID_ACTION · 无效设备动作');
-    const match = await locate(locator,wait,true);
+    const budget=timing?.timeoutMs??(firstSnapshot?45000:15000);
+    const beforeTap=error=>{
+      if(action==='tap'&&error?.observation?.reason==='uncertain-button-bounds')error.targetDispatch='not-started';
+      if(action==='tap'&&(internalTimeouts.has(error)||readCancellations.has(error))){
+        error.targetDispatch='not-started';
+        error.message+=' · 目标点击尚未发送，等待预算 '+budget+' ms';
+      }
+      return error;
+    };
+    let match;
+    try{match=await locate(locator,wait,true,timing,end);}
+    catch(error){throw beforeTap(error);}
     if (!match) return {outcome:'stale'};
     const {node,tree} = match;
     const prompt=permissionPrompt(tree);
-    const target=ios&&action==='tap'&&!prompt ? buttonTitle(tree,node)??node : node;
+    const target=ios&&!match.segment&&action==='tap'&&!prompt ? buttonTitle(tree,node)??node : node;
+    requireActionFrame(tree,target);
     const ref = '@'+target.ref.replace(/^@/,'');
     const position = action==='tap' ? point(tree,target) : undefined;
+    if(accept&&!accept(tree))return {outcome:'stale'};
+    if(match.matchedBy==='word-separators'&&(!before||prompt||
+      (Array.isArray(locator)?locator:[locator]).some(item=>item.wordSeparators&&!item.sameRowAs&&!item.within)))
+      throw Error('VERIFICATION_REQUIRED · 名称变体需要唯一对象范围及 tapVerified 前后核验');
+    if(before&&before(tree)!==true)throw Error('TARGET_CHANGED · 当前页面或操作对象未核实');
+    if(trace){
+      const revision=scene(tree);
+      if(revision)trace.origin={revision,site:tapSite(target),parent:target.clickable===false&&ancestors(tree,target).some(n=>n.clickable===true)};
+    }
+    const remaining=before?end-performance.now():30000;
+    if(remaining<=0)throw beforeTap(waitTimeout('操作前核验超时'));
+    const request=options(Math.min(30000,remaining));
     // Retry only observations. A failed mutation may already have reached the app.
     try {
-      if (action==='tap') await client.interactions.press({ref,...options()});
-      else await client.interactions.fill({ref,text,textStdin:true,...options()});
+      if (action==='tap') await issue('tap',()=>bounded(Promise.resolve(client.interactions.press({ref,...request})),request.signal));
+      else await issue('fill',()=>client.interactions.fill({ref,text,textStdin:true,...request}));
       return {outcome:'done',...(prompt&&{permission:prompt.kind}),point:position};
     } catch (error) {
+      if(error?.code==='DEVICE_AUDIT'||error?.code==='DEVICE_STOPPED')throw error;
+      if(!ios&&requestCancelled(error)){
+        const failure=cancelledGesture(error);
+        if(wait&&(!before||failure.code==='ACTION_BLOCKED'))throw failure;
+        if(trace)trace.cancelled=true;
+        return {outcome:'unknown',reason:failure.message,point:position};
+      }
       const reason=actionFailure(error);
-      if (wait) throw Error(reason??'ACTION_UNCERTAIN · 设备操作结果不确定，请核对现场');
+      if (wait&&(!before||error?.details?.dispatched==='no')) throw Error(reason??'ACTION_UNCERTAIN · 设备操作结果不确定，请核对现场');
       return {outcome:'unknown',...(reason&&{reason}),point:position};
     }
   }
@@ -575,47 +1642,115 @@ export async function openDevice({platform, app, activity, serial, relaunch=fals
       }
       if(failure)throw Error('APP_LAUNCH_FAILED · '+failure.message,{cause:failure});
     }
+    initialProcess=await processIdentity();
+    await checkNetwork('open');
     device={
-      snapshot:()=>snapshot(),permissionPrompt:async()=>permissionPrompt(await snapshot()),page:()=>page(),returnTo,act,close,launch,
-      terminate:()=>client.apps.close({app,...options()}),
-      tap:locator=>act('tap',locator),
+      snapshot:()=>snapshot(),permissionPrompt:async()=>permissionPrompt(await snapshot()),page:()=>page(),returnTo,close,launch,
+      network:()=>checkNetwork('check'),
+      act:(action,locator,text,wait,accept)=>act(action,locator,text,wait,accept),
+      async terminate(){
+        const result=await issue('terminate',()=>client.apps.close({app,...options()}));
+        terminated=true;
+        return result;
+      },
+      async tap(locator,timing){
+        const current=sequence,trace={};
+        const result=await act('tap',locator,undefined,true,undefined,{timing,trace});
+        if(result.outcome==='done'&&current===sequence&&pending.size===1)previousTap=trace.origin;
+        return result;
+      },tapVerified,
       fill:(locator,text)=>act('type',locator,text),
       clear:locator=>act('clear',locator,''),
-      dismissKeyboard:()=>client.command.keyboard({action:'dismiss',...options()}),
+      dismissKeyboard:()=>gesture('收起键盘',()=>issue('keyboard',()=>client.command.keyboard({action:'dismiss',...options()}))),
       async scroll(direction='down') {
         if(!['up','down','left','right'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
-        await client.interactions.scroll({direction,...options()});
+        await gesture('滚动',()=>issue('scroll',()=>client.interactions.scroll({direction,...options()})));
         return {outcome:'done'};
       },
-      async back() {await client.command.back(options());return {outcome:'done'};},
+      async back() {await gesture('返回',()=>issue('back',()=>client.command.back(options())));return {outcome:'done'};},
       async waitFor(locator,timing) {const {node}=await locate(locator,true,false,timing);return node;},
       async isVisible(locator) {return !!await locate(locator,false);},
-      waitUntil,waitPage,ensurePage,scrollTo,readFallback,
-      async state(locator) {return summary(match(await snapshot(),locator));},
+      waitUntil,waitPage:(check,timing,origin)=>waitPage(check,timing,undefined,timing?.observeOnly===true,origin),ensurePage,scrollTo,readFallback,observeWebView,sampleWebView,hybrid,
+      async state(locator) {const tree=await snapshot();return summary(measureTree(()=>match(tree,locator)));},
       screenshot:()=>screenshot(),
     };
     if(runId&&serial===assigned)targets.set(device,{runId,platform,serial,app});
     if(sink){
-      unregister=sink.register(()=>screenshot(5000),allScreens?'all':screenshots);
-      for(const [key,label] of Object.entries({tap:'点击',fill:'输入',clear:'清空',waitFor:'等待元素',waitUntil:'等待状态',waitPage:'等待页面',ensurePage:'核对页面',scrollTo:'滚动定位',readFallback:'辅助读取',returnTo:'返回页面',page:'读取页面',launch:'打开应用',terminate:'关闭应用',dismissKeyboard:'收起键盘',scroll:'滚动',back:'返回',act:'设备操作'})){
+      unregister=sink.register(track(()=>screenshot(5000)),allScreens?'all':screenshots);
+      for(const [key,label] of Object.entries({tap:'点击',tapVerified:'点击并核验',fill:'输入',clear:'清空',waitFor:'等待元素',waitUntil:'等待状态',waitPage:'等待页面',ensurePage:'核对页面',scrollTo:'滚动定位',readFallback:'辅助读取',observeWebView:'核实网页',returnTo:'返回页面',page:'读取页面',launch:'打开应用',terminate:'关闭应用',dismissKeyboard:'收起键盘',scroll:'滚动',back:'返回',act:'设备操作'})){
         const call=device[key];
         device[key]=async(...args)=>{
           const started=Date.now();
           try{
             const value=await call(...args);
-            await sink.note(label,Date.now()-started,value?.outcome==='unknown');
+            const meter=androidReads.getStore();
+            const detail=meter&&(meter.retry||meter.longestMs>=2000)?' · '+timingText(readTiming(meter)):'';
+            await sink.note(label+detail,Date.now()-started,value?.outcome==='unknown',meter?.retry?'snapshot':undefined);
             return value;
           }catch(error){await sink.note(label,Date.now()-started,true);throw error;}
         };
       }
     }
+    for(const key of Object.keys(device))if(key!=='close')device[key]=track(device[key],key==='sampleWebView'||key==='hybrid',key);
+    if(shared&&runId&&expected===app&&assigned===serial&&process.env.TESTLAB_NAVIGATION===platform){
+      // Keep one SDK session. Reject competing calls for the whole pause,
+      // including callbacks captured before the request was published.
+      navigators.set(device,async(inspect,choose,permit,signal)=>{
+        if(navigating||closing||pending.size)return {reason:'device-busy'};
+        navigating=true;
+        const work=(async()=>{
+          const current=()=>!closing&&!signal.aborted&&process.env.TESTLAB_RUN_ID===runId&&
+            process.env.TESTLAB_DEVICE_STATE_DIR===shared&&process.env.TESTLAB_NAVIGATION===platform&&
+            process.env[ios?'TESTLAB_IOS_UDID':'TESTLAB_ANDROID_SERIAL']===serial&&
+            process.env[ios?'TESTLAB_IOS_APP_ID':'TESTLAB_ANDROID_APP_ID']===app;
+          const observe=async()=>{
+            const tree=await snapshot();
+            const revision=scene(tree);
+            if(!current()||!revision||tree.nodes.some(isAlert)||permissionPrompt(tree))return;
+            const facts=inspect(tree);
+            if(facts?.sameAccount!==true||facts.sameObject!==true||facts.samePage!==true||
+              facts.unchanged!==true||typeof facts.reached!=='boolean')return;
+            return {revision,reached:facts.reached};
+          };
+          const before=await observe();
+          if(!before||before.reached)return {reason:'unsafe-context'};
+          const choice=await choose();
+          if(!choice.suggestion)return choice;
+          const direction=choice.suggestion;
+          if(!current()||!['up','down','left','right'].includes(direction))return {reason:'navigation-unavailable'};
+          const authorized=await permit(direction);
+          if(!authorized||!current())return {reason:'navigation-expired'};
+          const fresh=await observe();
+          if(!fresh||fresh.reached||fresh.revision!==before.revision)return {reason:'scene-changed'};
+          if(!current()||!authorized())return {reason:'navigation-expired'};
+          let uncertain=false;
+          try {await issue('scroll',()=>client.interactions.scroll({direction,...options()}));}
+          catch {uncertain=true;}
+          // A lost acknowledgement may still have moved the view. Never retry
+          // the gesture. Check the actual postcondition and the original rule.
+          for(let poll=0;poll<4&&current();poll++){
+            if(poll)await delay(200,undefined,{signal});
+            const after=await observe();
+            if(!after)break;
+            if(after.reached)return {...choice,uncertain};
+          }
+          return {reason:'navigation-unconfirmed',uncertain};
+        })();
+        pending.add(work);
+        try {return await work;}
+        finally {pending.delete(work);navigating=false;}
+      });
+    }
     return device;
-  } catch (error) { await close().catch(()=>{}); throw error; }
+  } catch (error) {
+    try {await close();}catch(cleanup){if(lease)throw cleanup;}
+    throw error;
+  }
 }
 
 // Only a stable test identity, never a password, phone number or session token.
 export function testAccountTag(id) {
-  if(typeof id!=='string'||!id.trim()||id.length>256)throw Error('WRITE_ACCOUNT · 未取得测试账号身份');
+  if(typeof id!=='string'||!id.trim()||id.length>256)throw Object.assign(Error('WRITE_ACCOUNT · 未取得测试账号身份'),{code:'IDENTITY_MISSING'});
   return createHash('sha256').update('testlab-account\0').update(id.trim()).digest('hex').slice(0,16);
 }
 
@@ -626,6 +1761,9 @@ export function preflightTestData(device,retry,mode='write') {
 }
 export function claimTestData(device,accountTag,retry,mode='write') {
   return connectGrant(device,accountTag,retry,mode,false);
+}
+export function accountTransition(device,retry,op,accountTag) {
+  return connectGrant(device,accountTag,retry,'write',op);
 }
 async function connectGrant(device,accountTag,retry,mode,probe) {
   const target=targets.get(device);
@@ -641,6 +1779,7 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
   const socket=createConnection(path);
   socket.setEncoding('utf8');
   socket.on('error',()=>socket.destroy());
+  let exchangeFailure;
   const exchange=(message,expected)=>new Promise((resolve,reject)=>{
     let line='';
     const timeout=setTimeout(()=>socket.destroy(),5000);
@@ -648,13 +1787,18 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
       clearTimeout(timeout);
       socket.off('data',receive);
       socket.off('close',broken);
-      if(ok)resolve();
-      else {socket.destroy();reject(denied(line));}
+      if(ok)resolve(expected===null?line:undefined);
+      else {
+        socket.destroy();
+        exchangeFailure??=/^ROUNDTRIP_[A-Z]+\n$/.test(line)?Error(line.trim()):denied(line);
+        reject(exchangeFailure);
+      }
     };
     const broken=()=>finish(false);
     const receive=chunk=>{
       line+=chunk;
-      if(line.includes('\n')||line.length>64)finish(line===expected+'\n');
+      if(line.length>4194304)return finish(false);
+      if(line.includes('\n'))finish(expected===null?!line.startsWith('ROUNDTRIP_'):line===expected+'\n');
     };
     if(socket.destroyed)return broken();
     socket.once('close',broken);
@@ -662,17 +1806,39 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
     socket.write(JSON.stringify(message)+'\n');
   });
   const context={...target,environment:process.env.TESTLAB_ENV,retry,mode};
+  if(['login','returnLogin','loginVerified'].includes(probe)){
+    try{
+      const value=await exchange({...context,op:probe,accountTag},probe==='loginVerified'?'verified':null);
+      if(value)return JSON.parse(value);
+    }catch{throw Error('ROUNDTRIP_LOGIN · 未获得本轮切换许可，核实原身份和待恢复数据');}
+    finally{socket.destroy();}
+    return;
+  }
   if(probe) {
     try {await exchange({...context,op:'preflight'},'available');}
     finally {socket.destroy();}
     return;
   }
   await exchange({...context,accountTag},'authorized');
+  writeConnections.set(device,socket);
   return {
     active:()=>targets.has(device)&&!socket.destroyed,
-    begin:()=>exchange({op:'begin'},'begin'),
+    async trip(event){
+      const json=event==='open'||event==='pending';
+      const answer=await exchange({op:'trip',event},json?null:'recorded');
+      if(json)return JSON.parse(answer);
+    },
+    async baseline(){
+      const answer=await exchange({op:'baseline'},null);
+      return JSON.parse(answer);
+    },
+    begin:(readOnly=false,baseline)=>exchange({op:'begin',...(readOnly&&{readOnly:true}),...(baseline!==undefined&&{baseline})},'begin'),
+    cleanup:()=>exchange({op:'cleanup'},'recorded'),
     async finish(verified){
-      try {await exchange({outcome:verified?'verified':'unverified'},'closed');}
+      try {
+        await exchange({outcome:verified?'verified':'unverified'},'closed');
+        if(writeConnections.get(device)===socket)writeConnections.delete(device);
+      }
       finally {socket.destroy();}
     },
   };

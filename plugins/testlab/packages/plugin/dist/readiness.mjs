@@ -15,7 +15,7 @@ function installed(version,build) {
 
 // Installation and version are separate observations. Never infer a revision
 // from a display version, or return raw device metadata to a conversation.
-export async function probeInstallation(found,app,run=exec) {
+export async function probeInstallation(found,app,run=exec,{version=true}={}) {
   if(!validApp(app))throw Error('无效的 App 标识');
   if(found?.state==='unauthorized')return {state:'unauthorized'};
   if(!found||!['device','Booted'].includes(found.state))return {state:'offline'};
@@ -25,6 +25,7 @@ export async function probeInstallation(found,app,run=exec) {
       const shell=['-s',found.serial??found.id,'shell'];
       const {stdout}=await run(adb,[...shell,'pm','path',app],options);
       if(!/^package:/m.test(stdout))return {state:stdout.trim()?'unknown':'missing'};
+      if(!version)return installed();
       try {
         const {stdout:details}=await run(adb,[...shell,'dumpsys','package',app],options);
         return installed(details.match(/^\s*versionName=(\S+)/m)?.[1],details.match(/^\s*versionCode=(\d+)/m)?.[1]);
@@ -33,6 +34,7 @@ export async function probeInstallation(found,app,run=exec) {
     if(found.kind==='simulator') {
       const {stdout}=await run('/usr/bin/xcrun',['simctl','get_app_container',found.id,app,'app'],options);
       if(!stdout.trim())return {state:'unknown'};
+      if(!version)return installed();
       try {
         const {stdout:plist}=await run('/usr/bin/plutil',['-convert','json','-o','-',join(stdout.trim(),'Info.plist')],options);
         const info=JSON.parse(plist);
@@ -72,8 +74,9 @@ export function targetApp(service,owner,platform,id) {
   const last=requests.get(service)?.get(key(service,owner,platform,id));
   if(last&&Date.now()-last.at<3600000)return last.app;
 }
-export async function inventory(options) {
-  const {devices,issues}=await deviceList(options);
+export async function inventory(options,scan) {
+  const {devices,issues:reported=[]}=await (scan??deviceList(options));
+  const issues=[...reported];
   return {devices:await stableAndroid(devices,issues),issues};
 }
 export async function appCheck(service,{platform,app,device},owner) {
