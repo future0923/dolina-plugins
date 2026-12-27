@@ -12,6 +12,13 @@ const {initProject}=await import(pathToFileURL(join(pkg,'dist/init.mjs')));
 test('the packaged skill and slash command honor the same scope as project preflight',()=>{
   const manifest=JSON.parse(readFileSync(join(pkg,'dolina-plugin.json'),'utf8'));
   const slash=manifest.contributes.slashCommands.find(command=>command.name==='test');
+  const rule=slash.session.testWorkspace;
+  assert.equal(rule.fromInspection,true);
+  const tools=manifest.contributes.tools[slash.session.server];
+  assert.equal(tools[rule.inspect].category,'read');
+  assert.ok(rule.projectDirectories.includes('tests'));
+  assert.ok(!rule.projectDirectories.includes('src'));
+  assert.deepEqual(tools.http_request.target.directoryConfig,tools.http_mutate.target.directoryConfig);
   const skill=readFileSync(join(pkg,'skills/testlab/SKILL.md'),'utf8');
   const references=[...skill.matchAll(/\]\((references\/[a-z]+\.md)\)/g)].map(m=>m[1]);
   assert.equal(new Set(references).size,11);

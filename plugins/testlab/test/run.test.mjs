@@ -55,6 +55,34 @@ test('workspace SDK resolves to the project template', () => {
     new URL('../packages/plugin/templates/project/kit/index.ts',import.meta.url).href);
 });
 
+test('stdio project inspection follows the configured workspace without a restart', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'testlab-workspaces-')));
+  t.after(() => rm(base, {recursive:true, force:true}));
+  const project = join(base, 'project');
+  const marker = join(project, 'testlab.workspace.json');
+  await mkdir(join(project, 'testlab'), {recursive:true});
+  const service = await connect(project, join(base, 'data'),
+    process.env.TESTLAB_STAGED_PLUGIN || join(root, 'packages/plugin'));
+  try {
+    const inspect = () => service.call('project_inspect', {draft:true});
+    for (const path of ['packages/质量 验证/v2.1', 'suites/' + Date.now() + '/qa']) {
+      const suite = join(project, path);
+      await mkdir(suite, {recursive:true});
+      await writeFile(marker, JSON.stringify({directory:path}));
+      const result = await inspect();
+      assert.equal(result.project, project);
+      assert.equal(result.tests, suite);
+      assert.ok(result.summary.tests.includes(path));
+    }
+    await writeFile(marker, JSON.stringify({directory:'../data'}));
+    await assert.rejects(inspect, /INVALID_TEST_WORKSPACE/);
+    await rm(marker);
+    assert.equal((await inspect()).tests, join(project, 'testlab'));
+  } finally {
+    await service.close();
+  }
+});
+
 test('MCP starts real Playwright code, records checks, deduplicates and isolates histories', {timeout:60000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'testlab-suite-'));
   const data = await mkdtemp(join(tmpdir(), 'testlab-store-'));

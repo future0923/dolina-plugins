@@ -221,6 +221,44 @@ test('unregistered, unselected, offline, unauthorized, wrong app and busy device
   assert.equal((await done(queued)).run.state,'passed');
 });
 
+test('a busy phone automatically starts the same queued run once, only if the target is still usable',async t=>{
+  const {service,project,start,device,payload}=fixture(t);
+  const phone=device('android',androidDevice);
+  const request={projects:['android'],androidDevice,appId:appIds.android,purpose:'debug'};
+  const cli=join(project,'node_modules/@playwright/test/cli.js');
+  writeFileSync(cli,`require('node:fs').appendFileSync('starts',process.env.TESTLAB_RUN_ID+'\\n');`+readFileSync(cli,'utf8'));
+  const issued=[];
+  for(const mode of ['release','cancel','lost']){
+    const release=lockDevice(service,'android',androidDevice);
+    let receipt;
+    try{
+      const check=await appCheck(service,{platform:'android',app:appIds.android,device:androidDevice},'original');
+      assert.equal(check.devices[0].state,'busy');
+      assert.match(check.next,/排队一次/);
+      const options={...request,requestId:mode};
+      receipt=start(options);
+      assert.equal(receipt.state,'queued');
+      assert.equal(start(options).runId,receipt.runId);
+      assert.equal(receipt.nextForResult.arguments.runId,receipt.runId);
+      assert.equal((await service.status({...receipt.nextForResult.arguments,waitMs:5})).state,'queued');
+      assert.equal(existsSync(join(project,receipt.runId)),false);
+      if(mode==='cancel')service.cancel(receipt.runId);
+      if(mode==='lost')phone.state='offline';
+    }finally{release();}
+    const result=await service.status({...receipt.nextForResult.arguments,waitMs:8000});
+    if(mode==='release'){
+      assert.equal(result.state,'passed');
+      assert.equal(payload(receipt).selected.ANDROID_SERIAL,androidDevice);
+      issued.push(receipt.runId);
+    }else{
+      assert.equal(result.state,mode==='cancel'?'cancelled':'error');
+      if(mode==='lost')assert.match(service.report(receipt.runId).errors.join(),/DEVICE_OFFLINE/);
+      assert.equal(existsSync(join(project,receipt.runId)),false);
+    }
+    assert.deepEqual(readFileSync(join(project,'starts'),'utf8').trim().split('\n'),issued);
+  }
+});
+
 test('same-turn filters require a distinct whole tag to rule out an overlapping write',async t=>{
   const {service,start,device}=fixture(t,randomUUID());
   device('android',androidDevice);

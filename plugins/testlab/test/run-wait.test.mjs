@@ -82,6 +82,54 @@ test('wait-any preserves event order across page boundaries, ignores replay and 
   }finally{clearTimeout(reopened.queueTimer);reopened.db.close();}
 });
 
+test('a new MCP connection may observe only original waits without delivering data or reissuing a request',async t=>{
+  const {service,first,slow,notify,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const tools=(await rpc('tools/list',{})).tools;
+  assert.deepEqual(tools.filter(d=>d.annotations.dolina.resumeWait).map(d=>d.name).sort(),['run_status','run_wait_any']);
+  const args={runId:first,waitFor:'completion',afterSeq:0};
+  const meta={'dolina/sourceConversation':'owner','dolina/completionWaitMs':5};
+  assert.equal((await rpc('tools/call',{name:'run_status',arguments:args,_meta:meta}))._meta['dolina/pending'],true);
+  const [client,socket]=duplexPair();
+  t.after(()=>{client.destroy();socket.destroy();});
+  serveClient(socket,service);
+  let id=0;
+  const send=async(method,params)=>{
+    const reply=once(client,'data');
+    client.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');
+    return JSON.parse((await reply)[0]).result;
+  };
+  await send('initialize',{});
+  const read=(name='run_status',request=args,extra={})=>send('tools/call',{name,arguments:request,
+    _meta:{...meta,'dolina/resumeWait':true,...extra}});
+  assert.equal((await read())._meta['dolina/pending'],true);
+  for(const extra of [{'dolina/sourceConversation':'other'},{'dolina/sourceTurn':'turn'},{'dolina/userGesture':true},
+    {'dolina/managedRead':true},{'dolina/completionWaitMs':0},{'dolina/userInput':{probe:true,signal:{action:'resume'}}},
+    {'dolina/userInput':{probe:false,handled:null,signal:{action:'resume'}}}])
+    assert.equal((await read('run_status',args,extra)).isError,true);
+  for(const patch of [{afterSeq:50000},{afterSeq:-1},{waitFor:'events'},{waitMs:5},{assistanceRequest:'test'}])
+    assert.equal((await read('run_status',{...args,...patch})).isError,true);
+  assert.equal((await read('run_cancel',{runId:first})).isError,true);
+  assert.equal((await read('run_wait_any',{runs:[{runId:first},{runId:slow,afterSeq:5000}]})).isError,true);
+  const many={runs:[{runId:first,afterSeq:0},{runId:slow}]};
+  assert.equal((await read('run_wait_any',many))._meta['dolina/pending'],true);
+  notify(0);
+  for(const result of [await read(),await read('run_wait_any',many)])
+    assert.deepEqual(result,{content:[{type:'text',text:'{"state":"changed"}'}]});
+  const original=JSON.parse((await rpc('tools/call',{name:'run_status',arguments:args,_meta:meta})).content[0].text);
+  assert.equal(original.changes[0].caseId,'example-0');
+  assert.equal((await read('run_status',original.nextForResult.arguments))._meta['dolina/pending'],true);
+  const pending=read('run_status',{...args,runId:slow},{'dolina/completionWaitMs':3000});
+  await t.waitFor(()=>assert.ok(service.changes.listenerCount('project:'+slow)>0));
+  service.team={scope:'other-team'};
+  try {
+    notify(1,slow);
+    assert.equal((await pending).isError,true);
+  }finally{service.team=undefined;}
+  assert.deepEqual([...service.active.keys()],[first,slow]);
+  assert.equal(service.list().length,2);
+});
+
 test('20 pending MCP waits each wake on a durable change before the peer finishes',async t=>{
   const {service,first,slow,notify,rpc}=fixture(t);
   await rpc('initialize',{});

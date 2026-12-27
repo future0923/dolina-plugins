@@ -12,6 +12,7 @@ import {apiContext,apiOperation,checkOperation} from './api-operation.mjs';
 import {isAbsolute, dirname, join, relative, resolve} from 'node:path';
 import {realpathSync} from 'node:fs';
 import manifest from '../dolina-plugin.json' with {type: 'json'};
+import {configuredDirectory} from './source-config.mjs';
 import {dispatchJob} from './jobs.mjs';
 import { createInterface } from 'node:readline';
 
@@ -84,7 +85,7 @@ const descriptors = [
   ['team_preview','查看指定团队版本的文件清单，指定 file 则返回该文件源码，均不执行。',object({version:integer,file:string},['version'])],
   ['team_reports','团队最近的运行，游标为上页最后一条的 seq。',object({before:integer},[])],
   ['team_report','查看团队运行的结构化断言、步骤、版本与诊断摘要。',object({runId:string})],
-  ['run_start', '只跑一次时，写入中断后只核实和恢复原操作，不得换请求编号再次写入。started:false 表示本次没有新运行。有 inFlight 时按 nextForResult 等已有任务，verify 只核验不清理。有 recoveryProof 时仅返回历史凭据，不再等待。编写、排错、试跑一律 debug。用户要求正式运行才传 regression。必验项分为各端都要的 requiredChecks 和各端独有的 requiredChecksByProject。优先用 select.step 指定 debugStep 的 ID 复用现场单步验证，select.caseTag（不含 @）只算局部，不能完成正式验收。已有用例先查 workspace_snapshot 的 overview，按 catalogKey 和条目完整平台正式复验。单步只用 debug，涉及写入用独立的 withTestData 和本次 writeScope。运行用例条目时传 catalogKey、environment、purpose、projects、设备和 appId，涉及已授权的测试账号变更时加 writeScope。筛选、必验项和重试取自条目，不要再传 flow、select 或 requiredChecks。flow 只用于团队编排。已装应用用 appId 或按端 appIds。已授权的增删改与清理使用 writeScope。新写入可传本次可用别名 accountPool 自动分配，或按平台传 accountTags，单账号用 accountTag。也可在本地单平台只读 debug 用例调用 lab.bindTestIdentity 并核验身份，成功后用原会话 run_report 返回的 identityRunId 代替 accountTag，30 分钟内仅供同一设备、应用、环境的一次新写入，仍需本次授权。dataTags 标记共享数据。各端账号和数据摘要均独立时自动并行，否则核实设备、账号和数据独立后才传 independentDevices:true，冲突时传 false。接口项目可用 apiAccount 指定独立本机别名。恢复失败后单平台指定原运行 recoverRunId 配合 lab.recoverTestData 清理并复核，仅核对用 verifyRunId。进度自动更新到运行卡。codePinned 为真表示本轮测试代码已固定，原工程修复不影响本轮，新请求读取最新代码。按最新回执的 nextForResult 调用，同一请求 ID 和参数只启动一次。', object({
+  ['run_start', '目标设备占用时，已获准且准备好的用例可提交一次排队。queued 已受理，释放后自动复核设备再执行，沿用 nextForResult 等待，不要另发。只跑一次时，写入中断后只核实和恢复原操作，不得换请求编号再次写入。started:false 表示本次没有新运行。有 inFlight 时按 nextForResult 等已有任务，verify 只核验不清理。有 recoveryProof 时仅返回历史凭据，不再等待。编写、排错、试跑一律 debug。用户要求正式运行才传 regression。必验项分为各端都要的 requiredChecks 和各端独有的 requiredChecksByProject。优先用 select.step 指定 debugStep 的 ID 复用现场单步验证，select.caseTag（不含 @）只算局部，不能完成正式验收。已有用例先查 workspace_snapshot 的 overview，按 catalogKey 和条目完整平台正式复验。单步只用 debug，涉及写入用独立的 withTestData 和本次 writeScope。运行用例条目时传 catalogKey、environment、purpose、projects、设备和 appId，涉及已授权的测试账号变更时加 writeScope。筛选、必验项和重试取自条目，不要再传 flow、select 或 requiredChecks。flow 只用于团队编排。已装应用用 appId 或按端 appIds。已授权的增删改与清理使用 writeScope。新写入可传本次可用别名 accountPool 自动分配，或按平台传 accountTags，单账号用 accountTag。也可在本地单平台只读 debug 用例调用 lab.bindTestIdentity 并核验身份，成功后用原会话 run_report 返回的 identityRunId 代替 accountTag，30 分钟内仅供同一设备、应用、环境的一次新写入，仍需本次授权。dataTags 标记共享数据。各端账号和数据摘要均独立时自动并行，否则核实设备、账号和数据独立后才传 independentDevices:true，冲突时传 false。接口项目可用 apiAccount 指定独立本机别名。恢复失败后单平台指定原运行 recoverRunId 配合 lab.recoverTestData 清理并复核，仅核对用 verifyRunId。进度自动更新到运行卡。codePinned 为真表示本轮测试代码已固定，原工程修复不影响本轮，新请求读取最新代码。按最新回执的 nextForResult 调用，同一请求 ID 和参数只启动一次。', object({
     unattended:{type:'boolean',description:'单台 Android 真机的 lab.roundTrip 正式目录回归，核实每组固定三项、原集合恢复、实际版本和无重启。单次运行传 true。'},
     stability:{...object({id:string,round:{type:'integer',minimum:1,maximum:5}}),description:'仅明确授权五轮稳定性验收时随 unattended:true 逐轮传相同批次标识和序号，标识用 8 到 80 位字母、数字、下划线或连字符。普通任务省略。每轮仍需本次独立授权。'},
     purpose:{enum:purposes}, requiredChecks:checks,requiredChecksByProject:{type:'object',additionalProperties:checks},
@@ -134,23 +135,61 @@ const descriptors = [
 ].map(([name, description, inputSchema]) => {
   const category = manifest.contributes.tools.testlab[name]?.category;
   if (!category) throw Error(`清单缺少工具类别 ${name}`);
-  return {name, description, inputSchema, annotations: {...((category==='destructive'||name==='http_mutate') && {destructiveHint:true}),readOnlyHint: category === 'read', dolina: {category,...(name==='run_status' && {userInput:true,completionWait:true}),...(name==='run_wait_any'&&{completionWait:true})}}};
+  return {name, description, inputSchema, annotations: {...((category==='destructive'||name==='http_mutate') && {destructiveHint:true}),readOnlyHint: category === 'read', dolina: {category,...(name==='run_status' && {userInput:true}),...(['run_status','run_wait_any'].includes(name)&&{completionWait:true,resumeWait:true})}}};
 });
+
+// A resumed host subscription may open a new connection. Bind it to the
+// issuing conversation and retained event cursor, never to a client socket.
+// It can detect a change but cannot respond to an interactive request.
+function resumeCheck(service,descriptor,args,meta) {
+  const source=meta['dolina/sourceConversation'], budget=meta['dolina/completionWaitMs'];
+  const input=meta['dolina/userInput'];
+  const single=descriptor.name==='run_status';
+  if(meta['dolina/resumeWait']!==true||descriptor.annotations.dolina.resumeWait!==true||
+    !descriptor.annotations.readOnlyHint||typeof source!=='string'||!source||
+    !Number.isInteger(budget)||budget<1||budget>30000||
+    ['dolina/sourceTurn','dolina/managedRead','dolina/userGesture'].some(key=>Object.hasOwn(meta,key))||
+    (input!==undefined&&(!single||input?.probe!==false||input.handled!==null||
+      Object.keys(input).some(k=>k!=='probe'&&k!=='handled'))))throw Error('INVALID_WAIT');
+  const runs=single?[args]:args.runs;
+  if((single?args.waitFor!=='completion':Object.keys(args).length!==1)||
+      !Array.isArray(runs)||!runs.length||runs.length>16)throw Error('INVALID_WAIT');
+  for(const item of runs){
+    if(!item||typeof item.runId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(item.runId)||
+        Object.keys(item).some(k=>k!=='runId'&&k!=='afterSeq'&&!(single&&k==='waitFor'))||
+        (item.afterSeq!==undefined&&(!Number.isSafeInteger(item.afterSeq)||item.afterSeq<0)))throw Error('INVALID_WAIT');
+  }
+  const match=service.db.prepare(`SELECT 1 FROM runs r JOIN run_origins o ON r.id=o.run
+    WHERE o.conversation=? AND r.id=? AND json_extract(r.params,'$.team.scope') IS ?
+    AND (?=0 OR EXISTS(SELECT 1 FROM events e WHERE e.run=r.id AND e.seq=?))`);
+  return ()=>{
+    for(const {runId,afterSeq=0} of runs){
+      if(!match.get(source,runId,service.team?.scope??null,afterSeq,afterSeq))throw Error('RUN_NOT_FOUND');
+    }
+  };
+}
 
 // Re-evaluate on each tools/list, including the host’s post-approval check.
 // Only report a selector. The reviewed manifest owns both directory and file.
 function projectTools(service) {
-  const dir = manifest.contributes.tools.testlab.http_request.target.subdirectory;
-  const tests = service.tests;
+  const {subdirectory:dir,pluginData} = manifest.contributes.tools.testlab.http_request.target;
+  let tests;
   let root = 'unavailable';
-  if (service.project) root = tests === service.project ? 'project'
-    : tests === join(service.project, dir) ? 'subdirectory' : 'unavailable';
+  try {
+    tests = service.tests;
+    if (service.project && !service.team) {
+      const selected = configuredDirectory(service.project);
+      if (selected) root = tests === selected ? 'configured' : 'unavailable';
+      else if (tests === service.project) root = 'project';
+      else if (tests === join(service.project, dir)) root = 'subdirectory';
+    }
+  } catch { /* Keep diagnostics available. Never pick a fallback environment. */ }
   let directory;
   if (root === 'unavailable' && service.team && tests === service.team.directory && process.env.DOLINA_DATA_DIR) {
     try {
       const profile = realpathSync(process.env.DOLINA_DATA_DIR);
       const path = relative(profile, resolve(tests)).replaceAll('\\', '/');
-      if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('../') && path.startsWith('testlab/')) {
+      if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('../') && path.startsWith(pluginData + '/')) {
         root = 'plugin-data';
         directory = path;
       }
@@ -493,7 +532,7 @@ export function serveClient(socket, service, admission) {
     // Local relay check only. No initialization, authorization or daemon control.
     if (method==='testlab/matchesInstallation') return send({id,result:params?.installation===installation});
     const request=method==='tools/call' || method.startsWith('jobs.');
-    let release, wait, readOnly=false;
+    let release, wait, resumed, readOnly=false;
     try {
       if (request) release=admission?.(method,params.name,params.arguments?.action);
       if (method === 'initialize') {
@@ -517,6 +556,12 @@ export function serveClient(socket, service, admission) {
           descriptor.inputSchema.required.some(k => !Object.hasOwn(args, k))) throw Error('Invalid tool arguments');
       readOnly=descriptor.annotations.readOnlyHint;
       const meta = params._meta ?? {};
+      if(Object.hasOwn(meta,'dolina/resumeWait'))resumed=resumeCheck(service,descriptor,args,meta);
+      const notifyChange=pending=>{
+        resumed();
+        send({id,result:{content:[{type:'text',text:JSON.stringify({state:pending?'pending':'changed'})}],
+          ...(pending&&{_meta:{'dolina/pending':true}})}});
+      };
       if(params.name==='run_status'||params.name==='run_wait_any'){
         if(waits.has(id))throw Error('Duplicate in-flight request ID');
         wait=new AbortController();
@@ -540,6 +585,7 @@ export function serveClient(socket, service, admission) {
       // readWorkspace verifies the session on every attempt, including the first.
       if (!(params.name==='network_configure'&&args.action==='stop') && !['workspace_snapshot','team_status','team_bind','project_list','environment_check','runtime_configure','doctor','run_cancel'].includes(params.name))
         await guardTeam(service);
+      resumed?.();
       if (service.paths && args.runId && typeof args.runId==='string') {
         const run=service.db.prepare('SELECT params FROM runs WHERE id=?').get(args.runId);
         if (run && JSON.parse(run.params).team?.scope !== service.team?.scope) throw Error('RUN_NOT_FOUND');
@@ -553,6 +599,7 @@ export function serveClient(socket, service, admission) {
         await guardTeam(service);
         if(wait.signal.aborted)return;
         const pending=follow&&!value.results.length&&!value.unavailable.length;
+        if(resumed)return notifyChange(pending);
         return send({id,result:{content:[{type:'text',text:JSON.stringify(value)}],
           ...(pending?{_meta:{'dolina/pending':true}}:signals(value))}});
       }
@@ -573,8 +620,10 @@ export function serveClient(socket, service, admission) {
         const request=follow?{...args,waitMs:budget}:{...args};
         if(!source&&args.waitFor==='completion')delete request.afterSeq;
         const {value,input}=await service.interactiveStatus(request,source,context,wait.signal);
+        if(resumed)await guardTeam(service);
         if(wait.signal.aborted)return;
         const pending=follow && !input && !value.userWait && !value.assistance && !value.changes && !value.projectResults && !value.caseFailures && ['queued','running','building'].includes(value.state);
+        if(resumed)return notifyChange(pending);
         return send({id,result:{content:[{type:'text',text:JSON.stringify(value)}],
           ...(input ? {_meta:{'dolina/userInput':input}} : pending ? {_meta:{'dolina/pending':true}} : signals(value))}});
       }
@@ -597,7 +646,7 @@ export function serveClient(socket, service, admission) {
         ...(screen?[{type:'image',mimeType:'image/jpeg',data:screen}]:[])]}});
     } catch (error) {
       if(wait?.signal.aborted||socket.destroyed)return;
-      const code=readOnly && readErrorCode(error);
+      const code=readOnly && (resumed&&error.errcode===5?'busy':readErrorCode(error));
       send({id, result: {isError: true, ...(code && {_meta:{'dolina/readError':code}}),
         content: [{type: 'text', text: error.message}]}});
     } finally {

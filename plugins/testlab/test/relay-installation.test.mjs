@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {cpSync,existsSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -49,6 +49,53 @@ function fixture(t) {
   }
   return {project,dir:paths.dir,socketPath:paths.socketPath,relay};
 }
+
+test('a pending subscription survives client exit and service restart without repeating the run',{timeout:25000},async t=>{
+  const paths=fixture(t),{project,relay}=paths;
+  const cli=join(project,'node_modules/@playwright/test');
+  mkdirSync(cli,{recursive:true});
+  writeFileSync(join(project,'playwright.config.ts'),'');
+  writeFileSync(join(cli,'cli.js'),`
+    const fs=require('node:fs');
+    fs.appendFileSync('starts',process.env.TESTLAB_RUN_ID+'\\n');
+    const deadline=Date.now()+8000;
+    const timer=setInterval(()=>{
+      if(!fs.existsSync('release')&&Date.now()<deadline)return;
+      clearInterval(timer);
+      fs.writeSync(3,JSON.stringify({kind:'run.end',status:'passed'})+'\\n');
+    },20);
+  `);
+  const connect=async()=>{
+    const client=relay();
+    assert.equal((await client.rpc('initialize')).result.serverInfo.name,'testlab');
+    return client;
+  };
+  const call=async(client,name,args,extra={})=>{
+    const {result}=await client.rpc('tools/call',{name,arguments:args,_meta:{'dolina/sourceConversation':'owner',...extra}});
+    assert.equal(result.isError,undefined,result.content[0].text);
+    return result;
+  };
+  const body=result=>JSON.parse(result.content[0].text);
+  const first=await connect();
+  const run=body(await call(first,'run_start',{requestId:'original',projects:['api'],environment:'fixture'}));
+  const wait=run.nextForResult;
+  const budget={'dolina/completionWaitMs':10};
+  const resume={...budget,'dolina/resumeWait':true,'dolina/userInput':{probe:false,handled:null}};
+  try {
+    assert.equal((await call(first,wait.name,wait.arguments,budget))._meta['dolina/pending'],true);
+    await first.close();
+    const second=await connect();
+    assert.equal((await call(second,wait.name,wait.arguments,resume))._meta['dolina/pending'],true);
+    await second.close();
+  }finally{writeFileSync(join(project,'release'),'');}
+  await waitForRelayExit(paths);
+  const reopened=await connect();
+  const changed=await call(reopened,wait.name,wait.arguments,resume);
+  assert.deepEqual(changed,{content:[{type:'text',text:'{"state":"changed"}'}]});
+  assert.equal(body(await call(reopened,wait.name,wait.arguments,budget)).state,'passed');
+  assert.deepEqual(body(await call(reopened,'run_list',{resume:true})).runs.map(r=>r.runId),[run.runId]);
+  assert.equal(readFileSync(join(project,'starts'),'utf8'),run.runId+'\n');
+});
 
 // Release only after the real SQLite driver observes a conflicting lock.
 // The observer reports the first failure, preserving the original exception.

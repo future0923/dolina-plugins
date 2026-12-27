@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {duplexPair} from 'node:stream';
 import test from 'node:test';
-import {serveClient} from '../packages/plugin/dist/protocol.mjs';
-import {testsDirectory} from '../packages/plugin/dist/source-config.mjs';
+const pkg = resolve(process.env.TESTLAB_STAGED_PLUGIN || 'packages/plugin');
+const {serveClient} = await import(pathToFileURL(join(pkg,'dist/protocol.mjs')));
+const {testsDirectory,inspectProject} = await import(pathToFileURL(join(pkg,'dist/source-config.mjs')));
 
 test('HTTP approval and execution use the same suite even with two environment files', async t => {
   const project = mkdtempSync(join(tmpdir(), 'suite-env-'));
@@ -73,6 +75,35 @@ test('HTTP approval and execution use the same suite even with two environment f
   assert.equal(await selection(), 'project');
   assert.equal(JSON.parse((await request(rootDigest)).content[0].text).status, 200);
   assert.deepEqual(requests, ['/nested/items', '/root/items']);
+  const marker = join(project,'testlab.workspace.json');
+  for (const path of ['packages/质量 验证/v2.1','suite-' + Date.now() + '/api']) {
+    const suite = join(project,path);
+    mkdirSync(suite,{recursive:true});
+    writeFileSync(marker, JSON.stringify({directory:path}));
+    const digest = configure(suite,'/selected-' + requests.length);
+    assert.equal(await selection(),'configured');
+    assert.equal((await request(rootDigest)).isError,true);
+    assert.equal(JSON.parse((await request(digest)).content[0].text).status,200);
+    const inspected = inspectProject({root:project, dirs:[]},null,{},testsDirectory(project));
+    assert.equal(inspected.tests,realpathSync(suite));
+    assert.ok(inspected.summary.tests.includes(path));
+  }
+  for (const directory of ['..','./testlab','foo/../testlab',project,'C:/outside','testlab\\a','missing','a//b','.git','COM1.log']) {
+    writeFileSync(marker,JSON.stringify({directory}));
+    assert.throws(()=>testsDirectory(project),/INVALID_TEST_WORKSPACE/);
+    assert.equal(await selection(),'unavailable');
+    assert.equal((await request(rootDigest)).isError,true);
+  }
+  if (process.platform !== 'win32') {
+    symlinkSync(nested,join(project,'other'));
+    writeFileSync(marker,JSON.stringify({directory:'other'}));
+    assert.throws(()=>testsDirectory(project),/INVALID_TEST_WORKSPACE/);
+    rmSync(marker);
+    symlinkSync(join(project,'testlab.environments.json'),marker);
+    assert.equal(await selection(),'unavailable');
+  }
+  rmSync(marker);
+  assert.deepEqual(requests, ['/nested/items','/root/items','/selected-2/items','/selected-3/items']);
   team = join(project, 'unreviewed');
   assert.equal(await selection(), 'unavailable');
   const work = join(profile, 'testlab', 'abc123', 'teams', 'member', 'draft');

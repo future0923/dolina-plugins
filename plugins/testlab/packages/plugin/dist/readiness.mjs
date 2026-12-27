@@ -113,7 +113,7 @@ export async function appCheck(service,{platform,app,device},owner) {
 export function probeNext(devices) {
   if(!devices.length)return '尚无已登记设备。先用 device_list 核实在线目标，沿用用户已选真机，未选定才问。';
   if(devices.some(d=>d.state==='installed'))return '指定版本先核对构建回执。沿用用户已选真机，未选定才问。用 explore_start 启动已装应用，再用 explore_act 的 snapshot 验证页面。';
-  if(devices.some(d=>d.state==='busy'))return '设备正被占用。先结束自己的探索或等待当前运行释放，不要重复启动。';
+  if(devices.some(d=>d.state==='busy'))return '设备正被占用。先结束自己已完成的探索。已有任务沿用 nextForResult 等待。新用例已准备且获授权时，可用 run_start 指定原设备和应用排队一次。释放后重新核实安装状态，不要抢占或重复启动。';
   if(devices.some(d=>d.state==='unauthorized'))return '设备尚未授权。请在设备上核对并允许本机连接后再检查。';
   if(devices.every(d=>d.state==='offline'))return '先用 device_list 核实设备连接、解锁和模拟器启动状态，恢复后再查安装情况。';
   if(devices.some(d=>d.state==='unknown'))return '安装状态未知，先检查设备授权、工具和错误证据，不能假定应用缺失。';

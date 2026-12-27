@@ -2,15 +2,44 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, lstatSync, readdirSync, readFileSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {basename, join, relative, resolve, sep} from 'node:path';
+import manifest from '../dolina-plugin.json' with {type: 'json'};
 
 export const configNames = ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'].map(ext => 'playwright.config.' + ext);
+const workspace = manifest.contributes.tools.testlab.http_request.target;
 const ignoredEntries = new Set(['.git', '.testlab-init', '.DS_Store']);
 export const platformLabels = {ios: 'iOS', android: 'Android'};
 
-// A dedicated test project keeps the suite at its root. Beside app code the suite lives in testlab/.
+// A project can select its own suite. A broken selection must never silently
+// switch to another suite, including one with an identically named environment.
+export function configuredDirectory(project) {
+  const {file,key} = workspace.directoryConfig;
+  const marker = join(project,file);
+  const info = lstatSync(marker,{throwIfNoEntry:false});
+  if (!info) return;
+  if (!info.isFile() || info.isSymbolicLink() || info.size > 65536 || info.nlink !== 1)
+    throw Error('INVALID_TEST_WORKSPACE · 请检查项目根目录的 ' + file);
+  let path;
+  try { path = JSON.parse(readFileSync(marker,'utf8'))?.[key]; } catch {}
+  const invalid = () => Error('INVALID_TEST_WORKSPACE · ' + file + ' 中的 ' + key + ' 需要指向项目内已有的测试目录');
+  if (typeof path !== 'string' || [...path].length > 4096) throw invalid();
+  let dir = realpathSync(project);
+  for (const part of path.split('/')) {
+    const stem = part.split('.')[0].trimEnd();
+    if (!part || part.trim() !== part || [...part].length > 255 || part.endsWith('.') ||
+        /^\.git$/i.test(part) || /[\p{Cc}\u2028-\u202e\u2066-\u2069\\:<>"|?*]/u.test(part) ||
+        /^(?:con|aux|nul|prn|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i.test(stem)) throw invalid();
+    dir = join(dir,part);
+    const entry = lstatSync(dir,{throwIfNoEntry:false});
+    if (!entry?.isDirectory() || entry.isSymbolicLink() || realpathSync(dir) !== dir) throw invalid();
+  }
+  return dir;
+}
+
 export function testsDirectory(project) {
+  const selected = configuredDirectory(project);
+  if (selected) return selected;
   if (configNames.some(name => existsSync(join(project, name)))) return project;
-  const nested = join(project, 'testlab');
+  const nested = join(project, workspace.subdirectory);
   if (existsSync(nested)) return nested;
   let entries = [];
   try { entries = readdirSync(project); } catch {}
@@ -40,7 +69,7 @@ function optionalRef(repository, ...args) {
   try { return git(repository, ...args); } catch { return null; }
 }
 
-const skippedFolders = new Set(['node_modules', 'Pods', 'build', 'DerivedData', 'Carthage', 'vendor', 'testlab']);
+const skippedFolders = new Set(['node_modules', 'Pods', 'build', 'DerivedData', 'Carthage', 'vendor', workspace.subdirectory]);
 const serviceMarkers = ['package.json', 'go.mod', 'pom.xml', 'pyproject.toml', 'requirements.txt', 'Cargo.toml'];
 
 function folders(directory) {
@@ -189,9 +218,20 @@ function gitDetail(summary, used, targets) {
   return lines.length ? [...lines, '本地 ' + gitLine(summary)].join('\n') : gitLine(summary);
 }
 
+function localSuite(project, tests) {
+  if (tests === project) return;
+  const standard = tests === join(project,workspace.subdirectory);
+  const root = standard ? project : realpathSync(project);
+  const path = relative(root,tests);
+  if (!path || path === '..' || path.startsWith('..' + sep) || resolve(root,path) !== tests) return;
+  if (!standard && configuredDirectory(root) !== tests) return;
+  return '`' + path.split(sep).join('/').replaceAll('`','\\`') + '/`';
+}
+
 function singleCard(name, tests, project, summary, platforms, split, targets) {
   const waiting = split && !summary;
-  const rows = [{label: '测试代码', text: tests === project ? '整个项目' : tests !== join(project,'testlab') ? '团队工作副本' : existsSync(tests) ? '`testlab/`' : '`testlab/` · 第一次写用例时新建'}];
+  const suite = localSuite(project,tests);
+  const rows = [{label: '测试代码', text: tests === project ? '整个项目' : !suite ? '团队工作副本' : existsSync(tests) ? suite : suite + ' · 第一次写用例时新建'}];
   if (waiting) {
     rows.push({label: '业务源码', text: '这个项目只有测试代码，没找到 iOS 或 Android 工程'});
   } else {
@@ -216,7 +256,10 @@ function directoriesCard(name, tests, project, directories, pending, targets) {
     const offered = waiting && entry.found[waiting.platform];
     if (offered) used.push(waiting.platform);
     const roles = used.map(id => `${platformLabels[id]} · \`${entry.found[id].build}\``);
-    if (entry.directory === project) roles.unshift(tests === project ? '主目录 · 测试代码' : tests === join(project,'testlab') ? '主目录 · 测试代码 `testlab/`' : '主目录');
+    if (entry.directory === project) {
+      const suite = localSuite(project,tests);
+      roles.unshift(tests === project ? '主目录 · 测试代码' : suite ? '主目录 · 测试代码 ' + suite : '主目录');
+    }
     const unused = !roles.length && (entry.found.ios || entry.found.android) && !offered;
     const role = roles.join(' · ') || (entry.found.service && !unused ? '接口服务' : '不参与构建');
     return {
@@ -292,7 +335,7 @@ export function inspectProject({root, name, dirs}, binding, picks, tests = tests
     ? sources.sourceRepository.repository : null;
   const checkout = binding || (configured !== directories[0].summary.repository && configured);
   let card;
-  const testsLabel = tests === root ? '整个项目' : tests === join(root,'testlab') ? '`testlab/`' : '团队工作副本';
+  const testsLabel = tests === root ? '整个项目' : localSuite(root,tests) ?? '团队工作副本';
   let summary;
   if (directories.length > 1 && !(binding && !pending.length && !Object.keys(platforms).length)) {
     card = directoriesCard(title, tests, root, directories, pending, targets);
