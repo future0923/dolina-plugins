@@ -2,6 +2,7 @@ import { lstat, open } from 'node:fs/promises';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import {privatePath} from './location.mjs';
+import {validHealthPath} from './team-files.mjs';
 import { join } from 'node:path';
 
 // Keep per-user credentials and synthetic fixture inputs outside the shared suite.
@@ -167,7 +168,9 @@ export async function environmentSummary(project,service) {
       });
       return {name,authentication:account?.authorization?'configured':'none',fixtures:Object.keys(account?.fixtures??{}),...(profiles.length&&{profiles})};
     });
-    return {state:names.length?'configured':'missing',names,accounts};
+    const healthChecks=names.filter(name=>validHealthPath(entries[name].healthPath))
+      .map(environment=>({environment,path:entries[environment].healthPath}));
+    return {state:names.length?'configured':'missing',names,accounts,...(healthChecks.length&&{healthChecks})};
   } catch(e) {return {state:e.code==='ENOENT'?'missing':'invalid',names:[]};}
 }
 
@@ -178,6 +181,39 @@ function environmentURL(baseURL,path){
   const url = new URL(base.pathname.replace(/\/$/, '') + path, base.origin);
   if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/$/, '') + '/')) throw Error('接口超出环境范围');
   return url;
+}
+
+// A host observation only. Do not read the body, follow redirects, load an
+// account, or turn the result into a verdict about the app or the device.
+export async function healthCheck(project,args,binding) {
+  const {environment,path,method='GET',authenticated=false}=args;
+  if (args.health!==true || !['GET','HEAD'].includes(method) || authenticated!==false ||
+      typeof environment!=='string' || !environment || !validHealthPath(path) ||
+      Object.keys(args).some(key=>!['environment','path','method','health','authenticated'].includes(key)))
+    throw Error('HEALTH_CHECK_SCOPE · 仅支持已配置的匿名 GET 或 HEAD 健康检查');
+  if (typeof binding!=='string' || !binding) throw Error('HEALTH_CHECK_BINDING · 需要已审批的环境配置');
+  let url;
+  try {
+    const entries=await readEnvironments(project,binding);
+    const entry=Object.hasOwn(entries,environment)&&entries[environment];
+    if (entry?.healthPath!==path || typeof entry.baseURL!=='string') throw Error();
+    url=environmentURL(entry.baseURL,path);
+  } catch {
+    throw Error('HEALTH_CHECK_CONFIG · 请核对当前环境、健康检查路径及审批时的配置');
+  }
+  const started=performance.now();
+  const signal=AbortSignal.timeout(3000);
+  let status,classification;
+  try {
+    const response=await fetch(url,{method,redirect:'manual',credentials:'omit',cache:'no-store',signal});
+    status=response.status;
+    classification=status<300?'ok':status<400?'redirect':[401,403].includes(status)?'auth_required':
+      status<500?'client_error':'server_error';
+    await response.body?.cancel().catch(()=>{});
+  } catch {
+    classification=signal.aborted?'timeout':'network_error';
+  }
+  return {source:'host',classification,...(status!==undefined&&{status}),elapsedMs:Math.round(performance.now()-started)};
 }
 
 export async function httpRequest(project, {environment, path, method = 'GET',body,authenticated=false,account:alias}, binding,account,guard) {

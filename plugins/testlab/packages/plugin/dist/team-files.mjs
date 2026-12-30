@@ -45,7 +45,7 @@ function flows(value) {
   if (!Array.isArray(value) || value.length > 128) throw Error('流程必须是长度不超过 128 的数组');
   const ids = new Set();
   return Array.from(value, flow => {
-    if (!only(flow, ['id','title','projects','grep','repeat','retries','independentDevices','requiredChecks','requiredChecksByProject'])) throw Error('流程字段无效');
+    if (!only(flow, ['id','title','projects','grep','repeat','retries','independentDevices','requiredChecks','requiredChecksByProject','special','restoreWrites'])) throw Error('流程字段无效');
     const {id,title,projects,grep,repeat,retries} = flow;
     if (typeof id !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(id) || id.includes('..') ||
         id in Object.prototype || id === 'prototype' || ids.has(id)) throw Error('流程 ID 无效或重复');
@@ -64,7 +64,14 @@ function flows(value) {
           !Object.values(requiredChecksByProject).every(checks))) throw Error('流程的验收项无效');
     if (Object.hasOwn(flow,'independentDevices') && typeof flow.independentDevices!=='boolean')
       throw Error('请明确设备与测试数据是否独立');
+    for(const key of ['special','restoreWrites']){
+      if(Object.hasOwn(flow,key)&&typeof flow[key]!=='boolean')throw Error('流程标记必须是布尔值');
+    }
+    if(flow.restoreWrites&&(!/^@[\w.-]+\$$/.test(grep)||retries||repeat>1||
+        !projects.every(p=>p==='android'||p==='ios')))
+      throw Error('恢复写入提示仅适用于单次、无重试、精确标签的移动用例');
     return {id,title,projects:[...projects],...(flow.independentDevices!==undefined && {independentDevices:flow.independentDevices}),...(requiredChecks&&{requiredChecks}),
+      ...(flow.special===true&&{special:true}),...(flow.restoreWrites===true&&{restoreWrites:true}),
       ...(requiredChecksByProject&&{requiredChecksByProject}), ...(grep !== undefined && {grep}),
       ...(repeat !== undefined && {repeat}), ...(retries !== undefined && {retries})};
   });
@@ -108,6 +115,13 @@ function checkText(text) {
   }
 }
 
+// A shared probe declares a static path under the environment's existing base.
+// Reject URL overrides, query strings and encoded or relative path segments.
+export function validHealthPath(path) {
+  return typeof path==='string' && path.length<=256 && /^\/[a-zA-Z0-9_.~-]+(?:\/[a-zA-Z0-9_.~-]+)*\/?$/.test(path)
+    && !path.split('/').some(part=>part==='.'||part==='..');
+}
+
 function checkContent(path, content) {
   checkText(content);
   if (!path.endsWith('.json')) return;
@@ -119,7 +133,8 @@ function checkContent(path, content) {
   if (path === 'package.json' || path === 'kit/package.json') checkPackage(data);
   if (path === 'testlab.environments.json') {
     if (!plain(data) || Object.values(data).some(entry => {
-      if (!only(entry,['baseURL']) || typeof entry.baseURL !== 'string' || !URL.canParse(entry.baseURL)) return true;
+      if (!only(entry,['baseURL','healthPath']) || typeof entry.baseURL !== 'string' || !URL.canParse(entry.baseURL)) return true;
+      if (Object.hasOwn(entry,'healthPath') && !validHealthPath(entry.healthPath)) throw Error('健康检查需要环境内的静态路径');
       const url = new URL(entry.baseURL);
       return !['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash;
     })) throw Error('共享环境只允许不含凭据和查询参数的 HTTP 地址');

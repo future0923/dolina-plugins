@@ -46,6 +46,33 @@ function mobileFixture(t) {
  }
  return {...f,root,file,addWrite,guard};
 }
+test('daily startup skips attachment scans and preview shares one size summary across runs and traces',t=>{
+ const {s,now,add,call}=fixture(t);
+ const run=add(1),empty=add(1),trace=randomUUID();
+ const insert=s.db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?)');
+ insert.run(randomUUID(),run,'image/png',null,0);
+ insert.run(randomUUID(),empty,'image/png',Buffer.alloc(0),0);
+ insert.run(randomUUID(),'explore:'+trace,'image/png',Buffer.alloc(23),0);
+ s.db.prepare('INSERT INTO explorations VALUES(?,?)').run(trace,JSON.stringify({
+   state:'ended',ended:now-DAY,image:'abcd',actions:[]
+ }));
+ const prepare=s.db.prepare.bind(s.db);
+ const scans=[];
+ s.db.prepare=sql=>{
+   if(/FROM\s+artifacts\b/i.test(sql))scans.push(sql);
+   return prepare(sql);
+ };
+ opened(s,now+DAY);
+ assert.equal(scans.length,0);
+ const view=call();
+ const row=id=>view.items.find(i=>i.id===id);
+ assert.equal(scans.length,1);
+ assert.equal(row(run).files,Buffer.byteLength('image bytes'));
+ assert.equal(row(run).purged,true);
+ assert.equal(row(empty).purged,false);
+ assert.equal(row(trace).files,27);
+ assert.equal(call().token,view.token);
+});
 test('retention waits for account and data claims even without a final runner event',t=>{
  const {s,now,call,root,file,guard,addWrite}=mobileFixture(t);
  const original=addWrite(),recovery=addWrite(8,'debug',original),other=addWrite();

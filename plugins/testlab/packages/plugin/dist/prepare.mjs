@@ -10,6 +10,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {trackApp} from './readiness.mjs';
 import {lockDevice} from './device-lock.mjs';
 import {deviceList} from './devices.mjs';
+import {syncDevices} from './device-catalog.mjs';
 import {simulatorReady} from './fleet.mjs';
 import {resolveSource} from './source-config.mjs';
 import {detectXcodeTool,toolEnv} from './xcode-tools.mjs';
@@ -21,8 +22,9 @@ const command=async (bin,args,signal,timeout=15000)=>
 const sim=(args,signal,timeout)=>command('/usr/bin/xcrun',['simctl',...args],signal,timeout);
 
 export async function registeredSimulators(service) {
+  const {devices,issues}=await deviceList({simulatorPlatforms:['ios']});
+  syncDevices(service,devices,issues,'ios');
   const registered=new Set(service.db.prepare('SELECT * FROM devices ORDER BY rowid').all().map(row=>row.key));
-  const {devices}=await deviceList({simulatorPlatforms:['ios']});
   return devices.filter(item=>registered.has('ios:'+item.id));
 }
 
@@ -97,7 +99,7 @@ async function prepare(service,job,source,key) {
     const spec=source.platforms.ios;
     if(spec.physical) {
       const entry=service.db.prepare('SELECT model FROM devices WHERE key=?').get('ios:'+job.device);
-      if(!entry||JSON.parse(entry.model).kind!=='device'||!(await deviceList()).devices.some(d=>d.id===job.device&&d.platform==='ios'&&d.kind==='device'&&d.state==='device'))
+      if(!entry||JSON.parse(entry.model).kind!=='device'||!(await deviceList({platforms:['ios']})).devices.some(d=>d.id===job.device&&d.platform==='ios'&&d.kind==='device'&&d.state==='device'))
         throw Error('IPHONE_OFFLINE · 请先连接、解锁并登记指定的 iPhone');
     } else {
       const item=(await registeredSimulators(service)).find(s=>s.id===job.device);

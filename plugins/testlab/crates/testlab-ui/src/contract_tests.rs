@@ -272,6 +272,7 @@ struct Replay {
     experience: Mutex<Option<Value>>,
     screenshots: HashMap<(String, String), Value>,
     devices: Mutex<Vec<Value>>,
+    fleet_partial: Mutex<Option<Value>>,
     locked: Mutex<bool>,
     candidates: Vec<Value>,
     trace: Mutex<Value>,
@@ -365,9 +366,18 @@ impl Tools for Replay {
                 Err("read failed".into())
             }
             "workspace_snapshot" if self.split => match args["section"].as_str() {
-                Some("open" | "overview") => Ok(json!({"split":true,"runs":list(),"catalog":self.catalog,"catalogIssue":self.catalog_issue,
+                Some("open" | "overview") => Ok(json!({"split":true,"fleetScope":"test","runs":list(),"catalog":self.catalog,"catalogIssue":self.catalog_issue,
                     "mysql":self.team_cases.is_some()})),
                 Some("cases") => Ok(json!({"teamCases":self.team_cases})),
+                Some("launchOptions") if args["catalogKey"] == "hotplug" => {
+                    let pending = args["platform"] != "android" || args["refresh"] == true;
+                    let targets = if pending {
+                        vec![]
+                    } else {
+                        self.devices.lock().unwrap().clone()
+                    };
+                    Ok(json!({"split":true,"environment":"device","checking":pending,"targets":targets}))
+                }
                 Some("launchOptions") if args["catalogKey"]=="two" => Ok(json!({"environment":"local","targets":[]})),
                 Some("launchOptions") => Ok(json!({"environment":"device","testData":true,"checking":args["refresh"]==false,"targets":[
                     {"platform":"android","device":"off","name":"Offline","unavailable":"离线"},
@@ -380,7 +390,9 @@ impl Tools for Replay {
                 Some("deviceStatus") if !self.candidates.is_empty() => Ok(json!({
                     "devices":*self.devices.lock().unwrap(),"candidates":self.candidates
                 })),
-                Some("devices" | "deviceStatus") => Ok(json!({"pending":true})),
+                Some("devices") => Ok(self.fleet_partial.lock().unwrap().clone()
+                    .unwrap_or(json!({"pending":true}))),
+                Some("deviceStatus") => Ok(json!({"pending":true})),
                 _ => panic!("unexpected snapshot arguments: {args}"),
             },
             "workspace_snapshot" => Ok(
@@ -1936,6 +1948,74 @@ mod visual {
     }
 
     #[gpui_kit::test]
+    fn catalog_launch_refreshes_an_open_picker_without_waiting_for_ios(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            split: true,
+            catalog: Some(json!([
+                {"title":"Mobile","projects":["android","ios"],"published":true,"catalogKey":"hotplug"}
+            ])),
+            reports: vec![serde_json::from_str(REPORTS[1]).unwrap()],
+            devices: Mutex::new(vec![json!({
+                "platform":"android","device":"usb-only","name":"USB phone","unavailable":"检查 USB 调试"
+            })]),
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(390.), px(850.)));
+        ready(&mut window, &view, |p| p.loaded);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-launch-now-0", cx);
+        });
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(350));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(("tl-launch-platform", 1usize), cx);
+            w.render_frame(cx);
+            w.click(("tl-launch-pick", 0usize), cx);
+        });
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(150));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-launch-menu");
+            w.click(("tl-launch-option", 0usize), cx);
+            w.render_frame(cx);
+            w.find("tl-launch-menu");
+        });
+        replay.devices.lock().unwrap().push(json!({
+            "platform":"android","device":"new","name":"Connected phone","appId":"com.example"
+        }));
+        window.executor().advance_clock(Duration::from_millis(950));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("tl-launch-menu");
+            w.press("down", cx);
+            w.render_frame(cx);
+            w.press("enter", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("tl-launch-menu").is_none());
+            w.click("tl-launch-submit", cx);
+        });
+        window.run_until_parked();
+        let calls = replay.calls.lock().unwrap();
+        assert!(calls.iter().any(|(_, a)| {
+            a["section"] == "launchOptions" && a["platform"] == "android"
+                && a["watch"] == true && a["refresh"] == false
+        }));
+        let (_, args) = calls.iter().find(|(tool, _)| tool == "run_start").unwrap();
+        assert_eq!(args["androidDevice"], "new");
+        assert_eq!(args["projects"], json!(["android"]));
+        assert!(args.get("iosDevice").is_none());
+    }
+
+    #[gpui_kit::test]
     fn catalog_launch_pairs_targets_and_scopes_consent_to_this_run(cx: &mut TestAppContext) {
         let scope = sdk::Scope::default();
         let mut report: Value = serde_json::from_str(REPORTS[1]).unwrap();
@@ -2334,6 +2414,67 @@ mod visual {
             ]
         );
         window.update(|_, cx| assert!(page(&view, cx).overview.devices.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn remove_simulator_during_poll_keeps_other_cards_until_both_platforms_reply(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let avd = json!({"platform":"android","id":"avd","name":"A","kind":"emulator","state":"offline"});
+        let sim = json!({"platform":"ios","id":"sim","name":"B","kind":"simulator","state":"offline"});
+        let keep = json!({"platform":"ios","id":"keep","name":"C","kind":"simulator","state":"idle"});
+        let replay = Arc::new(Replay {
+            split: true,
+            devices: Mutex::new(vec![keep.clone(), avd.clone(), sim.clone()]),
+            candidates: vec![sim.clone()],
+            ..Default::default()
+        });
+        let (_probe, handle, view) = catalog_window(&scope, &replay, cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded && !p.fleet_loading);
+        *replay.fleet_partial.lock().unwrap() = Some(json!({
+            "pending":true, "partial":true, "platforms":["android"], "devices":[avd]
+        }));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-tab-2", cx);
+        });
+        window.run_until_parked();
+        window.update(|w, cx| {
+            assert!(page(&view, cx).fleet_loading);
+            assert_eq!(page(&view, cx).overview.devices.len(), 3);
+            w.render_frame(cx);
+            PICK.set("从项目移除");
+            w.right_click("tl-device-sim", cx);
+        });
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            *replay.fleet_partial.lock().unwrap() = Some(json!({
+                "pending":true, "partial":true, "platforms":["android"], "devices":[avd,sim]
+            }));
+            w.click("tl-reset-confirm", cx);
+        });
+        window.run_until_parked();
+        let assert_stable = |p: &Page| {
+            assert_eq!(p.overview.devices.len(), 2);
+            assert_eq!(p.overview.devices[0].id, "keep");
+            assert_eq!(p.overview.devices[1].id, "avd");
+        };
+        for _ in 0..3 {
+            window.update(|_, cx| {
+                let p = page(&view, cx);
+                assert!(p.fleet_loading && !p.device_busy);
+                assert_stable(p);
+            });
+            ready(&mut window, &view, |p| !p.fleet_loading);
+            window.update(|w, cx| {
+                assert_stable(page(&view, cx));
+                view.update(cx, |ws, cx| ws.load_test_reports(None, w, cx));
+            });
+            window.run_until_parked();
+        }
+        ready(&mut window, &view, |p| !p.fleet_loading);
+        window.update(|_, cx| assert_stable(page(&view, cx)));
     }
 
     #[gpui_kit::test]
@@ -3746,6 +3887,173 @@ mod visual {
                 .count(),
             1
         );
+    }
+
+    // The list measures rows above the viewport before they are painted.
+    // Entering a cold receipt by a small wheel delta must not push the
+    // next message down by the height of the newly loaded screenshot.
+    struct ExploreHistory(Service, Entity<MessageScrollerState>, String);
+    impl Render for ExploreHistory {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let service = self.0.clone();
+            let output = self.2.clone();
+            MessageScroller::new("trace-chat", self.1.clone(), move |i, w, cx| match i {
+                1 => div()
+                    .w_full()
+                    .child(
+                        SURFACE.card.unwrap()(
+                            service.clone(),
+                            "history".into(),
+                            "explore_start",
+                            &output,
+                            w,
+                            cx,
+                        )
+                        .unwrap(),
+                    )
+                    .into_any_element(),
+                2 => div()
+                    .id("after-trace")
+                    .test_support()
+                    .h(px(160.))
+                    .child("next")
+                    .into_any_element(),
+                _ => div().h(px(1400.)).into_any_element(),
+            })
+            .size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn exploration_history_scroll_keeps_next_message_in_position(cx: &mut TestAppContext) {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(39, 84))
+            .unwrap();
+        for (width, size, legacy) in [
+            (790., [390, 844], true),
+            (790., [1080, 2400], false),
+            (420., [390, 844], false),
+        ] {
+            let id = "c55c7e53-29d7-40ca-bdc2-a9a467facb21";
+            let mut receipt = json!({"sessionId":id});
+            if !legacy {
+                receipt["screenSize"] = json!(size);
+            }
+            let service = Arc::new(Replay {
+                trace: Mutex::new(json!({
+                    "sessionId":id, "deviceName":"Fixture", "app":"example", "state":"ended",
+                    "started":now_ms()-9000, "ended":now_ms(), "expires":now_ms()+9900,
+                    "screenSize":size,"image":STANDARD.encode(&jpeg),
+                    "actions":[{"action":"tap","label":"Continue","duration":45,"outcome":"done"}]
+                })),
+                ..Default::default()
+            })
+            .service();
+            let (handle, outer) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                let outer = cx.new(|cx| MessageScrollerState::new(4, cx));
+                let (handle, _) = gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                    cx.new(|_| ExploreHistory(service, outer.clone(), receipt.to_string()))
+                })
+                .unwrap();
+                (handle, outer)
+            });
+            let mut window = VisualTestContext::from_window(handle, cx);
+            window.simulate_resize(gpui_kit::size(px(width), px(610.)));
+            window.run_until_parked();
+            for pass in 0..2 {
+                let expected = window.update(|w, cx| {
+                    outer.update(cx, |s, cx| s.scroll_to_item(2, cx));
+                    w.render_frame(cx);
+                    let start = w.find("after-trace").bounds().top();
+                    w.scroll(
+                        "after-trace",
+                        gpui_kit::ScrollDelta::Pixels(point(px(0.), px(22.))),
+                        cx,
+                    );
+                    start + px(22.)
+                });
+                window.run_until_parked();
+                window.update(|w, cx| {
+                    w.render_frame(cx);
+                    w.simulate_next_frame(cx);
+                    w.render_frame(cx);
+                    let after = w.find("after-trace").bounds().top();
+                    assert!(
+                        (f32::from(after - expected)).abs() <= 2.,
+                        "width {width} pass {pass} expected {expected:?} got {after:?}"
+                    );
+                    assert!(!outer.read(cx).is_following_tail());
+                    outer.update(cx, |s, cx| s.scroll_to_end(cx));
+                    w.render_frame(cx);
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn directory_card_reentry_keeps_the_next_row_at_the_same_height(cx: &mut TestAppContext) {
+        struct History(Service, bool);
+        impl Render for History {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let receipt = json!({"card":{
+                    "title":"源码目录","status":{"tone":"done","text":"已记住"},
+                    "dirs":(0..5).map(|i|json!({"name":format!("repo-{i}"),
+                        "role":"移动端源码","detail":"main"})).collect::<Vec<_>>()
+                }})
+                .to_string();
+                v_flex()
+                    .w_full()
+                    .when(self.1, |parent| {
+                        parent.child(
+                            SURFACE.card.unwrap()(
+                                self.0.clone(),
+                                "inspect".into(),
+                                "project_inspect",
+                                &receipt,
+                                w,
+                                cx,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .child(div().id("after-folders").test_support().h(px(40.)))
+            }
+        }
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| History(Arc::new(Replay::default()).service(), true))
+            })
+            .unwrap()
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        for width in [790., 420., 790.] {
+            window.simulate_resize(gpui_kit::size(px(width), px(960.)));
+            window.run_until_parked();
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                w.simulate_next_frame(cx);
+                w.render_frame(cx);
+                let original = w.find("after-folders").bounds().top();
+                view.update(cx, |v, cx| {
+                    v.1 = false;
+                    cx.notify()
+                });
+                for _ in 0..3 {
+                    w.render_frame(cx);
+                    w.simulate_next_frame(cx);
+                }
+                assert!(w.find("after-folders").bounds().top() < original);
+                view.update(cx, |v, cx| {
+                    v.1 = true;
+                    cx.notify()
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("after-folders").bounds().top(), original);
+            });
+        }
     }
 
     struct Explore(Service, bool);

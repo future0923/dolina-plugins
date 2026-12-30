@@ -228,3 +228,40 @@ test('returned adapter methods prove actual worker inputs without crediting unca
     assert.equal(evidence.some(e=>e.state==='passed'),name!=='adapter.unused');
   }
 });
+
+test('inline object arguments keep separate worker evidence for each method and call site',async t=>{
+  const {tests,start,wait,service}=fixture(t);
+  writeFileSync(join(tests,'helpers','amount.ts'),[
+    "import {price} from './price';",
+    "function read(adapter){return adapter.pick()}",
+    "export function amount(){",
+    "  const first=read({pick(){return price},unused(){throw Error()}});",
+    "  if(!price)read({pick(){throw Error()}});",
+    "  return first+price;",
+    "}"
+  ].join('\n'));
+  const result=await wait(start());
+  assert.equal(result.cases[0].attempts[0].code.state,'matched');
+  assert.ok(lookup(service,{helper}).matches[0].evidence.some(e=>e.state==='passed'));
+  const {rows}=(await load('code-index')).indexSuite(tests);
+  const callbacks=rows.filter(row=>row.name.startsWith('read.argument.'));
+  assert.equal(callbacks.length,3);
+  assert.equal(new Set(callbacks.map(row=>row.id)).size,3);
+  const end=service.db.prepare("SELECT body FROM events WHERE json_extract(body,'$.kind')='case.end'").get();
+  const hits=new Set(JSON.parse(end.body).helpers.map(([key])=>key));
+  for(const row of callbacks)assert.equal(hits.has(row.key),row.line===4&&row.name.endsWith('.pick'));
+});
+
+test('an unresolved computed method in an argument still prevents complete worker evidence',async t=>{
+  const {tests,start,wait}=fixture(t);
+  writeFileSync(join(tests,'helpers','amount.ts'),[
+    "import {price} from './price';",
+    "function read(adapter){return adapter.pick()}",
+    "const key='pick';",
+    "export function amount(){return read({[key](){return price*2}})}"
+  ].join('\n'));
+  const result=await wait(start());
+  assert.equal(result.run.state,'passed');
+  assert.equal(result.cases[0].attempts[0].code.incomplete,true);
+  assert.equal(result.cases[0].attempts[0].code.state,'unknown');
+});

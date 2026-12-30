@@ -1,5 +1,6 @@
+import {usbPhoneHints,matchesUsbPhone} from './devices.mjs';
 import {ensureAndroidScreen} from './android-screen.mjs';
-import {inventory,probeInstallation,requireInstalled,targetApp,validApp} from './readiness.mjs';
+import {blockedPhones,discoverDevices,inventory,probeInstallation,requireInstalled,targetApp,validApp} from './readiness.mjs';
 import {iosDriver} from './ios-driver.mjs';
 import {lockDevice} from './device-lock.mjs';
 import {platformLabels} from './source-config.mjs';
@@ -55,7 +56,7 @@ const validDevice=(platform,id)=>typeof id==='string'&&(platform==='ios'?
 const appKey=platform=>'TESTLAB_'+platform.toUpperCase()+'_APP_ID';
 const registered=(service,platform,id)=>{
   const row=service.db.prepare('SELECT model FROM devices WHERE key=?').get(platform+':'+id);
-  if(!row)throw Error('DEVICE_UNREGISTERED · 请先登记 '+platformLabels[platform]+' 设备');
+  if(!row)throw Error('DEVICE_UNREGISTERED · 未发现 '+platformLabels[platform]+' 设备，请核对连接和调试授权');
   return JSON.parse(row.model);
 };
 
@@ -120,7 +121,8 @@ export function catalogTargets(service,mobile,catalogKey,environment) {
   return options;
 }
 
-// Dialog reads can share a recent device-page scan and successful app probes.
+// Compatibility for non-incremental dialogs. New interactive reads below
+// always scan on open, independently of cached dashboard projections.
 // Neither run preflight nor the user's historical selection uses this cache.
 const dialogs=new WeakMap();
 const dialogTTL=10_000;
@@ -140,10 +142,50 @@ function dialogInventory(service,devices) {
   return next;
 }
 
+// The host serializes reads on a single transport. Start a fresh job per
+// platform, return promptly and collect it without holding up the other OS.
+// Never place application details from one project or team in another.
+const jobs=new WeakMap();
+function platformOptions(service,entries,catalogKey,poll,{platform,watch,epoch}) {
+  const {team,tests,db}=service;
+  let pending=jobs.get(service);
+  if(!pending)jobs.set(service,pending=new Map());
+  const key=JSON.stringify([catalogKey,platform]);
+  let item=pending.get(key);
+  if(item&&(item.team!==team||item.tests!==tests||item.db!==db))item=undefined;
+  const now=Date.now();
+  const collect=poll&&item&&now-item.at<45_000;
+  // A watch collects the same job until a transport changes. Periodic
+  // inventory checks also catch USB-only or iOS phones without ADB events.
+  if(collect&&watch&&item.result&&item.epoch===epoch&&now-item.at<(platform==='android'?4000:7000))
+    return {unchanged:true,environment:'',targets:[]};
+  if(!collect||(watch&&item.result)) {
+    const previous=collect&&watch&&item.epoch===epoch?item:undefined;
+    const list=typeof entries==='function'?entries():entries;
+    const flow=list.find(e=>e.catalogKey===catalogKey)?.flow;
+    if(!deviceEnv.has(platform)||!flow?.projects.includes(platform))throw Error('用例已变化，请刷新用例后重新选择');
+    pending.delete(key);
+    if(pending.size>=16)pending.delete(pending.keys().next().value);
+    item={team,tests,db,at:now,epoch};
+    pending.set(key,item);
+    readLaunch(service,list,catalogKey,false,platform,item,previous).then(
+      result=>{item.result=result;},error=>{item.error=error;});
+  }
+  if(item.error)throw item.error;
+  return item.result??{checking:true,environment:'',targets:[]};
+}
+
+export async function launchOptions(service,entries,catalogKey,quick=false,request={}) {
+  const {platform}=request;
+  if(platform!==undefined&&platform!=='all')
+    return platformOptions(service,entries,catalogKey,quick,request);
+  return readLaunch(service,typeof entries==='function'?entries():entries,catalogKey,quick,platform);
+}
+
 // A catalogKey changes with *any* suite edit. The dialog can suggest a pair
 // across snapshots, but starting still requires the current key and explicit
 // choices. For receipts predating catalogId, require an unambiguous selector.
-export async function launchOptions(service,entries,catalogKey,quick=false) {
+async function readLaunch(service,entries,catalogKey,quick,scope,item,previous) {
   const flow=entries.find(e=>e.catalogKey===catalogKey)?.flow;
   if(!flow)throw Error('用例已变化，请刷新用例后重新选择');
   const platforms=flow.projects.filter(p=>deviceEnv.has(p));
@@ -171,18 +213,31 @@ export async function launchOptions(service,entries,catalogKey,quick=false) {
     history.set(platform,rows);
   }
   const environment=latest?.environment??'local';
+  // Determine the environment from the whole case, even when only one OS
+  // is refreshing. A platform's earlier run cannot change its companion.
+  const incremental=scope!==undefined;
+  let live;
+  if(incremental&&!quick)live=await discoverDevices(service,scope==='all'?undefined:scope);
   const devices=service.db.prepare('SELECT key,model FROM devices ORDER BY key').all()
     .map(({key,model})=>({...JSON.parse(model),key}))
-    .filter(d=>history.has(d.platform)&&validDevice(d.platform,d.id)&&d.key===d.platform+':'+d.id);
-  if(!devices.length)return {environment,targets:[]};
-  const cache=quick?undefined:dialogInventory(service,devices);
-  let live;
-  try {live=await cache?.live;}
+    .filter(d=>(!incremental||scope==='all'||scope===d.platform)&&history.has(d.platform)&&validDevice(d.platform,d.id)&&d.key===d.platform+':'+d.id);
+  if(live)devices.push(...blockedPhones(live,devices).filter(d=>history.has(d.platform)));
+  // USB evidence may explain a missing phone but cannot select one. Probe
+  // concurrently with app checks. Host identity is matched only in memory.
+  const usb=scope==='android'&&!quick&&(!service.inventory||service.usbPhoneHints)
+    ? (service.usbPhoneHints??usbPhoneHints)(live.devices,AbortSignal.timeout(1800)).catch(()=>[])
+    : [];
+  if(item)item.snapshot=JSON.stringify([environment,live,devices,
+    [...history].map(([platform,rows])=>[platform,rows[0]?.seq])]);
+  if(!devices.length&&!incremental)return {environment,targets:[]};
+  const cache=quick?undefined:incremental?{apps:new Map()}:dialogInventory(service,devices);
+  try {live??=await cache?.live;}
   catch(error) {
     if(dialogs.get(service)===cache)dialogs.delete(service);
     throw error;
   }
-  const groups=await Promise.all(devices.map(async model=>{
+  const sameInventory=previous&&previous.snapshot===item.snapshot;
+  const groups=sameInventory?previous.groups:await Promise.all(devices.map(async model=>{
     const {platform,id:device,kind}=model;
     const found=live?.devices.find(d=>d.id===device&&d.platform===platform&&d.kind===kind);
     const physical=kind==='device';
@@ -205,12 +260,28 @@ export async function launchOptions(service,entries,catalogKey,quick=false) {
     }
     return choices;
   }));
-  return {environment,targets:groups.flat(),...(quick&&{checking:true})};
+  if(item)item.groups=groups;
+  // Diagnostics describe this USB scan only. Keep them separate from the
+  // base choices so they disappear when a cable is disconnected.
+  const targets=groups.flat().map(choice=>({...choice}));
+  for(const hint of await usb) {
+    const prior=devices.find(d=>matchesUsbPhone(hint,d));
+    const known=prior&&targets.filter(d=>d.device===prior.id);
+    if(known?.length) {
+      for(const choice of known)if(choice.unavailable)choice.unavailable=hint.hint;
+    } else {
+      targets.push({platform:'android',device:hint.id,name:hint.name,physical:true,selected:false,
+        unavailable:hint.hint||'请检查 USB 调试'});
+    }
+  }
+  return {environment,targets,...(quick&&{checking:true}),...(incremental&&{split:true})};
 }
 
 async function unavailableTarget(service,live,platform,found,appId,apps) {
   if(!found&&live.issues?.some(i=>i.platform===platform))return '无法检查设备';
   if(found?.state==='unauthorized')return '设备未授权';
+  if(['no-permissions','no permissions'].includes(found?.state))return '请检查 USB 访问权限';
+  if(found?.state==='no-adb')return found.hint||'请检查 USB 调试';
   if(!['device','Booted'].includes(found?.state))return '离线';
   if(!appId)return '请先在会话中指定应用';
   const key=JSON.stringify([platform,found.kind,found.id,found.serial,appId]);
@@ -256,7 +327,15 @@ export function bindTargets(service,{mobile,options,owner,plan,planId,targets,pe
       if(plan)throw Error('源码运行不支持直接安装到真机，请按已有授权安装并核实应用，再用 appId 运行');
       if(!apps.get(selected))throw Error('APP_NOT_SELECTED · 请指定 '+platformLabels[platform]+' 的应用标识');
     }
-    bindings.push({platform,key,kind,selected,apps,automatic,requestedRevision:plan?.platforms[platform]?.revision??previous?.targets?.[platform]?.requestedRevision??branches[platform]?.branch});
+    // A saved build preference cannot identify the binary already installed
+    // on a device. Freeze it for context, separately from a source request.
+    // Retries inherit the original evidence, including legacy requirements.
+    const prior=previous?.targets?.[platform];
+    const installed=options.appIds?.[platform]??options.appId;
+    const branch=branches[platform]?.branch;
+    const requestedRevision=plan?.platforms[platform]?.revision??prior?.requestedRevision??(installed?undefined:branch);
+    const configuredRevision=prior?.configuredRevision??(installed?branch:undefined);
+    bindings.push({platform,key,kind,selected,apps,automatic,requestedRevision,configuredRevision});
   }
   return bindings;
 }
@@ -278,8 +357,8 @@ export async function preflightTargets(service,{bindings,env,plan,record,signal}
   const missing=[];
   // A simulator-only run needs neither devicectl nor a scan of the other platform.
   const scan=bindings.every(b=>b.kind==='simulator'||b.kind==='emulator')
-    ? {simulatorPlatforms:bindings.map(b=>b.platform)} : undefined;
-  for(const {platform,key,kind,selected,apps,automatic,requestedRevision} of bindings) {
+    ? {simulatorPlatforms:bindings.map(b=>b.platform)} : {platforms:bindings.map(b=>b.platform)};
+  for(const {platform,key,kind,selected,apps,automatic,requestedRevision,configuredRevision} of bindings) {
     signal?.throwIfAborted();
     const serial=env[key];
     const id=selected??automatic?.resolved??serial;
@@ -321,7 +400,7 @@ export async function preflightTargets(service,{bindings,env,plan,record,signal}
     else observed={state:!found?'offline':found.state==='unauthorized'?'unauthorized':
       ['device','Booted'].includes(found.state)?'ready':'offline'};
     signal?.throwIfAborted();
-    const evidence={platform,device:found?.id??id,...deviceDisplay(found),appId,requestedRevision,...observed,revisionVerified:false};
+    const evidence={platform,device:found?.id??id,...deviceDisplay(found),appId,requestedRevision,...(configuredRevision&&{configuredRevision}),...observed,revisionVerified:false};
     if(!['installed','ready'].includes(observed.state)) {
       record(evidence);
       try {await requireInstalled(found,appId,async()=>observed);}

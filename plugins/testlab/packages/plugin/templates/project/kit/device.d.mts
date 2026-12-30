@@ -70,7 +70,34 @@ export interface DeviceReadTiming {
 }
 export interface DeviceWait {timeoutMs?:number;intervalMs?:number;stableMs?:number}
 type PageCondition=(tree:DeviceTree)=>boolean;
-export interface PageWait extends DeviceWait {stopWhen?:PageCondition;observeOnly?:boolean}
+/** Android vertical scroll only. Synchronously identify the exposed native
+ * area on each dispatch frame. An unverified area blocks the gesture. */
+type ScrollRegion=(tree:DeviceTree)=>Rect|undefined;
+export type PageSignal='placeholder'|'loading'|'empty'|'error'|'auth-required'|'ready';
+export interface PageWait extends DeviceWait {
+  stopWhen?:PageCondition;
+  observeOnly?:boolean;
+  /** Pure synchronous observation of repeated misses. Never a verdict or an action. */
+  diagnose?:(tree:DeviceTree)=>PageSignal|undefined;
+  /** Publish only the fixed signal even in lab.sensitive and its tail. */
+  publishSensitiveSignal?:true;
+}
+/** One vertical scroll on a stable native viewport. Verify the same page,
+ * object and exposed scroll region in when. Never use for data synchronization. */
+export interface ViewportWait extends PageWait {
+  observeOnly?:false;
+  viewport:{direction:'up'|'down';when:PageCondition;region?:ScrollRegion};
+}
+interface EntryRoute {
+  /** Only declare a reversible exit from an independently known, idle
+   * native page. The entry rule must verify any hint on fresh frames.
+   * A backButton must match the unique iOS exit beside a centered title. */
+  entry:(tree:DeviceTree,suggestion?:string)=>'pending'|'unknown'|'back'|{tap:Locator}|{backButton:{title:string}};
+  assist?:{label:string,rule:string,observed:string,options:readonly string[]};
+}
+/** Explicit navigation only. No action for a passive wait or a readback
+ * following a tap. The original destination and deadline stay in force. */
+export type EntryWait=PageWait & EntryRoute & {intent:'entry';observeOnly?:false};
 /** May inspect visible matches only. Never proves absence, list completeness or actionability. */
 export function canInspectViewport(tree:DeviceTree):boolean;
 export function stateIn(tree:DeviceTree,locator:Locator):DeviceState;
@@ -86,10 +113,12 @@ export function accountTransition(device:Device,retry:number,op:'login'|'returnL
 }>;
 export function accountTransition(device:Device,retry:number,op:'loginVerified',accountTag:string):Promise<void>;
 export function preflightTestData(device:Device,retry:number,mode?:'write'|'verify'|'recover'):Promise<void>;
-export function claimTestData(device:Device,accountTag:string,retry:number,mode?:'write'|'verify'|'recover'):Promise<{active():boolean;trip(event:'open'):Promise<{salt:string,exclude:string[]}>;
+export function preflightTestData(device:Device,retry:number,mode:'write'|'verify',disposition:'keep-current'):Promise<'keep-current'>;
+export function claimTestData(device:Device,accountTag:string,retry:number,mode?:'write'|'verify'|'recover',disposition?:'keep-current'):Promise<{active():boolean;trip(event:'open'):Promise<{salt:string,exclude:string[],addDeadlineAt?:number,progressWatch?:boolean}>;
+  trip(event:'canAdd'):Promise<boolean>;
   trip(event:'pending'):Promise<{salt:string,events:Record<string,unknown>[]} | null>;
   trip(event:object):Promise<void>;baseline():Promise<string|null>;
-  begin(readOnly?:boolean,baseline?:string):Promise<void>;cleanup():Promise<void>;finish(verified:boolean):Promise<void>}>;
+  begin(readOnly?:boolean,baseline?:string):Promise<void>;cleanup():Promise<void>;finish(verified:boolean):Promise<void>;finishKept?():Promise<void>}>;
 interface WebViewScope {
   app:string; page:string; context:string; frame:string; generation:string; step:string;
   /** Node performance.now(), never device wall time. */
@@ -146,15 +175,33 @@ export interface Device {
   returnTo(locator:Locator, options?:{back?:number, navigate?:()=>Promise<unknown>, restart?:boolean}):Promise<'current'|'back'|'navigate'|'restart'>;
   /** Timing applies to finding the target before the single press. */
   tap(locator:Locator,timing?:DeviceWait):Promise<unknown>;
-  /** Check identity before dispatch, then observe the effect without replaying a tap. */
-  tapVerified(locator:Locator,checks:DeviceWait & {before:PageCondition,after:PageCondition}):Promise<DeviceTree>;
+  /** Check identity before dispatch, then observe the effect without replaying a tap.
+   * navigation:true is only for reversible native navigation. Both predicates
+   * must be synchronous, with a distinct new destination in the same app.
+   * Two fresh matching frames may reconcile a lost reply. Omit for writes. */
+  tapVerified(locator:Locator,checks:DeviceWait & {before:PageCondition} & (
+    {navigation?:false,after:(tree:DeviceTree)=>boolean|Promise<boolean>}|
+    {navigation:true,after:PageCondition}
+  )):Promise<DeviceTree>;
   fill(locator:Locator, text:string):Promise<unknown>;
   clear(locator:Locator):Promise<unknown>;
   waitFor(locator:Locator,timing?:DeviceWait):Promise<DeviceNode>;
   waitUntil(check:(tree:DeviceTree)=>boolean|Promise<boolean>,timing?:PageWait):Promise<true>;
+  waitPage(check:PageCondition,timing:EntryWait):Promise<DeviceTree>;
+  waitPage(check:PageCondition,timing:ViewportWait):Promise<DeviceTree>;
   waitPage(check:(tree:DeviceTree)=>boolean|Promise<boolean>,timing?:PageWait):Promise<DeviceTree>;
-  ensurePage(check:PageCondition,options?:PageWait & {from?:PageCondition,navigate?:(tree:DeviceTree)=>Promise<unknown>}):Promise<DeviceTree>;
-  scrollTo(locator:Locator,options?:DeviceWait & {direction?:'up'|'down'|'left'|'right',maxScrolls?:number}):Promise<DeviceNode>;
+  /** Four identical misses allow at most one exit, then the original goal
+   * is checked again. Entry is exclusive with from/navigate. */
+  ensurePage(check:PageCondition,options?:PageWait & Partial<EntryRoute> & {
+    from?:PageCondition; navigate?:(tree:DeviceTree)=>Promise<unknown>;
+    /** Opt in for one navigation tap only. from must confirm the same idle source
+     * and object. Four or more unchanged native frames spanning this interval
+     * may yield NAVIGATION_UNCHANGED. Never a product verdict or a replay. */
+    unchangedMs?:number;
+  }):Promise<DeviceTree>;
+  /** A lost scroll reply permits only readback of the same unique native
+   * destination. No gesture is replayed. Re-locate before interacting. */
+  scrollTo(locator:Locator,options?:DeviceWait & {direction?:'up'|'down'|'left'|'right',maxScrolls?:number,region?:ScrollRegion}):Promise<DeviceNode>;
   state(locator:Locator):Promise<DeviceState>;
   /** Read-only native-region samples. spanMs is spacing, never continuous blank time. */
   sampleWebView(check:{samePage:(tree:DeviceTree)=>boolean;timeoutMs?:number}):Promise<{
@@ -167,7 +214,10 @@ export interface Device {
   isVisible(locator:Locator):Promise<boolean>;
   screenshot():Promise<Buffer>;
   dismissKeyboard():Promise<unknown>;
-  scroll(direction?:'up'|'down'|'left'|'right'):Promise<{outcome:'done'}>;
+  /** 'refresh' requests one pull at the top. Verify content independently after the gesture. */
+  scroll(direction?:'up'|'down'|'left'|'right'|'refresh'):Promise<{outcome:'done'}>;
+  /** Check the current native list first. On iOS pull inside the unique visible table. */
+  scroll(direction:'refresh',onPage:(tree:DeviceTree)=>boolean):Promise<{outcome:'done'}>;
   back():Promise<{outcome:'done'}>;
   terminate():Promise<unknown>;
   /** Android brings the app forward like the launcher and attaches, so close() leaves it running.
@@ -187,4 +237,4 @@ export function openDevice(options:{
       allowRender:boolean;includeNetwork:boolean;step:string;startedAt:number})=>Promise<WebViewSample|undefined>;
   }
 }):Promise<Device>;
-export function reportImage(body:Buffer):Promise<Buffer|undefined>;
+export function reportImage(body:Buffer,timeoutMs?:number):Promise<Buffer|undefined>;

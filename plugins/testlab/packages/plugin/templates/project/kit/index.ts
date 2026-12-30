@@ -1,7 +1,7 @@
 import {runRoundTrip, inspectTripRecovery as inspectTrip, type RoundTripSnapshot, type RoundTripPlan, type RoundTripEvent} from './roundtrip.mjs';
 import {accountTransition} from './device.mjs';
 export type {RoundTripPlan, RoundTripGroup, RoundTripSnapshot, TripRecoveryInspection} from './roundtrip.mjs';
-export {collectPages} from './pages.mjs';
+export {collectPages, classifyCandidatePage, type CandidatePage, type CandidatePageDecision} from './pages.mjs';
 import {reportImage, type DeviceAuditEvent, preflightTestData, claimTestData, testAccountTag, navigateOnce, type Navigation, type Device, type DeviceState, type Locator} from './device.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -76,6 +76,126 @@ export function compareMembership({before,after,complete,added=[],removed=[]}:{
   return !missingRemoval&&!balance.size?'match':'mismatch';
 }
 
+export type RecoveryEvidence=Readonly<{
+  /** Current grant and identity match this target and operation. */
+  authorized:boolean;
+  /** A target-bound receipt for this change or independent ownership proof.
+   * A count, label or successful response alone proves neither. */
+  ownership:'receipt'|'verified'|'unknown'|'other';
+  /** Undo can reverse only this change without overwriting other edits. */
+  exactUndo:boolean;
+  /** Fresh read of the affected state. A pending operation is unknown. */
+  state:'changed'|'restored'|'unknown'|'conflict';
+  undoAttempted:boolean;
+  businessFailed:boolean;
+}>;
+
+/** Advice only. Keep the business verdict separately, including after a
+ * successful cleanup. Never grants permission, writes or retries an undo. */
+export function planRecovery(input:RecoveryEvidence):'verify'|'preserve'|'undo-once'|'restored' {
+  if(input?.authorized!==true||input.state==='conflict'||input.ownership==='other')return 'preserve';
+  if(input.state==='restored')return 'restored';
+  if(input.state!=='changed'||input.undoAttempted!==false)return 'verify';
+  if(input.ownership!=='receipt'&&input.ownership!=='verified')return 'verify';
+  return input.exactUndo===true?'undo-once':'preserve';
+}
+
+type ProbeRow=Readonly<{id:string;name:string;eligible:boolean}>;
+type ProbeRecord=Readonly<{id:string;value:string;other:string}>;
+type ProbeSelection={status:'selected';id:string}|{status:'none'|'ambiguous'|'incomplete'};
+type ProbeComparison='match'|'mismatch'|'incomplete';
+type ProbeFn<T,R>=(sample:Readonly<T>)=>R|Promise<R>;
+export type HelperProbe={seed?:number}&(
+  | {kind:'candidate';run:ProbeFn<{rows:readonly ProbeRow[];exclude:readonly string[];complete:boolean},ProbeSelection>}
+  | {kind:'membership';run:ProbeFn<{before:readonly string[];after:readonly string[];
+      added:readonly string[];removed:readonly string[];complete:boolean},ProbeComparison>}
+  | {kind:'edit';run:ProbeFn<{before:ProbeRecord;after:ProbeRecord;requested:string;complete:boolean},ProbeComparison>}
+  | {kind:'recovery';run:ProbeFn<RecoveryEvidence,ReturnType<typeof planRecovery>>}
+);
+
+/** Public synthetic examples for an imported pure helper in a trusted test
+ * project. No script loading, device access, authorization or formal credit.
+ * A candidate may be any eligible unique ID not present in the baseline.
+ * Edit changes only value, preserving id and other. */
+export async function probeHelper(plan:HelperProbe) {
+  const seed=plan?.seed===undefined?parseInt(randomUUID().slice(0,8),16):plan.seed;
+  if(!plan||typeof plan.run!=='function'||!Number.isInteger(seed)||seed<0||seed>0xffffffff)
+    throw Error('PROBE_INVALID · 需要纯函数和可选的 32 位无符号整数种子');
+  const {kind,run}=plan;
+  let checked=0;
+  async function check(scenario:string,trial:()=>Promise<boolean>){
+    // Keep callback errors, objects and arbitrary output outside the receipt.
+    let ok=false;
+    try {ok=await trial();} catch {}
+    if(!ok)throw Error('PROBE_FAILED · '+kind+' / '+scenario+' · seed='+seed);
+    checked++;
+  }
+  // Distinct synthetic keys. A fixed seed reproduces each small witness.
+  const [a,b,c,d]=[0,1,2,3].map(n=>(Math.imul(seed+n,2654435761)>>>0).toString(36));
+  if(kind==='candidate'){
+    const row=(id:string,eligible=true)=>Object.freeze({id,name:d,eligible});
+    const select=(name:string,rows:ProbeRow[],exclude:string[],expected:string[]|'ambiguous'|'none'|'incomplete',
+      complete=true)=>check(name,async()=>{
+      const result=await run(Object.freeze({rows:Object.freeze(rows),exclude:Object.freeze(exclude),complete}));
+      return Array.isArray(expected)?result?.status==='selected'&&expected.includes(result.id):result?.status===expected;
+    });
+    await select('eligible',[row(a)],[],[a]);
+    await select('excluded-first',[row(a),row(b)],[a],[b]);
+    await select('reordered',[row(b),row(a)],[a],[b]);
+    await select('disabled-first',[row(b,false),row(c)],[],[c]);
+    await select('duplicate-id',[row(a),row(a,false),row(c)],[],[c]);
+    await select('multiple-eligible',[row(c),row(a)],[],[a,c]);
+    await select('ambiguous',[row(b),row(b)],[],'ambiguous');
+    await select('none',[row(a),row(c,false)],[a],'none');
+    await select('empty',[],[],'none');
+    await select('incomplete',[row(a)],[],'incomplete',false);
+  }else if(kind==='membership'){
+    const compare=(name:string,before:string[],after:string[],expected:ProbeComparison,
+      added:string[]=[],removed:string[]=[],complete=true)=>check(name,async()=>
+      await run(Object.freeze({before:Object.freeze(before),after:Object.freeze(after),complete,
+        added:Object.freeze(added),removed:Object.freeze(removed)}))===expected);
+    await compare('empty',[],[],'match');
+    await compare('reordered',[a,b,b],[b,a,b],'match');
+    await compare('added',[a,b,b],[b,c,b,a],'match',[c]);
+    await compare('same-count-substitution',[a,b,b],[a,b,c,c],'mismatch',[c]);
+    await compare('wrong-id',[a],[d],'mismatch');
+    await compare('multiplicity',[a,b,b],[a,a,b],'mismatch');
+    await compare('not-added',[a],[a],'mismatch',[c]);
+    await compare('removed',[a,b,b],[b,a],'match',[],[b]);
+    await compare('wrong-removal',[a,b],[b],'mismatch',[],[b]);
+    await compare('incomplete',[],[],'incomplete',[],[],false);
+  }else if(kind==='edit'){
+    const before=Object.freeze({id:a,value:b,other:c});
+    const edit=(name:string,after:ProbeRecord,expected:ProbeComparison,complete=true)=>check(name,async()=>
+      await run(Object.freeze({before,after:Object.freeze(after),requested:d,complete}))===expected);
+    const changed={...before,value:d};
+    await edit('changed',changed,'match');
+    await edit('unchanged',{...before},'mismatch');
+    await edit('wrong-value',{...changed,value:c},'mismatch');
+    await edit('wrong-id',{...changed,id:b},'mismatch');
+    await edit('other-changed',{...changed,other:d},'mismatch');
+    await edit('incomplete',{...changed},'incomplete',false);
+  }else if(kind==='recovery'){
+    const base:RecoveryEvidence={authorized:true,ownership:'receipt',exactUndo:true,
+      state:'changed',undoAttempted:false,businessFailed:true};
+    const recover=(name:string,change:Partial<RecoveryEvidence>,expected:ReturnType<typeof planRecovery>)=>
+      check(name,async()=>await run(Object.freeze({...base,...change}))===expected);
+    await recover('normal',{businessFailed:false},'undo-once');
+    await recover('business-failed',{},'undo-once');
+    await recover('independent-owner',{ownership:'verified'},'undo-once');
+    await recover('unknown-owner',{ownership:'unknown'},'verify');
+    await recover('other-owner',{ownership:'other'},'preserve');
+    await recover('unknown-result',{state:'unknown'},'verify');
+    await recover('conflict',{state:'conflict'},'preserve');
+    await recover('not-exact',{exactUndo:false},'preserve');
+    await recover('revoked',{authorized:false},'preserve');
+    await recover('already-restored',{state:'restored'},'restored');
+    await recover('undo-attempted',{undoAttempted:true},'verify');
+    await recover('undo-confirmed',{undoAttempted:true,state:'restored'},'restored');
+  }else throw Error('PROBE_INVALID · 未知的验证类别');
+  return {kind,seed,checked};
+}
+
 interface Check {
   label: string;
   rule?: string;
@@ -109,6 +229,7 @@ function evidence(info: TestInfo, kind: string, data: unknown) {
 const causes=new Map([
   ['DIALOG_BLOCKED','dialog-blocked'],['READ_CANCELLED','read-cancelled'],
   ['ACTION_BLOCKED','action-blocked'],['ACTION_UNCERTAIN','action-uncertain'],
+  ['PAGE_ROUTE_UNKNOWN','page-route-unknown'],['PAGE_ROUTE_UNCHANGED','page-route-unchanged'],
   ['ETIMEDOUT','timeout'],['WAIT_TIMEOUT','timeout'],['IDENTITY_MISSING','identity-missing'],
   ['LOCATOR_UNKNOWN','locator-unknown'],['LOCATOR_MISSING','locator-missing'],
   ['LOCATOR_AMBIGUOUS','locator-ambiguous'],['LOCATOR_DISABLED','locator-disabled'],
@@ -159,7 +280,10 @@ export interface Prerequisite {
   intervalMs?:number;
 }
 
-async function askSource(info:TestInfo,id:string,label:string,assist:NonNullable<Prerequisite['assist']>,remaining:number,signal:AbortSignal) {
+// Kept out of the public prerequisite shape. Only the device holding the
+// current entry observation can offer an image for a navigation decision.
+type EntryFrame = (id:string,signal:AbortSignal)=>Promise<boolean>;
+async function askSource(info:TestInfo,id:string,label:string,assist:NonNullable<Prerequisite['assist']>,remaining:number,signal:AbortSignal,frame?:EntryFrame) {
   const dir=process.env.TESTLAB_INPUT_DIR;
   if(!dir||process.env.TESTLAB_ASSISTANCE!=='1')return {reason:'unavailable'};
   const {rule,observed,options,navigation}=assist;
@@ -172,8 +296,11 @@ async function askSource(info:TestInfo,id:string,label:string,assist:NonNullable
   const action=navigation?'scroll':undefined;
   const token=randomUUID(),deadlineAt=Date.now()+Math.min(Math.floor(remaining),300000);
   const choose=async()=>{
+    const pictured=frame&&await frame(id,signal);
+    signal.throwIfAborted();
+    if(Date.now()>=deadlineAt)return {reason:'timeout'};
     await info.attach('assistance',{contentType:'application/vnd.dolina.assistance+json',
-      body:Buffer.from(JSON.stringify({token,id,deadlineAt,testTimeout:info.timeout,label,rule,observed,options:candidates,action}))});
+      body:Buffer.from(JSON.stringify({token,id,deadlineAt,testTimeout:info.timeout,label,rule,observed,options:candidates,action,...(pictured&&{entryFrame:true})}))});
     while(Date.now()<deadlineAt){
       signal.throwIfAborted();
       try {
@@ -226,7 +353,7 @@ function markEffect(info:TestInfo,sample:MethodSample,id:string) {
     info.annotations.push({type:'_testlab.effect',description:sample.key+':'+id});
 }
 
-async function ensure(info:TestInfo,plan:Prerequisite,lifetime:AbortSignal) {
+async function ensure(info:TestInfo,plan:Prerequisite,lifetime:AbortSignal,frame?:EntryFrame,reserve=0) {
   const {label,read,recover,timeoutMs=15000,intervalMs=250}=plan;
   if(!label?.trim()||label.length>180||typeof read!=='function'||(recover!==undefined&&typeof recover!=='function')||
     ![timeoutMs,intervalMs].every(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647))
@@ -260,8 +387,11 @@ async function ensure(info:TestInfo,plan:Prerequisite,lifetime:AbortSignal) {
       await note('unknown');
       phase='assist';
       let answer;
-      try {answer=await askSource(info,id,label,plan.assist,deadline-performance.now(),signal);}
-      catch(error){return stop(expired()?expiry():safeCause(error));}
+      try {answer=await askSource(info,id,label,plan.assist,deadline-performance.now()-reserve,signal,frame);}
+      catch(error){
+        if(frame&&error instanceof Error&&error.message==='ENTRY_IMAGE_CHANGED')throw error;
+        return stop(expired()?expiry():safeCause(error));
+      }
       if(expired())return stop(expiry());
       if('uncertain' in answer&&answer.uncertain)await note('unconfirmed');
       if(!('suggestion' in answer)||!answer.suggestion)return stop(answer.reason??'declined');
@@ -297,6 +427,54 @@ async function ensure(info:TestInfo,plan:Prerequisite,lifetime:AbortSignal) {
     phase='verify';
     previous=undefined;
   }
+}
+
+/** Only a fresh, positively identified state can select a local branch.
+ * Unknown is an observation gap. Unconfirmed is a possible outstanding write. */
+export type RouteObservation =
+  | {state:'ready'; key:string}
+  | {state:'pending'|'unknown'|'unconfirmed'};
+export interface RoutePlan<T> {
+  label:string;
+  read:(signal:AbortSignal,suggestion?:string)=>Promise<RouteObservation>;
+  paths:Readonly<Record<string,(signal:AbortSignal)=>Promise<T>>>;
+  assist?:Prerequisite['assist'];
+  timeoutMs?:number;
+  intervalMs?:number;
+}
+
+async function route<T>(info:TestInfo,plan:RoutePlan<T>,lifetime:AbortSignal):Promise<T> {
+  const {paths,label,read,assist,timeoutMs,intervalMs}=plan;
+  if(!paths||typeof paths!=='object'||Array.isArray(paths)||typeof read!=='function')
+    throw Error('需要只读状态识别方法与可执行路径');
+  // Take a private snapshot of the allowlist before any asynchronous work.
+  const choices=new Map(Object.entries(paths));
+  if(!choices.size||[...choices].some(([key,fn])=>!key.trim()||typeof fn!=='function'))
+    throw Error('每条路径都需要明确的状态名和执行方法');
+  let selected:((signal:AbortSignal)=>Promise<T>)|undefined;
+  let unknown=false;
+  await ensure(info,{
+    label,assist,timeoutMs,intervalMs,
+    async read(signal,suggestion) {
+      const current=await read(signal,suggestion);
+      if(current?.state==='pending')return 'pending';
+      if(current?.state==='unknown'){
+        // Re-observe before asking. A suggestion is never a dispatch key.
+        if(unknown)return 'unknown';
+        unknown=true;
+        return 'pending';
+      }
+      if(current?.state==='unconfirmed')
+        throw Object.assign(Error('操作结果待核实'),{code:'ACTION_UNCERTAIN'});
+      if(current?.state!=='ready'||!choices.has(current.key))return 'missing';
+      selected=choices.get(current.key);
+      return 'ready';
+    },
+  },lifetime);
+  lifetime.throwIfAborted();
+  if(!selected)throw Error('未确认可执行路径');
+  // Never retry an action, reinterpret an assertion failure or fall through.
+  return selected(lifetime);
 }
 
 // The caller owns the test data and the definition of equivalence. Without a
@@ -410,8 +588,24 @@ interface TestAccount {
   };
 }
 export interface TestDataPlan<T> extends RestorePlan<T>, TestAccount {
+  disposition?:never;
   /** Optional initial setup after scope preflight. Never used during a recheck or cleanup. */
   prepare?:Prerequisite;
+}
+/** Only for a matching per-run authorization to leave the resulting data in place. */
+export interface KeepCurrentPlan<T> extends TestAccount {
+  disposition:'keep-current';
+  label:string;
+  prepare?:Prerequisite;
+  capture:()=>Promise<T>;
+  /** Read the actual final state independently. Only true confirms the intended change. */
+  verifyCurrent:(before:T)=>Promise<boolean|undefined>;
+}
+/** A later read-only decision about an earlier ordinary run, not a new mutation. */
+export interface KeepCurrentCheck extends TestAccount {
+  disposition:'keep-current';
+  label:string;
+  verifyCurrent:()=>Promise<boolean|undefined>;
 }
 export interface TripRecovery {
   /** Opaque original membership and intents. Never attach these to reports. */
@@ -422,6 +616,7 @@ function tripKey(salt:string,group:string,id:string) {
   return createHmac('sha256',salt).update(JSON.stringify([group,id])).digest('hex');
 }
 export interface RecoveryCheck<T=unknown> extends TestAccount {
+  disposition?:never;
   label:string;
   /** The decoder of the codec used by the original lab.withTestData scope. */
   baseline?:Pick<BaselineCodec<T>,'decode'>;
@@ -434,7 +629,7 @@ export interface RecoveryPlan<T=unknown> extends RecoveryCheck<T> {
   /** Recheck the exact target before changing it. Never replay the original operation. */
   restore:(original?:TripRecovery,baseline?:T)=>Promise<void>;
 }
-async function reserveAccount(info:TestInfo,{device,account,currentAccount,accountNavigation,label}:TestAccount & {label:string},mode:'write'|'verify'|'recover',prepare?:()=>Promise<void>) {
+async function reserveAccount(info:TestInfo,{device,account,currentAccount,accountNavigation,label}:TestAccount & {label:string},mode:'write'|'verify'|'recover',prepare?:()=>Promise<void>,disposition?:'keep-current') {
   const identity=async()=>{
     let tag:string;
     try{
@@ -468,10 +663,13 @@ async function reserveAccount(info:TestInfo,{device,account,currentAccount,accou
     }
     return tag;
   };
-  await preflightTestData(device,info.retry,mode);
+  if(disposition){
+    if(mode==='recover'||await preflightTestData(device,info.retry,mode,disposition)!==disposition)
+      throw Error('WRITE_DISPOSITION · 工程设备方法与本次授权不兼容，未开始操作');
+  } else await preflightTestData(device,info.retry,mode);
   if(mode==='write')await prepare?.();
   const tag=await identity();
-  const grant=await claimTestData(device,tag,info.retry,mode);
+  const grant=await claimTestData(device,tag,info.retry,mode,disposition);
   const verifyIdentity=async()=>{
     const same=grant.active() && await identity()===tag;
     if(!same || !grant.active()) {
@@ -485,6 +683,8 @@ async function reserveAccount(info:TestInfo,{device,account,currentAccount,accou
 // A separate recovery attempt has no work callback. It must compare against
 // the original baseline, not capture the dirty state as a new baseline.
 async function checkRecovery<T>(info:TestInfo,plan:RecoveryCheck<T>,cleanup?:RecoveryPlan<T>) {
+  if(plan.disposition!==undefined||'verifyCurrent' in plan)
+    throw Error('WRITE_DISPOSITION · 请核对保留现状的授权与核验方式');
   if(!plan.label?.trim()||plan.label.length>180||typeof plan.verify!=='function')throw Error('需要明确的数据恢复核验条件');
   if(plan.baseline&&typeof plan.baseline.decode!=='function')throw Error('需要明确的原运行基线还原方法');
   if(cleanup && (typeof cleanup.owns!=='function'||typeof cleanup.restore!=='function'))
@@ -538,8 +738,71 @@ async function checkRecovery<T>(info:TestInfo,plan:RecoveryCheck<T>,cleanup?:Rec
   } finally {await grant.finish(restored);}
 }
 
+// A keep decision is not a successful restore. Commit it only after an independent
+// business readback and a positive receipt from the same live grant.
+type KeepRequest<T,R>={mode:'write';plan:KeepCurrentPlan<T>;work:()=>Promise<R>}|{mode:'verify';plan:KeepCurrentCheck};
+async function keepCurrent<T,R=void>(info:TestInfo,request:KeepRequest<T,R>,lifetime:AbortSignal,checksFailed:()=>boolean):Promise<R>{
+  const {plan,mode}=request;
+  const {label}=plan;
+  if(!label?.trim()||label.length>180||typeof plan.verifyCurrent!=='function'||
+     ['verify','restore','owns','baseline'].some(name=>name in plan)||
+     (request.mode==='write'?(typeof request.plan.capture!=='function'||typeof request.work!=='function'):
+       ('capture' in plan||'prepare' in plan)))
+    throw Error('WRITE_DISPOSITION · 保留现状需要独立的结果回读，不能同时配置恢复操作');
+  const prepare=request.mode==='write'?request.plan.prepare:undefined;
+  const {grant,verifyIdentity}=await reserveAccount(info,plan,mode,
+    prepare?()=>ensure(info,prepare,lifetime):undefined,'keep-current');
+  const record=(value:string)=>evidence(info,'observe',{label,kind:'restore',value});
+  let phase='capture',pending=false,closing=false;
+  try {
+    if(!grant.finishKept)throw Error('WRITE_DISPOSITION · 工程不支持保留现状');
+    let result:R;
+    let read:()=>Promise<boolean|undefined>;
+    if(request.mode==='write'){
+      const before=await base.step('读取当前状态 · '+label,()=>request.plan.capture());
+      if(before===undefined)throw Error('未取得初始状态，停止变更');
+      await verifyIdentity();
+      lifetime.throwIfAborted();
+      if(checksFailed())throw Error('WRITE_DISPOSITION · 当前检查失败，未开始变更');
+      phase='begin';
+      await record('pending');
+      pending=true;
+      await grant.begin();
+      phase='work';
+      lifetime.throwIfAborted();
+      result=await request.work();
+      await verifyIdentity();
+      read=()=>request.plan.verifyCurrent(before);
+    } else {
+      await record('pending');
+      pending=true;
+      read=()=>request.plan.verifyCurrent();
+    }
+    phase='readback';
+    lifetime.throwIfAborted();
+    const confirmed=await base.step('核实现状 · '+label,async()=>read());
+    await verifyIdentity();
+    lifetime.throwIfAborted();
+    if(confirmed!==true||checksFailed())throw Error('WRITE_DISPOSITION · 变更结果未确认，保留现场待核实');
+    phase='finish';
+    if(mode==='verify')await grant.begin(true);
+    closing=true;
+    await grant.finishKept();
+    pending=false;
+    await record('kept');
+    return result!;
+  } catch(error) {
+    await incident(info,label,phase,safeCause(error)).catch(()=>{});
+    if(pending)await record('unverified').catch(()=>{});
+    if(!closing)await grant.finish(false).catch(()=>{});
+    throw error;
+  }
+}
+
 async function withTestData<T,R>(info:TestInfo, plan:TestDataPlan<T>, work:()=>Promise<R>,lifetime:AbortSignal,
   bind?:(grant:Awaited<ReturnType<typeof claimTestData>>,verify:()=>Promise<void>)=>Promise<void>) {
+  if(plan.disposition!==undefined||'verifyCurrent' in plan)
+    throw Error('WRITE_DISPOSITION · 请核对数据保护方案与本次授权');
   if(!plan.label?.trim()||plan.label.length>180||![plan.capture,plan.restore,plan.verify,work].every(fn=>typeof fn==='function')||
     (plan.owns!==undefined&&typeof plan.owns!=='function'))
     throw Error('需要完整的数据保护方案');
@@ -636,11 +899,11 @@ async function waitForUser(info: TestInfo, question: string, check: () => Promis
 const sinkKey=Symbol.for('testlab.mobile.evidence');
 type Camera = {take:()=>Promise<Buffer>, mode:boolean|'all'|'failures'};
 type ShotReason = 'sensitive'|'unavailable'|'disabled'|'limit'|'oversize';
-function recorder(info:TestInfo) {
+function recorder(info:TestInfo,lifetime:AbortSignal) {
   const context=new AsyncLocalStorage<{private:boolean, blocked:boolean, privateTail?:boolean, hiddenTail?:boolean, failureCaptured:boolean, step?:TestStepInfo}>();
   const cameras=new Set<Camera>();
-  let count=0,bytes=0,logs=0,live=true,hadCamera=false;
-  const note=async(label:string,durationMs:number,failed:boolean,recovered?:'back'|'snapshot')=>{
+  let count=0,bytes=0,logs=0,live=true,hadCamera=false,waitFrameAttempted=false;
+  const note=async(label:string,durationMs:number,failed:boolean,recovered?:'back'|'snapshot'|'scroll'|'tap')=>{
     const scope=context.getStore();
     if(!live||scope?.blocked||scope?.privateTail)return;
     if(scope?.private||scope?.hiddenTail){
@@ -648,6 +911,8 @@ function recorder(info:TestInfo) {
       // recovery facts. Explicitly sensitive sections remain fully hidden.
       if(failed||!Number.isSafeInteger(durationMs)||durationMs<0||durationMs>120000)return;
       if(recovered==='back')label='返回回执超时 · 两次回读已确认到达目标';
+      else if(recovered==='scroll')label='滚动回执丢失 · 两次回读已确认目标';
+      else if(recovered==='tap')label='导航回执丢失 · 两次回读已确认目标';
       else if(recovered==='snapshot')label='设备读屏 · 只读补采 1 次后完成';
       else return;
     }
@@ -696,11 +961,117 @@ function recorder(info:TestInfo) {
   const auditDir=process.env.TESTLAB_TRIP_AUDIT;
   const permit=process.env.TESTLAB_ACTION_PERMIT;
   let mutationTaps:number|undefined,lastSession='',auditSequence=0;
+  const entryAvailable=()=>{
+    const s=context.getStore();
+    return live&&!lifetime.aborted&&!s?.private&&!s?.hiddenTail&&!s?.blocked&&!s?.privateTail&&
+      process.env.TESTLAB_ASSISTANCE==='1'&&!!process.env.TESTLAB_INPUT_DIR;
+  };
   const sink={note,
+    async resolveEntry(plan:NonNullable<Prerequisite['assist']>&{label:string},remaining:number,
+      verify:(hint:string)=>Promise<boolean>,capture?:()=>Promise<Buffer>,reserve=0){
+      if(!entryAvailable()||plan.navigation||remaining<=reserve)return false;
+      const {label,rule,observed,options}=plan;
+      const frame:EntryFrame=async(id,signal)=>{
+        const [camera]=cameras;
+        const permitted=()=>entryAvailable()&&!signal.aborted&&cameras.size===1&&cameras.has(camera)&&
+          camera.mode==='all'&&bytes<96*1024*1024;
+        if(!capture||!permitted())return false;
+        try{
+          const raw=await capture();
+          if(!raw?.length||!permitted())return false;
+          const body=await reportImage(raw);
+          if(!body?.length||!permitted()||bytes+body.length>96*1024*1024)return false;
+          const jpg=body[0]===255&&body[1]===216&&body[2]===255;
+          if(!jpg&&!body.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))return false;
+          await info.attach('entry-'+id+(jpg?'.jpg':'.png'),{contentType:jpg?'image/jpeg':'image/png',body});
+          count++;bytes+=body.length;
+          return true;
+        }catch(error){
+          if(error instanceof Error&&error.message==='ENTRY_IMAGE_CHANGED')throw error;
+          return false;
+        }
+      };
+      await ensure(info,{label,timeoutMs:remaining,assist:{rule,observed,options},
+        read:async(_signal,hint)=>hint===undefined?'unknown':await verify(hint)?'ready':'unknown'
+      },lifetime,frame,reserve);
+      return true;
+    },
+    async waitDecision({intent,route,frames,reason,remainingMs,candidates}:{
+      intent:string,route:string,frames:number,reason:string,remainingMs:number,candidates:number
+    },capture?:()=>Promise<Buffer>){
+      const s=context.getStore();
+      if(!live||s?.blocked||s?.privateTail||!['wait','entry'].includes(intent)||
+        !['native','dialog','webview','partial','viewport'].includes(route)||
+        !['observing','undeclared','local','no-candidates','unavailable','budget','assist','dispatched','unbound'].includes(reason)||
+        !Number.isSafeInteger(frames)||frames<1||frames>1000000||
+        !Number.isSafeInteger(remainingMs)||remainingMs<0||!Number.isSafeInteger(candidates)||candidates<0||candidates>8||logs++>=150)return;
+      if(s?.private||s?.hiddenTail)return;
+      if(reason==='assist'&&!entryAvailable())reason='unavailable';
+      // Only an assisted, public full-capture step may offer an early frame.
+      // No pause for an answer, and no replacement of the original deadline.
+      const [camera]=cameras;
+      const allowed=()=>entryAvailable()&&cameras.size===1&&cameras.has(camera)&&camera.mode==='all'&&bytes<96*1024*1024;
+      let frameStatus:'attached'|'unavailable'|'budget'|'conversion'|undefined;
+      if(capture&&intent==='wait'&&route==='viewport'&&reason==='undeclared'&&s?.step&&
+          remainingMs>=8000&&!waitFrameAttempted&&allowed()){
+        waitFrameAttempted=true;
+        const start=performance.now();
+        frameStatus='unavailable';
+        try{
+          const raw=await capture();
+          // Convert only the screened frame. Keep at least five seconds
+          // for the owner notification and the original condition.
+          const budget=()=>Math.floor(remainingMs-5000-(performance.now()-start));
+          if(allowed()&&raw?.length){
+            const ms=Math.min(1200,budget());
+            const body=await reportImage(raw,ms);
+            const jpg=body?.[0]===255&&body[1]===216&&body[2]===255;
+            if(budget()<=0)frameStatus='budget';
+            else if(!body?.length||body.length>2*1024*1024)frameStatus='conversion';
+            else if(allowed()&&bytes+body.length<=96*1024*1024&&
+                (jpg||body.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))){
+              await info.attach(jpg?'等待现场.jpg':'等待现场.png',{contentType:jpg?'image/jpeg':'image/png',body});
+              count++;bytes+=body.length;
+              frameStatus='attached';
+            }
+          }
+        }catch{/* A diagnostic cannot change the wait result. */}
+        remainingMs=Math.max(0,remainingMs-Math.ceil(performance.now()-start));
+      }
+      await evidence(info,'observe',{kind:'pageDecision',label:'页面等待判断',intent,route,frames,reason,remainingMs,candidates,
+        ...(frameStatus&&{frameStatus})}).catch(()=>{});
+    },
+    async viewportResult({frames,direction,receipt,outcome}:{frames:number,direction:string,receipt:string,outcome:string}){
+      const s=context.getStore();
+      if(!live||s?.blocked||s?.privateTail||!Number.isSafeInteger(frames)||frames<5||frames>1000000||
+        !['up','down'].includes(direction)||!['not-sent','unknown','received'].includes(receipt)||
+        !['unconfirmed','reached'].includes(outcome)||(outcome==='reached'&&receipt==='not-sent')||logs++>=150)return;
+      await evidence(info,'observe',{kind:'pageScroll',label:'等待期间滚动核验',frames,direction,receipt,outcome}).catch(()=>{});
+    },
+    async entryResult({frames,action,receipt,outcome}:{frames:number,action:string,receipt:string,outcome:string}){
+      const scope=context.getStore();
+      if(!live||scope?.blocked||scope?.privateTail||!Number.isSafeInteger(frames)||frames<4||frames>1000000||
+        !['none','back','tap'].includes(action)||!['not-sent','unknown','received'].includes(receipt)||
+        !['unknown','changed','unconfirmed','reached'].includes(outcome)||logs++>=150)return;
+      await evidence(info,'observe',{kind:'pageEntry',label:'入口导航观察',frames,action,receipt,outcome}).catch(()=>{});
+    },
+    async pageSignal({phase,route,frames,value,remainingMs}:{
+      phase:string,route:string,frames:number,value:string,remainingMs?:number
+    },publishSensitiveSignal?:boolean){
+      const scope=context.getStore();
+      if(!live||((scope?.blocked||scope?.privateTail)&&publishSensitiveSignal!==true)||
+        !['sampling','timeout'].includes(phase)||!['native','viewport','partial','dialog','webview'].includes(route)||
+        !['placeholder','loading','empty','error','auth-required','ready'].includes(value)||
+        !Number.isSafeInteger(frames)||frames<4||frames>1000000||
+        (phase==='sampling'&&(remainingMs===undefined||!Number.isSafeInteger(remainingMs)||remainingMs<0||remainingMs>120000))||
+        logs++>=150)return;
+      await evidence(info,'observe',{kind:'pageSignal',label:'页面状态诊断',phase,route,frames,value,
+        ...(phase==='sampling'&&{remainingMs})}).catch(()=>{});
+    },
     async waitSample({phase,route,frames}:{phase:string,route:string,frames:number}){
       const scope=context.getStore();
       // Like retry counts, allow only fixed diagnostics inside the data guard.
-      // Explicit sensitive scopes (including their tails) suppress everything.
+      // Explicit sensitive scopes (including their tails) suppress these samples.
       if(!live||scope?.blocked||scope?.privateTail||!['sampling','timeout'].includes(phase)||
         !['native','viewport','partial','dialog','webview'].includes(route)||
         !Number.isSafeInteger(frames)||frames<4||frames>1000000||logs++>=150)return;
@@ -746,7 +1117,7 @@ function recorder(info:TestInfo) {
   const host=globalThis as typeof globalThis & {[sinkKey]?:typeof sink};
   host[sinkKey]=sink;
   return {
-    sensitive,hidden:sink.hidden,
+    sensitive,hidden:sink.hidden,assertActive:sink.assertActive,
     mutation(event:RoundTripEvent){
       if(!auditDir)return;
       if(event.kind==='intent')mutationTaps=0;
@@ -865,6 +1236,187 @@ async function checkGroup(info:TestInfo,checks:readonly GroupCheck[],compare:(ch
   if(blocked)throw Error('检查前提未满足，已保留受阻项');
 }
 
+const bindingFields=['identity','object','page','data','code','dependencies','lease'] as const;
+const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+export type CheckpointBinding=Readonly<Record<typeof bindingFields[number],string>>;
+export interface Checkpoint extends Pick<Prerequisite,'label'|'timeoutMs'|'intervalMs'|'recover'> {
+  /** Measured digests. The observation must independently establish the full
+   * prerequisite including earlier steps. Never include a node or login token. */
+  binding:CheckpointBinding;
+  read:(signal:AbortSignal)=>Promise<CheckpointBinding|'missing'|'pending'|'unknown'>;
+}
+
+async function checkpoints(info:TestInfo,steps:readonly Checkpoint[],signal:AbortSignal,active:()=>void) {
+  const labels=new Set<string>();
+  if(!Array.isArray(steps)||!steps.length)throw Error('CHECKPOINT_INVALID · 缺少已声明的前提');
+  const plan=steps.map((step:Checkpoint)=>{
+    if(!step?.label?.trim()||step.label.length>180||labels.has(step.label)||typeof step.read!=='function'||
+      (step.recover!==undefined&&typeof step.recover!=='function')||
+      !bindingFields.every(key=>digest(step.binding?.[key]))||
+      ![step.timeoutMs??15000,step.intervalMs??250].every(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647))
+      throw Error('CHECKPOINT_INVALID · 需要唯一名称、只读核实方法和完整的前提摘要');
+    labels.add(step.label);
+    const {label,read,recover,timeoutMs,intervalMs}=step;
+    const binding={...step.binding};
+    return {label,timeoutMs,intervalMs,
+      async read(limit:AbortSignal):Promise<Readiness>{
+        active();
+        const current=await read(limit);
+        active();
+        limit.throwIfAborted();
+        if(current==='missing'||current==='pending')return current;
+        return current&&current!=='unknown'&&bindingFields.every(key=>current[key]===binding[key])?'ready':'unknown';
+      },
+      recover:recover&&((limit:AbortSignal)=>{active();return recover(limit);}),
+    };
+  });
+  // Only an explicitly selected debug case can enter midway. An ordinary
+  // run, including a full debug run, verifies the original path in order.
+  let start=0;
+  const stepId=process.env.TESTLAB_DEBUG_STEP;
+  if(stepId&&process.env.TESTLAB_RUN_ID&&info.title.endsWith(' @tl-step-'+stepId)) {
+    for(let i=plan.length-1;i>0;i--){
+      const item=plan[i];
+      const limit=AbortSignal.any([signal,AbortSignal.timeout(item.timeoutMs??15000)]);
+      const matched=await item.read(limit)==='ready';
+      await evidence(info,'observe',{kind:'checkpoint',label:item.label,value:matched?'verified':'fallback'});
+      if(matched){start=i+1;break;}
+    }
+  }
+  for(const item of plan.slice(start))await ensure(info,item,signal);
+  active();
+}
+
+export interface DeferredReview extends Pick<Check,'label'|'rule'|'unit'> {
+  /** Stable identity + object digest, separately measured on readback. */
+  target:string;
+  expected:number|boolean;
+  /** Labels of previously registered checks. */
+  dependsOn:readonly string[];
+  /** Absolute business deadline in Unix milliseconds, including independent work. */
+  deadlineAt:number;
+  intervalMs?:number;
+  ready?:(signal:AbortSignal)=>Promise<boolean>;
+  read:(signal:AbortSignal)=>Promise<'pending'|{target:string,actual:number|boolean}>;
+}
+export interface Reviews {
+  defer(item:DeferredReview):Promise<void>;
+  /** Await before overwriting any of these targets. */
+  before(targets:readonly string[]):Promise<void>;
+}
+
+async function withReviews<T>(info:TestInfo,work:(reviews:Reviews)=>Promise<T>,compare:(check:Check)=>Promise<void>,
+  signal:AbortSignal,active:()=>void,remember:(error:Error)=>void) {
+  type Entry=DeferredReview & {next:number,done?:boolean,error?:Error};
+  const entries=new Map<string,Entry>();
+  const group=randomUUID();
+  const note=(label:string,value:string,details?:object)=>evidence(info,'observe',{kind:'groupCheck',group,label,value,...details});
+  let closed=false,busy=false,first:Error|undefined;
+  function fail(reason:unknown) {
+    const error=reason instanceof Error?reason:Error('REVIEW_ERROR · 复核未完成');
+    first??=error;
+    remember(error);
+    return error;
+  }
+  const valid=(value:unknown)=>typeof value==='boolean'||Number.isFinite(value);
+  const defer=async(item:DeferredReview)=>{
+    active();
+    if(closed||busy||!item?.label?.trim()||item.label.trim()!==item.label||item.label.length>180||
+      entries.has(item.label)||!digest(item.target)||!valid(item.expected)||
+      !Array.isArray(item.dependsOn)||!item.dependsOn.every(dep=>entries.has(dep))||
+      new Set(item.dependsOn).size!==item.dependsOn.length||typeof item.read!=='function'||
+      (item.ready!==undefined&&typeof item.ready!=='function')||
+      !Number.isSafeInteger(item.deadlineAt)||item.deadlineAt-Date.now()>2147483647||
+      (item.intervalMs!==undefined&&(!Number.isSafeInteger(item.intervalMs)||item.intervalMs<1||item.intervalMs>2147483647)))
+      throw fail(Error('REVIEW_INVALID · 需要明确的对象、预期、已登记依赖和业务截止时间'));
+    entries.set(item.label,{...item,dependsOn:[...item.dependsOn],next:0,done:false,error:undefined});
+    await note(item.label,'planned',{deadlineAt:item.deadlineAt,dependsOn:item.dependsOn});
+  };
+  async function sample(item:Entry) {
+    const {label,rule,unit,expected,target,deadlineAt,ready,read}=item;
+    const expired=()=>Error('REVIEW_UNVERIFIED · 截止时未能核实 · '+label);
+    const remaining=deadlineAt-Date.now();
+    if(remaining<=0)throw expired();
+    const limit=AbortSignal.any([signal,AbortSignal.timeout(remaining)]);
+    const check=()=>{
+      active();
+      if(limit.aborted||Date.now()>=deadlineAt)throw expired();
+    };
+    check();
+    const applicable=ready?await ready(limit):true;
+    check();
+    if(typeof applicable!=='boolean')throw Error('REVIEW_UNVERIFIED · 未确认复核条件 · '+label);
+    const method:MethodSample={};
+    const result=applicable?await methodSample.run(method,()=>read(limit)):'pending';
+    check();
+    if(result==='pending'){
+      item.next=Math.min(deadlineAt,Date.now()+(item.intervalMs??250));
+      return;
+    }
+    if(result?.target!==target||!valid(result.actual)||typeof result.actual!==typeof expected)
+      throw Error('REVIEW_UNVERIFIED · 未核实原对象或读取结果 · '+label);
+    await compare({label,rule,unit,actual:result.actual,expected});
+    const id=randomUUID();
+    await note(label,'passed',{id});
+    markEffect(info,method,id);
+    item.done=true;
+  }
+  async function flush(targets?:readonly string[]) {
+    active();
+    if(busy)throw fail(Error('REVIEW_BUSY · 请等待正在进行的复核'));
+    busy=true;
+    try {
+      const selected=new Set([...entries.values()].filter(item=>!targets||targets.includes(item.target)));
+      for(const item of selected)for(const dep of item.dependsOn)selected.add(entries.get(dep)!);
+      // A slow item cannot monopolize the queue. Poll only explicitly pending
+      // results. A measured mismatch is terminal, even if a later read might pass.
+      for(;;) {
+        active();
+        const pending=[...selected].filter(item=>!item.done&&!item.error).sort((a,b)=>a.deadlineAt-b.deadlineAt);
+        if(!pending.length)break;
+        let wake=Infinity;
+        for(const item of pending){
+          active();
+          const blockedBy=item.dependsOn.filter(dep=>entries.get(dep)!.error);
+          if(blockedBy.length){
+            item.error=entries.get(blockedBy[0])!.error;
+            await note(item.label,'blocked',{blockedBy});
+            continue;
+          }
+          if(item.dependsOn.some(dep=>!entries.get(dep)!.done)&&Date.now()<item.deadlineAt){
+            wake=Math.min(wake,item.deadlineAt);
+            continue;
+          }
+          if(item.next>Date.now()){wake=Math.min(wake,item.next);continue;}
+          try {await sample(item);}
+          catch(error){
+            item.error=fail(error);
+            const failed=error instanceof Error&&'matcherResult' in error;
+            await note(item.label,failed?'failed':'error',{reason:safeCause(error)});
+          }
+          wake=Math.min(wake,item.done||item.error?0:item.next);
+        }
+        if(wake>Date.now()&&Number.isFinite(wake))await delay(wake-Date.now(),undefined,{signal});
+      }
+      const error=[...selected].find(item=>item.error)?.error;
+      if(error)throw error;
+    } finally {busy=false;}
+  }
+  let result:T;
+  try {
+    active();
+    result=await work({defer,async before(targets){
+      if(closed||!Array.isArray(targets)||!targets.length||!targets.every(digest))
+        throw fail(Error('REVIEW_INVALID · 需要明确即将覆盖的对象'));
+      await flush(targets);
+    }});
+  }catch(error){fail(error);}
+  closed=true;
+  try {await flush();}catch(error){fail(error);}
+  if(first)throw first;
+  return result!;
+}
+
 // Playwright serializes cases within each worker. Only the active fixture
 // collects opaque method IDs, with a fresh set on every attempt.
 export interface ApiOperation {
@@ -903,14 +1455,18 @@ export const test = base.extend<{ lab: {
   /** Bind one verified identity to a read-only preflight, without including it in the report. */
   bindTestIdentity(account:string):void;
   roundTrip(plan:RoundTripPlan):Promise<void>;
-  withTestData<T,R>(plan:TestDataPlan<T>, work:()=>Promise<R>):Promise<R>;
-  verifyTestData<T=unknown>(plan:RecoveryCheck<T>):Promise<void>;
+  withTestData<T,R>(plan:TestDataPlan<T>|KeepCurrentPlan<T>, work:()=>Promise<R>):Promise<R>;
+  verifyTestData<T=unknown>(plan:RecoveryCheck<T>|KeepCurrentCheck):Promise<void>;
   recoverTestData<T=unknown>(plan:RecoveryPlan<T>):Promise<void>;
   state(label:string,device:Device,locator:Locator):Promise<DeviceState>;
   withRestore<T,R>(plan:RestorePlan<T>, work:()=>Promise<R>):Promise<R>;
   precondition(condition:Precondition):Promise<void>;
   baseline(value:{build:string,data:string,dependencies:string}):void;
   ensure(plan:Prerequisite):Promise<void>;
+  checkpoints(steps:readonly Checkpoint[]):Promise<void>;
+  withReviews<T>(work:(reviews:Reviews)=>Promise<T>):Promise<T>;
+  /** Select once. The recognition budget does not shorten the business step. */
+  route<T>(plan:RoutePlan<T>):Promise<T>;
   waitForUser(question:string, check:()=>Promise<boolean>, options?:UserWaitOptions):Promise<void>;
   sensitive<T>(work:()=>Promise<T>):Promise<T>;
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
@@ -921,12 +1477,15 @@ export const test = base.extend<{ lab: {
   observe(label: string, value: unknown, source: 'ui' | 'api' | 'db' | 'log'): Promise<void>;
 } }>({
   lab: async ({}, use, info) => {
-    const record=recorder(info);
     const lifetime=new AbortController();
+    const record=recorder(info,lifetime.signal);
     let baseline:string|undefined;
     // A project may catch a failed check to restore the session and finish
     // independent work. Its original assertion still belongs to this attempt.
     let failedCheck:Error|undefined;
+    let failedChecks=0;
+    const active=()=>{lifetime.signal.throwIfAborted();record.assertActive();};
+    const remember=(error:Error)=>{failedCheck??=error;failedChecks++;};
     let identity:{path:string,tag:string}|undefined;
     let identityCalls=0;
     const compare=async(check:Check,attach?:(step:TestStepInfo)=>Promise<void>)=>{
@@ -935,6 +1494,7 @@ export const test = base.extend<{ lab: {
         await evidence(info, 'check', check);
         try {expect(check.actual, check.label).toEqual(check.expected);}
         catch(error){
+          failedChecks++;
           if(error instanceof Error&&'matcherResult' in error)failedCheck??=error;
           if(!attach)await record.shoot(step,true);
           throw error;
@@ -987,16 +1547,23 @@ export const test = base.extend<{ lab: {
         const sequence=process.env.TESTLAB_ACCOUNT_SEQUENCE==='1';
         if(sequence)await switchLogin('login');
         let permit:Awaited<ReturnType<typeof claimTestData>>|undefined;
-        let keys:{salt:string,exclude:string[]}|undefined;
+        let keys:{salt:string,exclude:string[],addDeadlineAt?:number,progressWatch?:boolean}|undefined;
         let verify:(()=>Promise<void>)|undefined;
         const execute=()=>runRoundTrip(plan,{
-          withTestData:(scope,work)=>withTestData(info,scope,()=>work(verify),lifetime.signal,async(grant,identity)=>{
+          withTestData:(scope,work)=>withTestData(info,scope,()=>{
+            // withRestore just checked identity and acquired this grant.
+            // No project code ran between that check and this callback.
+            if(!permit?.active())throw Error('ROUNDTRIP_STOPPED');
+            return work(verify,true);
+          },lifetime.signal,async(grant,identity)=>{
             keys=await grant.trip('open');
             permit=grant;
             verify=identity;
           }),
           signal:lifetime.signal,check:compare,selectCandidate,compareMembership,
           precondition:condition=>precondition(info,condition),
+          addDeadlineAt:()=>keys?.addDeadlineAt,
+          canAdd:async()=>!keys?.progressWatch || (await permit?.trip('canAdd'))===true,
           exclude:(group,id)=>!!keys?.exclude.includes(tripKey(keys.salt,group,id)),
           async record(event:RoundTripEvent){
             if(!permit?.active())throw Error('ROUNDTRIP_STOPPED');
@@ -1013,8 +1580,18 @@ export const test = base.extend<{ lab: {
         }
         if(sequence)await switchLogin('returnLogin');
       },false),
-      withTestData: (plan,work) => record.sensitive(()=>withTestData(info,plan,work,lifetime.signal),false),
-      verifyTestData: plan => record.sensitive(()=>checkRecovery(info,plan),false),
+      withTestData: (plan,work) => record.sensitive(()=>{
+        const previous=failedChecks;
+        return plan.disposition==='keep-current'
+          ?keepCurrent(info,{mode:'write',plan,work},lifetime.signal,()=>failedChecks!==previous)
+          :withTestData(info,plan,work,lifetime.signal);
+      },false),
+      verifyTestData: plan => record.sensitive(()=>{
+        const previous=failedChecks;
+        return plan.disposition==='keep-current'
+          ?keepCurrent(info,{mode:'verify',plan},lifetime.signal,()=>failedChecks!==previous)
+          :checkRecovery(info,plan);
+      },false),
       recoverTestData: plan => record.sensitive(()=>checkRecovery(info,plan,plan),false),
       async state(label,device,locator) {
         if(!label.trim()||label.length>80)throw Error('需要简短的状态名称');
@@ -1034,6 +1611,12 @@ export const test = base.extend<{ lab: {
         baseline=value;
       },
       ensure: plan => ensure(info,plan,lifetime.signal),
+      async checkpoints(steps) {
+        try{await checkpoints(info,steps,lifetime.signal,active);}
+        catch(error){remember(error instanceof Error?error:Error('CHECKPOINT_INVALID'));throw error;}
+      },
+      withReviews:work=>withReviews(info,work,compare,lifetime.signal,active,remember),
+      route: plan => route(info,plan,lifetime.signal),
       waitForUser: (question,check,options) => record.sensitive(()=>waitForUser(info,question,check,options,
         (step,phase)=>record.shoot(step,false,phase)),false),
       step: record.step,
@@ -1152,4 +1735,4 @@ export async function withAndroidBackend<T>(
     }
   }
 }
-export { type HybridRequest, type HybridResult, type WebViewTarget, openDevice, stateIn, canInspectViewport, type PageWait, type DeviceReadTiming, permissionPrompt, testAccountTag, type DeviceWait, type DeviceNode, type DeviceState, type PermissionPrompt, type Device, type Locator, type DialogRule, type DeviceTree } from './device.mjs';
+export { type HybridRequest, type HybridResult, type WebViewTarget, openDevice, stateIn, canInspectViewport, type PageWait, type PageSignal, type EntryWait, type DeviceReadTiming, permissionPrompt, testAccountTag, type DeviceWait, type DeviceNode, type DeviceState, type PermissionPrompt, type Device, type Locator, type DialogRule, type DeviceTree } from './device.mjs';

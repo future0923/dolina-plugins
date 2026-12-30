@@ -66,3 +66,27 @@ export async function collectPages({read,maxPages=10,key=row=>row?.id}={}) {
   }
   return incomplete('limit');
 }
+
+// Arrival and visible content are independent. A missing list is not an empty
+// state, and a visible empty state says nothing about the server's response.
+// Use the selection from this exact batch. No action is dispatched here.
+export function classifyCandidatePage(batch,selection) {
+  const {page,rows,complete}=batch??{};
+  const unknown={status:'unknown',action:'inspect'};
+  if(page?.fresh!==true)return unknown;
+  if(page.arrived===false)return {status:'not-arrived',action:'check-navigation'};
+  if(page.arrived!==true)return unknown;
+  const {loading=false,loadFailed=false,empty=false}=page;
+  if(![loading,loadFailed,empty].every(value=>typeof value==='boolean')||
+    (loading&&loadFailed))return unknown;
+  if(loadFailed)return {status:'load-failed',action:'diagnose'};
+  if(loading)return {status:'loading',action:'wait'};
+  if(!Array.isArray(rows))return unknown;
+  if(empty)return rows.length||selection?.status==='selected'?unknown:{status:'empty',action:'block'};
+  if(complete!==true||!rows.length)return unknown;
+  if(selection===undefined)return {status:'candidates',action:'select'};
+  if(selection?.status==='none')return {status:'no-candidate',action:'block'};
+  if(selection?.status==='selected'&&typeof selection.id==='string'&&selection.id.trim()&&
+    rows.includes(selection.row))return {status:'ready',action:'verify'};
+  return unknown;
+}

@@ -1,6 +1,6 @@
 # Test Lab 桌面验收记录
 
-以下是原验收记录。跨仓库链接按 `dolina-plugins` 和 `Dolina` 并列放置。统一原型由宿主维护。截图、日志和回放页在原验收机的 `Dolina/target/testlab-acceptance/`，不随插件仓库分发，清理宿主构建目录后对应链接会失效。
+以下是原验收记录。旧包中的 Appium 与 WDA 验收只描述当时的环境。当前移动测试使用 [agent-device](TEST_LAB_DEVICE.md)。跨仓库链接按 `dolina-plugins` 和 `Dolina` 并列放置。统一原型由宿主维护。截图、日志和回放页在原验收机的 `Dolina/target/testlab-acceptance/`，不随插件仓库分发，清理宿主构建目录后对应链接会失效。
 
 ## 2026-12-18 项目经验跨会话复用
 

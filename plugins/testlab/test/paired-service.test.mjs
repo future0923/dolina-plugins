@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {cpSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {cpSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {linkLocalKit} from './local-kit-fixture.mjs';
 import {isolatedRelayEnv,waitForRelayExit} from './relay-fixture.mjs';
 import {endpoint} from '../packages/plugin/dist/location.mjs';
 import {stagePairedService} from './paired-service.mjs';
@@ -25,7 +25,7 @@ test('MCP retests Android on a new helper while iOS keeps the original source an
   mkdirSync(join(suite,'tests/mobile'),{recursive:true});
   for(const file of ['package.json','playwright.config.ts','testlab.config.ts','kit'])
     cpSync(join(pkg,'templates/project',file),join(suite,file),{recursive:true});
-  symlinkSync(realpathSync(fileURLToPath(new URL('../node_modules',import.meta.url))),join(suite,'node_modules'),'junction');
+  linkLocalKit(suite);
   writeFileSync(join(suite,'testlab.environments.json'),JSON.stringify({local:{baseURL:'http://localhost/'}}));
   const helper='tests/mobile/status.ts';
   const original="export function ready(row,platform:string){return platform==='ios'?row.ready:row.status}";

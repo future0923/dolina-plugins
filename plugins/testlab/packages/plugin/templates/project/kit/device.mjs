@@ -99,6 +99,22 @@ export function canInspectViewport(tree) {
     Number.isFinite(height)&&height>0;
 }
 
+// Only compare idle native routes. A stable accessibility tree alone says
+// nothing about loading, another app, a WebView or a hidden tap target.
+function otherApp(tree,app){
+  return [tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
+    tree.androidSnapshot?.foregroundWindowPackage].some(id=>id&&id!==app);
+}
+function idleRoute(tree,app,site,allowScroll=false){
+  if((!allowScroll&&tree.visibility?.partial)||tree.loading||tree.busy||!canInspectViewport(tree)||otherApp(tree,app)||
+    tree.nodes.some(n=>shown(n)&&(isWebView(n)||n.busy||n.loading||
+      [n.type,n.role,n.kind].some(v=>/(?:progressbar|progressindicator|activityindicator)$/i.test(v)))))return false;
+  if(!site)return true;
+  const matches=tree.nodes.filter(n=>tapSite(n)===site);
+  const node=matches[0];
+  return matches.length===1&&node.enabled!==false&&!blocked(tree,node)&&!uncertainButton(tree,node);
+}
+
 export function webViewAppMatches(tree,app) {
   const ids=[tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,...tree.nodes.filter(isWebView).flatMap(n=>[n.packageName,n.bundleId])].filter(Boolean);
   return ids.length>0&&ids.every(id=>id===app);
@@ -256,6 +272,20 @@ function blocked(tree,node) {
   }))return 'clip';
   if(x<0 || y<0 || (tree.viewport&&(x>=tree.viewport.width || y>=tree.viewport.height)))return 'viewport';
   if(band && !node.keyboardOwned && x>=band.x && y>=band.y && x<band.x+band.width && y<band.y+band.height)return 'keyboard';
+  // A fixed bar may cover a scrolled row even if accessibility still
+  // advertises the row as hittable. Controls belonging to the bar are valid.
+  if(tree.nodes.some(n=>{
+    const a=n.rect;
+    // XCTest can report the full window as a toolbar's accessibility frame.
+    // That rectangle alone cannot occlude a positively hit-tested control.
+    if(a&&tree.viewport&&node.hittable===true&&!n.systemBar&&!n.inputMethodWindow&&
+      /^(?:XCUIElementType)?Toolbar$/.test(n.type||n.role)&&
+      a.x===0&&a.y===0&&a.width===tree.viewport.width&&a.height===tree.viewport.height)return false;
+    return a&&n!==node&&shown(n)&&!parents.includes(n)&&
+      (n.systemBar||n.inputMethodWindow&&!node.keyboardOwned||
+        /^(?:XCUIElementType)?(?:TabBar|NavigationBar|Toolbar)$/.test(n.type||n.role))&&
+      x>=a.x&&y>=a.y&&x<a.x+a.width&&y<a.y+a.height;
+  }))return 'occluded';
   return hit;
 }
 
@@ -290,12 +320,24 @@ const actionReasons=new Map([
   ['target_not_hittable','目标当前不可点击'],
   ['target_still_moving','目标仍在移动'],
   ['ref_not_found','目标已变化'],
+  ['android_shell_text_unsupported','Android 当前输入通道仅支持可打印的 ASCII 文本，请核实输入框内容和可用输入方式'],
 ]);
 function actionFailure(error) {
   const details=error?.details;
   const reason=actionReasons.get(details?.reason);
   if(details?.dispatched==='no')return 'ACTION_BLOCKED · '+(reason||'驱动未发送操作，请核对目标状态');
   if(reason)return 'ACTION_UNCERTAIN · '+reason+'，请核对操作结果';
+}
+function lostReceipt(error){
+  if(error?.message?.startsWith('Android automation helper output could not be parsed'))return 'helper-parse';
+  return requestCancelled(error)||error?.name==='AbortError'||error?.code==='ABORT_ERR'?'cancelled':'unknown';
+}
+function unknownGesture(kind,reason){
+  const marker=reason==='helper-parse'?' [helper-parse]':
+    reason==='scroll_no_progress'?' [scroll_no_progress] 驱动未观察到内容移动':'';
+  const label=kind==='tap'?'导航':kind==='refresh'?'下拉刷新':'滚动';
+  return Object.assign(Error('ACTION_UNCERTAIN · '+label+'结果未确认，请先回读，勿重复操作'+marker),
+    {code:'ACTION_UNCERTAIN',phase:'gesture',effect:'unverified',reason});
 }
 
 function selector(input) {
@@ -571,6 +613,115 @@ function blockedError(status,observation) {
   return observationError(Object.assign(Error(code+' · '+(reason[status]||'未满足条件')),{code}),observation);
 }
 
+// Tree order does not establish z-order. Two independent actions at the
+// dispatch point are ambiguous even when both report themselves visible.
+function overlappingAction(tree,target) {
+  const r=target.rect;
+  if(!r)return false;
+  const x=r.x+r.width/2,y=r.y+r.height/2;
+  const parents=ancestors(tree,target);
+  return tree.nodes.some(n=>{
+    const box=n.rect;
+    const interactive=n.clickable===true||n.hittable===true&&
+      /^(?:XCUIElementType)?(?:Button|Link|Switch|TabBarItem)$/.test(n.type||n.role);
+    return n!==target&&interactive&&n.enabled!==false&&
+      n.hittable!==false&&shown(n)&&box&&x>=box.x&&x<box.x+box.width&&
+      y>=box.y&&y<box.y+box.height&&!parents.includes(n)&&
+      !ancestors(tree,n).includes(target)&&!blocked(tree,n);
+  });
+}
+function uniqueRef(tree,node){
+  const ref=n=>typeof n.ref==='string'?n.ref.replace(/^@/,''):'';
+  return !!ref(node)&&tree.nodes.filter(n=>ref(n)===ref(node)).length===1;
+}
+
+// XCTest can mark both directions hidden even when the vertical indicator
+// reports one page. This is evidence for a gesture only, never for absence.
+function singleTablePage(tree,table){
+  if(!Number.isInteger(table.index)||table.hiddenContentAbove!==true||table.hiddenContentBelow!==true||
+    tree.nodes.filter(n=>n.index===table.index).length!==1)return false;
+  const children=tree.nodes.filter(n=>n.parentIndex===table.index);
+  const label=n=>String(n.text||n.label||n.value||'').trim();
+  const bars=children.filter(n=>/^(?:XCUIElementType)?Other$/.test(n.type)&&
+    /^(?:垂直滚动条|垂直捲動條|Vertical scroll bar)/i.test(label(n)));
+  if(bars.length!==1||!shown(bars[0])||bars[0].textClipped||bars[0].coveredBy||
+    !/^(?:(?:垂直滚动条|垂直捲動條)[,，]\s*1\s*[页頁]|Vertical scroll bar,\s*1 page)$/i.test(label(bars[0])))return false;
+  const r=table.rect,band=bars[0].rect;
+  if(!band||![band.y,band.height].every(Number.isFinite)||Math.abs(band.y-r.y)>1||
+    band.height<=0||band.y+band.height>Math.min(tree.viewport.height,r.y+r.height))return false;
+  const rows=children.filter(n=>/^(?:XCUIElementType)?Cell$/.test(n.type));
+  const content=rows.length?rows:children.filter(n=>/^(?:XCUIElementType)?StaticText$/.test(n.type)&&label(n));
+  if(!rows.length&&content.length!==1)return false;
+  if(!content.every(n=>shown(n)&&!n.coveredBy&&n.interactionBlocked!=='covered'&&n.rect&&
+    n.rect.y>=r.y&&n.rect.y+n.rect.height<=band.y+band.height))return false;
+  return !rows.length||rows.some(n=>Math.abs(n.rect.y-r.y)<=1);
+}
+
+// Short native tables may have no scroll range. Use only an explicitly
+// identified refresh surface, never a fallback after an uncertain gesture.
+export function tablePull(tree){
+  if(!canInspectViewport(tree)||tree.keyboard?.frame||tree.truncated||tree.loading||tree.busy||
+    (tree.visibility?.reasons?.length&&!scrollOnlyVisibility(tree.visibility.reasons)))return;
+  const {width,height}=tree.viewport??{};
+  if(![width,height].every(n=>Number.isFinite(n)&&n>0))return;
+  const tables=tree.nodes.filter(n=>shown(n)&&/^(?:XCUIElementType)?Table$/.test(n.type));
+  if(tables.length!==1)return;
+  const table=tables[0],r=table.rect;
+  if(!r||table.hittable!==true||table.enabled===false||blocked(tree,table)||
+    r.x<0||r.x+r.width>width||r.y<0||r.width<=width/2)return;
+  if((tree.visibility?.reasons?.includes('scroll-hidden-above')||table.hiddenContentAbove)&&
+    !singleTablePage(tree,table))return;
+  const h=Math.min(height-r.y,r.height);
+  if(h<=height/2)return;
+  const x=Math.round(r.x+r.width/2),y=Math.round(r.y+h*0.34),dy=Math.round(h*0.38);
+  if(dy<=0||x<=r.x||x>=r.x+r.width||y<=r.y||y+dy>=r.y+h)return;
+  for(const n of tree.nodes){
+    if(n===table||!shown(n))continue;
+    const type=n.type||n.role,a=n.rect;
+    if(!n.systemBar&&!n.inputMethodWindow&&!n.editable&&
+      !/^(?:XCUIElementType)?(Button|Link|Switch|Slider|TextField|Toolbar|NavigationBar|TabBar)$/.test(type))continue;
+    if(!a||![a.x,a.y,a.width,a.height].every(Number.isFinite))return;
+    if(!n.systemBar&&!n.inputMethodWindow&&/^(?:XCUIElementType)?Toolbar$/.test(type)&&
+      a.x===0&&a.y===0&&a.width===width&&a.height===height)continue;
+    if(x>=a.x&&x<=a.x+a.width&&y+dy>=a.y&&y<=a.y+a.height)return;
+  }
+  return {x,y,dx:0,dy,durationMs:520};
+}
+
+// Only for an explicitly declared, reversible custom iOS header. An
+// unlabeled control is never a global locator or an automatic fallback
+// after a swipe. Bind it to the visible title and re-resolve on dispatch.
+function headerBack(tree,app,title){
+  if(!idleRoute(tree,app)||tree.keyboard?.frame||
+    ![tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId].includes(app))return;
+  const {width:w,height:h}=tree.viewport??{};
+  if(!Number.isFinite(w)||!Number.isFinite(h)||w<=0||h<=0)return;
+  const inside=r=>r&&[r.x,r.y,r.width,r.height].every(Number.isFinite)&&
+    r.x>=0&&r.y>=0&&r.width>0&&r.height>0&&r.x+r.width<=w&&r.y+r.height<=h;
+  const sameApp=n=>[n.bundleId,n.packageName].every(id=>!id||id===app);
+  const headings=tree.nodes.filter(n=>shown(n)&&/^(?:XCUIElementType)?StaticText$/.test(n.type)&&
+    (n.label||n.text)?.trim()===title);
+  if(headings.length!==1)return;
+  const anchor=headings[0],a=anchor.rect;
+  if(!sameApp(anchor)||anchor.textClipped||anchor.systemBar||!inside(a)||
+    Math.abs(a.x+a.width/2-w/2)>w*0.15||a.y+a.height/2>Math.min(144,h*0.3)||
+    ![undefined,'hit','interaction'].includes(blocked(tree,anchor)))return;
+  const row=tree.nodes.filter(n=>{
+    const r=n.rect;
+    return shown(n)&&/^(?:XCUIElementType)?Button$/.test(n.type)&&r&&
+      r.x+r.width/2<w/2&&Math.abs(r.y+r.height/2-a.y-a.height/2)<Math.max(a.height,r.height)/2;
+  });
+  if(row.length!==1)return;
+  const node=row[0],r=node.rect;
+  if(!inside(r)||r.width>Math.min(80,w/4)||r.height>80||r.x+r.width/2>w/5||
+    !visible(node)||!sameApp(node)||node.enabled!==true||node.hittable!==true||
+    node.editable||node.password||node.selected||node.value||Object.values(fields(node)).some(Boolean)||
+    !uniqueRef(tree,node)||blocked(tree,node)||overlappingAction(tree,node)||
+    tree.nodes.some(n=>shown(n)&&n.parentIndex===node.index&&
+      (n.clickable||/Button|Link|Switch|TextField/.test(n.type)||n.text||n.label)))return;
+  return node;
+}
+
 function point(snapshot, node) {
   const r = node.rect, view = snapshot.viewport || snapshot.nodes[0]?.rect;
   if (!r || !view) return;
@@ -623,7 +774,7 @@ export function permissionPrompt(tree) {
 function dialogBlocked(reason) {
   return Object.assign(Error('DIALOG_BLOCKED · '+reason),{code:'DIALOG_BLOCKED'});
 }
-function dialogTarget(tree,rules,app,settlePaste=false) {
+function dialogTarget(tree,rules,app,ios,settlePaste=ios) {
   const alerts=tree.nodes.filter(isAlert);
   const prompt=permissionPrompt(tree);
   if (prompt && (prompt.kind!=='paste' || tree.nodes.some(n=>shown(n)&&controller(n))))
@@ -632,13 +783,16 @@ function dialogTarget(tree,rules,app,settlePaste=false) {
   const alert=alerts[0], title=alert.label || alert.contentDescription || alert.text;
   const matches=rules.filter(r=>r.app===app && r.title===title);
   const rule=matches[0];
+  // Positive consent must be explicit in the exact rule, never inferred from
+  // seeing a paste request. Android permission controllers stay read-only.
+  const allowPaste=ios&&rule?.kind==='paste'&&['允许粘贴','Allow Paste'].includes(rule.button);
   // A shared startup hook and a case can register the same decision.
   // Only collapse identical decisions, never pick between different actions.
   if (matches.some(r=>r.kind!==rule.kind || r.button!==rule.button))
     throw dialogBlocked('同一弹窗的处理规则冲突');
   if (alerts.length!==1 || !rule || !Number.isInteger(alert.index) ||
       !title?.trim() || (alert.bundleId && alert.bundleId!==app && alert.bundleId!=='com.apple.springboard') ||
-      (prompt && rule.kind!=='paste') || !Object.hasOwn(actions,rule.kind) || !actions[rule.kind].includes(rule.button) ||
+      (prompt && rule.kind!=='paste') || !Object.hasOwn(actions,rule.kind) || (!allowPaste&&!actions[rule.kind].includes(rule.button)) ||
       (rule.kind==='paste' && !/粘贴|paste/i.test(title)) ||
       (rule.kind==='update' && !/更新|升级|update/i.test(title)))
     throw dialogBlocked('发现未确认的弹窗，请检查后继续');
@@ -666,12 +820,25 @@ function dialogTarget(tree,rules,app,settlePaste=false) {
     buttons.length>1?'存在多个可用候选':
     obstruction?(blockReasons[obstruction]??'按钮受阻'):
     uncertainButton(tree,buttons[0])?'按钮边界不确定':undefined;
-  // A system paste sheet may be animating. A single recognized refusal
+  // A system paste sheet may be animating. A single recognized action
   // can be re-read, never pressed until the normal guards pass on a new ref.
   if(settlePaste&&rule.kind==='paste'&&candidates.length===1&&enabled.length===1&&
-      !buttons.length&&blocked(tree,enabled[0])==='hit')return {rule,settling:true};
+      ['hit','viewport'].includes(blocked(tree,enabled[0])))return {rule,settling:true};
   if(reason)throw dialogBlocked('缺少唯一可用的弹窗按钮 · '+reason);
-  return {rule,ref:'@'+buttons[0].ref.replace(/^@/,'')};
+  const button=buttons[0], box=alert.rect, r=button.rect;
+  const rect=b=>b&&[b.x,b.y,b.width,b.height].every(Number.isFinite)&&b.width>0&&b.height>0;
+  const foreign=[tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
+    tree.androidSnapshot?.foregroundWindowPackage,alert.packageName,button.bundleId,button.packageName]
+    .some(id=>id&&id!==app&&!(ios&&rule.kind==='paste'&&id==='com.apple.springboard'));
+  if(foreign||tree.truncated||tree.visibility?.partial&&!scrollOnlyVisibility(tree.visibility.reasons)||
+      !uniqueRef(tree,button)||overlappingAction(tree,button)||
+      box&&r&&(!rect(box)||!rect(r)||r.x<box.x||r.y<box.y||
+        r.x+r.width>box.x+box.width||r.y+r.height>box.y+box.height))
+    throw dialogBlocked('无法核实弹窗与按钮归属');
+  if(allowPaste&&(prompt?.kind!=='paste'||tree.visibility?.partial||
+      candidates.length!==1||button.hittable!==true||!rect(box)||!rect(r)))
+    throw dialogBlocked('无法核实粘贴请求与按钮归属');
+  return {rule,ref:'@'+button.ref.replace(/^@/,'')};
 }
 
 function deviceHost(stateDir) {
@@ -782,7 +949,7 @@ export async function navigateOnce({device,inspect},choose,permit,signal) {
   return navigate(inspect,choose,permit,signal);
 }
 
-async function connectDevice({platform, app, projectDir, activity, serial, relaunch=false, dialogs, screenshots=true, fallback, sdk, androidState},lease,release) {
+async function connectDevice({platform, app, projectDir, activity, serial, relaunch=false, dialogs, screenshots=true, fallback, sdk, androidState, androidAttachOnly=false},lease,release) {
   if(![true,false,'all','failures'].includes(screenshots))throw Error('无效的截图设置');
   // Capture every step by default, login and verification pages included.
   const allScreens=screenshots===true||screenshots==='all';
@@ -867,24 +1034,25 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
   // In strict runs a stale accessibility ref cannot prove which element
   // would receive a press. A normal scroll window may contain offscreen
   // rows, but unknown omissions, a foreign window or duplicate refs cannot.
-  function requireActionFrame(tree,target){
-    if(!sink?.auditDevice)return;
-    const ref=n=>typeof n.ref==='string'?n.ref.replace(/^@/,''):'';
+  function requireActionFrame(tree,target,strict=false){
+    if(!strict&&!sink?.auditDevice)return;
     const ids=[tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
       tree.androidSnapshot?.foregroundWindowPackage,target.packageName,target.bundleId];
     const reasons=tree.visibility?.reasons;
     const unsafePartial=tree.visibility?.partial&&!scrollOnlyVisibility(reasons);
     if((!permissionPrompt(tree)&&ids.some(id=>id&&id!==app))||unsafePartial||
-        !ref(target)||tree.nodes.filter(n=>ref(n)===ref(target)).length!==1||
+        !uniqueRef(tree,target)||
         (!target.rect&&target.hittable!==true)){
       throw Object.assign(Error('LOCATOR_UNKNOWN · 无法确认当前应用与唯一可交互目标'),
         {code:'LOCATOR_UNKNOWN',targetDispatch:'not-started'});
     }
   }
+  let gestureSequence=0,watchingTap,reconciling=false;
   async function issue(kind,send,web=false){
     active();
-    if(sending||draining.size||closing)throw Error('DEVICE_BUSY · 设备操作仍在进行或会话已关闭');
+    if(sending||reconciling||draining.size||closing)throw Error('DEVICE_BUSY · 设备操作仍在进行或会话已关闭');
     sending=true;
+    gestureSequence++;
     try{
       audit(kind,'start');
       let reply,started=false;
@@ -914,18 +1082,25 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
   }
   let initialProcess;
   const pending=new Set();
-  let exclusiveOperation=false,previousTap,sequence=0;
+  let exclusiveOperation=false,previousTap,sequence=0,tapAttempt,viewportReadback=false;
   const track=(call,exclusive=false,key)=>async(...args)=>{
     if(closing)throw Error('DEVICE_CLOSED · 设备会话已关闭');
-    if(navigating)throw Error('DEVICE_BUSY · 正在核实导航前提');
-    if(exclusiveOperation||(exclusive&&pending.size))throw Error('DEVICE_BUSY · 设备正在读取或操作');
-    if(exclusive)exclusiveOperation=true;
+    if(navigating||reconciling)throw Error('DEVICE_BUSY · 正在核实导航前提');
+    // Hold the device while awaiting a hint. This call's route must not
+    // permanently turn subsequent passive waits into exclusive operations.
+    const entryWait=key==='waitPage'&&args[1]?.intent==='entry';
+    const viewportWait=key==='waitPage'&&args[1]?.viewport!==undefined;
+    const reserve=exclusive||entryWait||viewportWait||(key==='ensurePage'&&args[1]?.entry!==undefined);
+    if(exclusiveOperation||(reserve&&pending.size))throw Error('DEVICE_BUSY · 设备正在读取或操作');
+    if(reserve)exclusiveOperation=true;
     // Associate only adjacent, sequential actions. Intervening calls invalidate
     // the comparison. Don't retain text, selectors, device refs or screenshots.
     const origin=pending.size?undefined:previousTap;
+    const readback=(entryWait&&tapAttempt===sequence)||(viewportWait&&viewportReadback);
+    viewportReadback=['tap','tapVerified','act','fill','clear','scroll','back','scrollTo','ensurePage','returnTo'].includes(key);
     previousTap=undefined;
     sequence++;
-    const run=()=>key==='waitPage'||key==='waitUntil'?call(args[0],args[1],origin):call(...args);
+    const run=()=>key==='waitPage'||key==='waitUntil'?call(args[0],args[1],origin,entryWait,readback):call(...args);
     const meter=ios?undefined:readMeter();
     const work=Promise.resolve().then(()=>meter?androidReads.run(meter,run):run());
     pending.add(work);
@@ -934,7 +1109,8 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       const timing=readTiming(meter);
       if(timing&&error instanceof Error&&Object.isExtensible(error)&&!error.readTiming&&
           (internalTimeouts.has(error)||readCancellations.has(error)||error.code==='ACTION_UNCERTAIN'||
-            error.code==='ACTION_BLOCKED'||typeof error.code==='string'&&error.code.startsWith('LOCATOR_'))){
+            error.code==='ACTION_BLOCKED'||error.code==='NAVIGATION_UNCHANGED'||error.code==='PAGE_ROUTE_UNKNOWN'||
+            error.code==='PAGE_ROUTE_UNCHANGED'||typeof error.code==='string'&&error.code.startsWith('LOCATOR_'))){
         error.readTiming=timing;
         error.message+=' · '+timingText(timing);
       }
@@ -944,7 +1120,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       if(!ios&&error&&!error.networkProbed&&(internalTimeouts.has(error)||readCancellations.has(error)||
           typeof error.code==='string'&&error.code.startsWith('LOCATOR_')))await checkNetworkOnTimeout();
       throw error;
-    }finally{pending.delete(work);if(exclusive)exclusiveOperation=false;}
+    }finally{pending.delete(work);if(reserve)exclusiveOperation=false;}
   };
   function close() {
     return closing ||= (async () => {
@@ -956,7 +1132,9 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       await checkNetwork('close');
       try {
         try {await iosPageLease?.close?.();}
-        finally {await client?.sessions.close(requestOptions(10000));}
+        finally {
+          if(!androidAttachOnly||attachSent)await client?.sessions.close(requestOptions(10000));
+        }
       } finally {
         await runtime?.stop();
       }
@@ -965,7 +1143,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       audit('closed');
     })();
   }
-  let firstSnapshot=false,terminated=false,attached=false,owned=false,networkState;
+  let firstSnapshot=false,terminated=false,attached=false,attachSent=false,owned=false,networkState;
   // agent-device ends the app it opened when its session closes. On Android,
   // bring the app forward like the launcher and attach without ownership,
   // so a finished run or preflight leaves the app where the next one starts.
@@ -975,13 +1153,17 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     if(!shell||activity)return;
     active();
     const front=await shell.androidForeground(serial,app);
-    if(front===undefined)return;
+    if(typeof front!=='boolean')return;
     active();
     if(!front&&!await shell.androidBringToFront(serial,app,{timeoutMs:20000}))return;
     if(!attached){
+      attachSent=true;
       await client.apps.open({platform,serial,...options(60000),snapshot:false});
       attached=true;
     }
+    // A foreground change during driver startup must not turn the first
+    // exploration frame into a screenshot of an unrelated application.
+    if(androidAttachOnly&&await shell.androidForeground(serial,app)!==true)return;
     return {attached:true,resumed:!front};
   }
   async function checkNetwork(phase){
@@ -1012,9 +1194,10 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
           const done=await attachAndroid();
           if(done)return done;
         }catch(error){
-          if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
+          if(androidAttachOnly||error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
         }
       }
+      if(androidAttachOnly)throw Error('ANDROID_FOREGROUND_UNVERIFIED · 无法确认目标应用在前台，未使用会在探索结束时关闭应用的启动方式');
       owned=true;
       return client.apps.open({...target,...options(170000),snapshot:false,relaunch:restart});
     });
@@ -1134,7 +1317,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         // The image may take time. Discard the old ref and revalidate the exact rule.
         if(performance.now()>=deadline)throw waitTimeout('等待页面超时');
         const current=await snapshot(Math.max(1,Math.min(target.settling?5000:90000,deadline-performance.now())));
-        const fresh=dialogTarget(current,policy,app);
+        const fresh=dialogTarget(current,policy,app,ios,false);
         if(!fresh)return current;
         if(fresh.rule!==target.rule||performance.now()>=deadline)throw dialogBlocked('弹窗状态已变化');
         target=fresh;
@@ -1225,6 +1408,11 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       if(blocker&&Object.hasOwn(blockReasons,blocker))reason.covered=blockReasons[blocker];
       error.waitProgress={completed,matched,last:state,...(blocker&&{blocker}),...(scrollOnly&&{scrollOnly})};
       if(error.phase==='snapshot'&&started!==undefined&&!readCancellations.has(error)){
+        // The final read may have had only the tail of the original budget.
+        // Preserve its phase and timing without blaming the whole wait on it.
+        if(completed&&internalTimeouts.has(error))
+          error.message=error.message.replace(/^WAIT_TIMEOUT · 读取设备页面超时/,
+            matched?'WAIT_TIMEOUT · 目标状态未稳定':'WAIT_TIMEOUT · 等待条件未满足');
         error.waitProgress.pendingMs=Math.max(0,Math.round(performance.now()-started));
         error.message+=' · 第 '+(completed+1)+' 次观察耗时 '+error.waitProgress.pendingMs+' ms 未完成';
       }
@@ -1244,6 +1432,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       if(last.scrollOnly)scrollOnly++;
       if(last.ok)matched++;
       const now=performance.now();
+      if(last.alternate&&now<end)return last.alternate;
       if(last.ok && now<=end){
         if(previous!==last.key || since===undefined)since=now;
         if(now-since>=stableMs)return last.value;
@@ -1283,17 +1472,48 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return {ok:ok||!wait,key,status,observation:found.observation,value:ok?found:undefined};
     },timing,end);
   }
-  async function waitPage(check,{stopWhen,...timing}={},until,observeOnly=false,origin){
-    let compared,previousScene,route,sameFrames=0,reported=false;
-    const sample=async phase=>{
+  async function waitDecision(intent,reason,route,frames,end,candidates=0,capture){
+    try{
+      await sink?.waitDecision?.({intent,reason,route,frames,candidates,
+        remainingMs:Math.max(0,Math.floor(end-performance.now()))},capture);
+    }catch{/* Diagnostic failures never change the wait or grant an action. */}
+  }
+  async function waitPage(check,{stopWhen,diagnose,publishSensitiveSignal,...timing}={},until,observeOnly=false,origin,watch,entry,viewport){
+    let compared,previousScene,route,sameFrames=0,reported=false,lastMiss;
+    let outside=0,outsideSince,scrolled,scrollFrames,scrollReceipt;
+    const recordScroll=async (outcome)=>{
+      if(!scrollReceipt)return;
+      try{
+        await sink?.viewportResult?.({frames:scrollFrames,direction:viewport.direction,receipt:scrollReceipt,outcome});
+      }catch{/* A diagnostic must never change the wait result. */}
+    };
+    const initialGesture=gestureSequence;
+    let choice,eligible=0,eligibleSince,readMs=0;
+    const sample=async (phase,end)=>{
       try {await sink?.waitSample?.({phase,route,frames:sameFrames});}catch{/* advisory only */}
+      // Re-evaluate the last completed miss at timeout. A fourth-frame hint
+      // may describe an earlier scene, and can never replace the predicate.
+      try {
+        if(!lastMiss||!sink?.pageSignal||(publishSensitiveSignal!==true&&sink.blocked?.()))return;
+        const value=diagnose(structuredClone(lastMiss));
+        if(value?.then){Promise.resolve(value).catch(()=>{});return;}
+        if(!['placeholder','loading','empty','error','auth-required','ready'].includes(value))return;
+        await sink.pageSignal({phase,route,frames:sameFrames,value,
+          ...(phase==='sampling'&&{remainingMs:Math.max(0,Math.min(120000,Math.floor(end-performance.now())))})},
+          publishSensitiveSignal===true);
+      }catch{/* A broken classifier must not fail the wait or disclose its error. */}
     };
     const observe=async end=>{
+      const started=entry&&performance.now();
       const tree=await page(observeOnly?null:dialogs,end);
+      const capturedAt=watch&&performance.now();
       if(origin)compared=tree;
       const observation=measureTree(()=>nativeObservation(tree));
       if(tree.locked||tree.foreground===false)throw blockedError('covered',{...observation,reason:'frame'});
       if(observation.state!=='stable'){
+        outside=0;
+        watch=undefined;
+        eligible=0;
         sameFrames=0;
         return {ok:false,observation};
       }
@@ -1310,6 +1530,9 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         };
         const ok=await Promise.race([inspect(),timeout]);
         if(ok){
+          outside=0;
+          watch=undefined;
+          eligible=0;
           sameFrames=0;
           return {ok,value:tree,observation};
         }
@@ -1323,9 +1546,131 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         sameFrames=!current?0:current===previousScene&&route===kind?sameFrames+1:1;
         previousScene=current;
         route=kind;
+        lastMiss=sameFrames>=4&&typeof diagnose==='function'?tree:undefined;
+        // A repeated tree alone never authorizes a gesture. The caller must
+        // positively identify an idle page, the object and its scroll region.
+        if(viewport){
+          const applicable=kind==='viewport'&&!!current&&boundRoute(tree,true)&&!tree.keyboard?.frame&&
+            tree.postGestureOutcome!=='no-effect'&&
+            gestureSequence===initialGesture+(scrolled?1:0);
+          const outsideNow=applicable?viewport.when(tree):false;
+          if(typeof outsideNow!=='boolean')throw Error('PAGE_ROUTE · 可见范围判断必须同步返回布尔值');
+          if(!outsideNow||sameFrames===1)outside=0;
+          if(outsideNow){
+            if(!outside)outsideSince=performance.now();
+            outside++;
+          }
+        }
+        // Entry navigation needs positive evidence on every frame. A static
+        // native container, a partial tree or a busy indicator is insufficient.
+        if(entry){
+          const decision=kind==='native'&&current&&idleRoute(tree,app)?entry(tree):'pending';
+          if(decision==='pending')eligible=0;
+          else{
+            const next=JSON.stringify(decision);
+            if(!eligible||sameFrames===1||next!==choice){
+              eligible=0;
+              eligibleSince=performance.now();
+              choice=next;
+              readMs=0;
+            }
+            readMs=Math.max(readMs,performance.now()-started);
+            eligible++;
+          }
+        }
         if(sameFrames===4&&!reported){
           reported=true;
-          await sample('sampling');
+          await sample('sampling',end);
+          if(viewport&&outside===4)await waitDecision('wait','local',route,sameFrames,end,1);
+          else if(!entry){
+            // A diagnostic image must still describe this wait, even if the
+            // app, page or capture scope changes while the camera is busy.
+            const call=sequence;
+            let offered=true;
+            const permitted=()=>offered&&sequence===call&&pending.size===1&&gestureSequence===initialGesture&&
+              !closing&&!sink?.hidden?.()&&!sink?.blocked?.();
+            const samePage=frame=>frame.visibility?.partial===true&&boundRoute(frame,true)&&
+              !frame.keyboard?.frame&&scene(frame)===current;
+            let attempted=false;
+            const capture=!origin&&allScreens&&kind==='viewport'&&current&&samePage(tree)&&permitted()?
+              async()=>{
+                // Preserve the live review budget. These reads never dismiss
+                // dialogs, run user predicates, or extend the original wait.
+                const until=Math.min(end-5000,performance.now()+3000);
+                const unavailable=()=>Error('WAIT_IMAGE_UNAVAILABLE');
+                if(attempted||!permitted()||until<=performance.now())throw unavailable();
+                attempted=true;
+                const verify=async()=>{
+                  active();
+                  if(!permitted()||until<=performance.now())throw unavailable();
+                  const fresh=await page(null,until);
+                  active();
+                  if(!permitted()||!samePage(fresh))throw unavailable();
+                };
+                await verify();
+                const ms=Math.floor(Math.min(1500,until-performance.now()));
+                if(ms<1)throw unavailable();
+                const image=await bounded(screenshot(ms),AbortSignal.timeout(ms));
+                try{await verify();return image;}
+                catch(error){image.fill(0);throw error;}
+              }:undefined;
+            try{
+              await waitDecision(timing.intent==='entry'?'entry':'wait',
+                origin?'dispatched':'undeclared',route,sameFrames,end,0,capture);
+            }finally{offered=false;}
+          }
+          else if(!observeOnly&&eligible<4)await waitDecision('entry','observing',route,sameFrames,end);
+        }
+        // Re-read after the fourth-frame diagnostic. Keep the original
+        // deadline and predicate, even if the gesture receipt is lost.
+        if(outside>=5&&performance.now()-outsideSince>=(timing.stableMs??0)){
+          if(scrolled)throw Error(scrolled===current?'SCROLL_STOPPED · 滚动后仍在原位置，请核对可见范围':
+            'SCROLL_STOPPED · 已滚动一次，目标仍在可见区域外，请重新核对画面');
+          const pan=regionPan(tree,viewport.direction,viewport.region);
+          const remaining=end-performance.now();
+          if(remaining>0){
+            scrolled=current;
+            scrollFrames=outside;
+            outside=0;
+            previousScene=undefined;
+            sameFrames=0;
+            try{
+              await scrollOnce(viewport.direction,options(remaining),pan);
+              scrollReceipt='received';
+            }catch(error){
+              scrollReceipt=error?.targetDispatch==='not-started'?'not-sent':'unknown';
+              if(error?.code!=='ACTION_UNCERTAIN'||!error.reason)throw error;
+              // The driver can lose the receipt even when the list moved.
+              // Reuse navigation's two fresh reads, never issue a second gesture.
+              const alternate=await reconcile('scroll',error.reason,current,fresh=>{
+                if(fresh.keyboard?.frame||fresh.postGestureOutcome==='no-effect'||stopWhen?.(fresh)===true)throw error;
+                const hit=check(fresh);
+                if(hit?.then){Promise.resolve(hit).catch(()=>{});throw error;}
+                return hit===true&&fresh;
+              },timing,Math.min(end,performance.now()+5000+(timing.stableMs??0)),initialGesture+1);
+              return {alternate};
+            }
+            return {ok:false,observation};
+          }
+        }
+        if(eligible>=4&&performance.now()-eligibleSince>=(timing.stableMs??0))
+          return {alternate:{revision:current,choice,frames:eligible,readMs,bound:boundRoute(tree,false)}};
+        // Once anything changed, even transiently, keep the full original
+        // budget. A later return to the source cannot restart this diagnosis.
+        if(watch&&(kind!=='native'||current!==watch.revision||watch.sequence!==sequence||
+            watch.gesture!==gestureSequence||!idleRoute(tree,app,origin.site)||watch.from(tree)!==true))
+          watch=undefined;
+        if(watch){
+          watch.since??=capturedAt;
+          if(sameFrames>=4&&capturedAt-watch.since>=watch.unchangedMs&&performance.now()<end){
+            active();
+            const elapsedMs=Math.floor(capturedAt-watch.since);
+            throw Object.assign(Error('NAVIGATION_UNCHANGED · 点击后连续 '+sameFrames+' 帧仍在原页，观察 '+elapsedMs+
+              ' ms 未见跳转，先核对当前页面与目标，未重发操作'),{
+              code:'NAVIGATION_UNCHANGED',effect:'unverified',
+              waitProgress:{completed:sameFrames,matched:0,last:'unmet',sameFrames,route,elapsedMs}
+            });
+          }
         }
         return {ok,value:tree,observation,scrollOnly,sameFrames};
       } finally {
@@ -1333,14 +1678,19 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         if(meter)meter.conditionMs+=performance.now()-start;
       }
     };
-    try{return await poll(observe,timing,until);}
+    try{
+      const result=await poll(observe,timing,until);
+      if(scrollReceipt)await recordScroll('reached');
+      return result;
+    }
     catch(error){
+      if(scrollReceipt)await recordScroll('unconfirmed');
       if(internalTimeouts.has(error)&&sameFrames>=4&&error.waitProgress&&error.phase!=='condition'){
         Object.assign(error.waitProgress,{sameFrames,route});
         error.message+=' · 末段连续 '+sameFrames+' 帧原生画面一致，核对 '+route;
         await sample('timeout');
       }
-      if(error?.code==='WAIT_TIMEOUT'&&origin&&compared){
+      if(error?.code==='WAIT_TIMEOUT'&&origin?.revision&&compared){
         const current=scene(compared);
         if(current){
           error.message+=' · 点击前后原生画面'+(current===origin.revision?'一致':'有变化');
@@ -1356,10 +1706,191 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     await waitPage(check,timing,undefined,false,origin);
     return true;
   }
+  function publicWait(check,timing,origin,entryWait,readback){
+    if(timing?.viewport!==undefined){
+      const {viewport,...rest}=timing;
+      const {direction,when,region}=viewport??{};
+      if(!exclusiveOperation||entryWait||rest.observeOnly||rest.entry||rest.navigate||rest.from||rest.assist||
+        !['up','down'].includes(direction)||typeof when!=='function')
+        throw Error('PAGE_ROUTE · 可见范围滚动需要独立的方向和页面判断，不与只读观察或入口导航混用');
+      if(readback||origin)return waitPage(check,rest,undefined,true,origin??{});
+      return waitPage(check,rest,undefined,true,undefined,undefined,undefined,{direction,when,region});
+    }
+    if(!entryWait)return waitPage(check,timing,undefined,timing?.observeOnly===true,origin);
+    if(typeof timing.entry!=='function'||timing.observeOnly||timing.navigate!==undefined||
+      timing.from!==undefined||timing.unchangedMs!==undefined)
+      throw Error('PAGE_ROUTE · 需要明确的入口判断，不能与其他导航或只读观察混用');
+    // A separate tap just ran. A missing acknowledgement or scene does
+    // not let its readback authorize another tap.
+    if(readback)return waitPage(check,timing,undefined,true,origin??{});
+    return ensurePage(check,timing);
+  }
+  // The opt-in entry classifier is separate from arbitrary wait predicates.
+  // A route never grants a second action, even on a different source page.
+  async function ensureEntry(check,entry,{assist,...timing}){
+    const end=deadline(timing);
+    const goal=tree=>{
+      if(otherApp(tree,app))throw blockedError('covered',{reason:'frame'});
+      const result=check(tree);
+      if(typeof result!=='boolean')throw Error('PAGE_ROUTE · 入口目标必须同步返回布尔值');
+      return result;
+    };
+    let suggestion,source,sourceChanged=false,unboundHeader=false;
+    const classify=tree=>{
+      if(source&&scene(tree)!==source)sourceChanged=true;
+      if(sourceChanged)return 'unknown';
+      unboundHeader=false;
+      const action=entry(tree,suggestion);
+      if(['pending','unknown','back'].includes(action))return action;
+      if(action?.tap&&Object.keys(action).length===1)return {tap:action.tap};
+      if(ios&&action?.backButton&&Object.keys(action).length===1&&
+          Object.keys(action.backButton).length===1&&typeof action.backButton.title==='string'){
+        const title=action.backButton.title.trim();
+        unboundHeader=!title||!headerBack(tree,app,title);
+        return unboundHeader?'unknown':{backButton:{title}};
+      }
+      throw Error('PAGE_ROUTE · 入口须同步返回 pending、unknown、back 或唯一导航控件');
+    };
+    const stopped=(code,frames,detail)=>Object.assign(Error(code+' · '+detail+' · 连续 '+frames+' 帧原生画面一致'),{
+      code,waitProgress:{sameFrames:frames,route:'native'},
+      ...(code==='PAGE_ROUTE_UNKNOWN'?{targetDispatch:'not-started'}:{effect:'unverified'})
+    });
+    let result=await waitPage(goal,timing,end,false,undefined,undefined,classify);
+    if(result.nodes)return result;
+    // The original conversation can suggest one interpretation, never a
+    // gesture or ref. Only before dispatch, with a fresh check on the same
+    // scene and the same deadline. Do not resolve dialogs while waiting.
+    const candidates=Array.isArray(assist?.options)?assist.options.length:0;
+    // Rechecking a proposed route takes four fresh observations and a
+    // dispatch frame. Include the actual cost of reading this device.
+    const reserve=Math.ceil(5*result.readMs+Math.max(3*(timing.intervalMs??250),timing.stableMs??0));
+    const reason=result.choice!==JSON.stringify('unknown')?'local':
+      unboundHeader?'unbound':!candidates?'no-candidates':!sink?.resolveEntry?'unavailable':
+      end-performance.now()<=reserve?'budget':'assist';
+    await waitDecision('entry',reason,'native',result.frames,end,candidates);
+    if(reason==='assist'){
+      source=result.revision;
+      active();
+      // The tracker has reserved this connection. Take at most one image
+      // without re-entering it. Don't publish an unbound or stale frame.
+      const captureUntil=end-reserve;
+      let captured=false,imageChanged=false,conditionFailure;
+      const capture=allScreens&&result.bound&&captureUntil-performance.now()>2*result.readMs?
+        async()=>{
+          if(captured||sink.hidden?.()||sink.blocked?.())throw Error('ENTRY_IMAGE_UNAVAILABLE');
+          captured=true;
+          const verify=async()=>{
+            const tree=await page(null,captureUntil);
+            active();
+            try{
+              if(timing.stopWhen?.(tree)===true)throw Error('WAIT_BLOCKED · 页面已进入指定的终止状态');
+              if(boundRoute(tree,false)&&scene(tree)===source&&!goal(tree))return;
+            }catch(error){conditionFailure=error;}
+            sourceChanged=imageChanged=true;
+            throw Error('ENTRY_IMAGE_CHANGED');
+          };
+          await verify();
+          const ms=Math.floor(Math.min(5000,captureUntil-performance.now()-result.readMs));
+          if(ms<1)throw Error('ENTRY_IMAGE_UNAVAILABLE');
+          const image=await bounded(screenshot(ms),AbortSignal.timeout(ms));
+          try{await verify();return image;}
+          catch(error){image.fill(0);throw error;}
+        }:undefined;
+      const verify=async hint=>{
+        active();
+        if(imageChanged||performance.now()>=end)return false;
+        suggestion=hint;
+        const next=await waitPage(goal,timing,end,true,undefined,undefined,classify);
+        active();
+        if(!next.nodes&&next.choice===JSON.stringify('unknown'))return false;
+        result=next;
+        return true;
+      };
+      let accepted;
+      try{accepted=await sink.resolveEntry(assist,Math.floor(end-performance.now()),verify,capture,reserve);}
+      catch(error){if(!imageChanged)throw error;}
+      active();
+      if(conditionFailure)throw conditionFailure;
+      if(imageChanged){
+        const current=await waitPage(goal,timing,end,true,undefined,undefined,()=> 'unknown');
+        if(current.nodes)return current;
+        throw stopped('PAGE_ROUTE_UNKNOWN',current.frames,'截图期间页面已变化，未使用旧建议');
+      }
+      if(!accepted)throw stopped('PAGE_ROUTE_UNKNOWN',result.frames,'未确认入口，未执行导航');
+      if(result.nodes)return result;
+    }
+    const {revision,choice,frames}=result;
+    const action=JSON.parse(choice);
+    const record=async (outcome,receipt)=>{
+      try{
+        await sink?.entryResult?.({frames,action:action==='unknown'?'none':action==='back'?'back':'tap',receipt,outcome});
+      }catch{/* An observation must not authorize or replay navigation. */}
+    };
+    active();
+    if(action==='unknown'){
+      await record('unknown','not-sent');
+      throw stopped('PAGE_ROUTE_UNKNOWN',frames,unboundHeader?'未能核实标题同行唯一可用的无名返回控件，未点击或侧滑':'未识别当前入口，保留现场，未执行导航');
+    }
+    // Refresh on dispatch. Neither a refs-only change nor an earlier matching
+    // title proves that the source and target still belong to this operation.
+    const tree=await page(null,end);
+    if(timing.stopWhen?.(tree)===true)throw Error('WAIT_BLOCKED · 页面已进入指定的终止状态');
+    if(!idleRoute(tree,app)||scene(tree)!==revision||goal(tree)||JSON.stringify(classify(tree))!==choice){
+      // A late arrival is valid, but never act on a changed dispatch frame.
+      const current=await waitPage(goal,timing,end,true,undefined,undefined,classify);
+      await record(current.nodes?'reached':'changed','not-sent');
+      if(current.nodes)return current;
+      throw stopped('PAGE_ROUTE_UNKNOWN',current.frames,'入口核验时页面已变化，未执行导航');
+    }
+    let uncertain=false,detail='';
+    if(action==='back'){
+      const remaining=end-performance.now();
+      if(remaining<=0)throw waitTimeout('返回前核验超时');
+      const request=options(Math.min(30000,remaining));
+      try{
+        await gesture('返回',()=>issue('back',()=>bounded(Promise.resolve(client.command.back(request)),request.signal)));
+      }catch(error){
+        if(error?.details?.dispatched==='no'||error?.code==='ACTION_BLOCKED'||String(error?.code).startsWith('DEVICE_'))throw error;
+        const reason=error?.details?.reason;
+        if(ios&&reason==='back_swipe_no_change')detail=' · 侧滑后驱动未发现画面变化';
+        if(ios&&reason==='back_swipe_unverified')detail=' · 驱动未能核实返回效果';
+        uncertain=true;
+      }
+    }else{
+      const node=action.backButton&&headerBack(tree,app,action.backButton.title);
+      if(action.backButton&&!node)throw stopped('PAGE_ROUTE_UNKNOWN',frames,'返回控件已变化，未发送操作');
+      const found=node?{status:'ready',node,tree}:measureTree(()=>match(tree,action.tap));
+      if(found.status!=='ready')throw blockedError(found.status,found.observation);
+      const receipt=await act('tap',action.tap,undefined,true,undefined,{before:fresh=>fresh===tree,end,found});
+      uncertain=receipt.outcome!=='done';
+    }
+    // Read back even if a reversible navigation lost its reply. The
+    // observation is not permission to issue another gesture.
+    let after;
+    try{
+      after=await waitPage(goal,timing,end,true,undefined,undefined,classify);
+    }catch(error){
+      if(!uncertain||!internalTimeouts.has(error))throw error;
+    }
+    await record(after?.nodes?'reached':'unconfirmed',uncertain?'unknown':'received');
+    active();
+    if(uncertain&&!after?.nodes)throw Object.assign(Error('ACTION_UNCERTAIN · 入口导航回执不明，未确认目标，勿重复操作'+detail),{
+      code:'ACTION_UNCERTAIN',effect:'unverified'
+    });
+    if(after.nodes)return after;
+    throw stopped('PAGE_ROUTE_UNCHANGED',after.frames,'一次导航后未确认目标，先回读，未重发操作');
+  }
   // The caller explicitly identifies both the destination and safe origins.
   // A loading or unrelated page never triggers navigation or a blind retry.
-  async function ensurePage(check,{from,navigate,...timing}={}) {
-    if(!navigate)return waitPage(check,timing);
+  async function ensurePage(check,{from,navigate,unchangedMs,entry,...timing}={}) {
+    if(timing.assist!==undefined&&!entry)throw Error('PAGE_ROUTE · 仅入口识别可使用导航建议');
+    if(entry!==undefined){
+      if(typeof entry!=='function'||from!==undefined||navigate!==undefined||unchangedMs!==undefined||timing.observeOnly)
+        throw Error('PAGE_ROUTE · 入口判断不能与其他导航或只读观察混用');
+      return ensureEntry(check,entry,timing);
+    }
+    if(unchangedMs!==undefined)limit(unchangedMs,1,120000);
+    if(!navigate&&unchangedMs===undefined)return waitPage(check,timing);
     if(typeof from!=='function'||typeof navigate!=='function')throw Error('PAGE_ROUTE · 需要出发页面条件和导航方法');
     const until=deadline(timing);
     let destination=false;
@@ -1370,34 +1901,148 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return destination||origin;
     },timing,until);
     if(destination)return tree;
-    await navigate(tree);
-    return waitPage(check,timing,until);
+    // Only an acknowledged, single device.tap inside this route can arm
+    // the fast path. Never infer dispatch from an arbitrary callback result.
+    const watch=unchangedMs!==undefined&&pending.size===1&&idleRoute(tree,app)?
+      {from,unchangedMs,revision:scene(tree),sequence:sequence+1,gesture:gestureSequence+1}:undefined;
+    if(watch)watchingTap=watch;
+    try{await navigate(tree);}
+    finally{if(watch)watchingTap=undefined;}
+    const confirmed=watch?.tap?.site&&watch.tap.revision===watch.revision;
+    return waitPage(check,timing,until,false,watch?.tap,confirmed?watch:undefined);
   }
-  async function scrollTo(locator,{direction='down',maxScrolls=5,...timing}={}) {
+  // A lost transport reply never grants another gesture. Reconcile only
+  // reversible navigation against the original goal, on two fresh frames.
+  // Never infer a business write or a WebView change from a native scene.
+  function boundRoute(tree,scroll){
+    return idleRoute(tree,app,undefined,scroll)&&
+      [tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
+        tree.androidSnapshot?.foregroundWindowPackage].includes(app);
+  }
+  async function reconcile(kind,reason,source,goal,timing,end,sequence){
+    active();
+    const failure=unknownGesture(kind,reason);
+    if(!source||reason==='cancelled'||reconciling||sending||draining.size||closing||
+        sequence!==gestureSequence||performance.now()>=end)throw failure;
+    reconciling=true;
+    const started=performance.now();
+    let previous,unchanged=0;
+    let checkStationary=kind==='scroll'&&reason==='scroll_no_progress';
+    try{
+      const result=await poll(async until=>{
+        const tree=await page(null,until);
+        if(otherApp(tree,app)||tree.locked||tree.foreground===false||tree.nodes.some(isAlert)||
+            permissionPrompt(tree)||tree.nodes.some(isWebView))throw failure;
+        const key=boundRoute(tree,kind==='scroll')&&scene(tree);
+        // An explicit no-progress signal plus an unchanged, idle source can
+        // end reconciliation early. Any transition forfeits this shortcut,
+        // even if the old screen later comes back. Keep the uncertain result.
+        if(checkStationary){
+          if(key!==source||tree.keyboard?.frame)checkStationary=false;
+          else if(++unchanged>=4&&performance.now()-started>=Math.max(1000,timing.stableMs??0))
+            throw failure;
+        }
+        const value=key&&key!==source&&goal(tree);
+        const ok=!!value&&previous===key;
+        previous=value?key:undefined;
+        return {ok,key,value};
+      },timing,end);
+      active();
+      const label=(kind==='tap'?'导航':'滚动')+'回执丢失 · 两次回读已确认目标';
+      await sink?.note?.(label+(reason==='helper-parse'?' [helper-parse]':''),Math.round(performance.now()-started),false,kind);
+      active();
+      return result;
+    }catch(error){
+      if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
+      throw failure;
+    }finally{reconciling=false;}
+  }
+  // Resolve from the dispatch frame only. An explicit region must never
+  // fall back to a driver-selected surface (e.g. a nested carousel).
+  function regionPan(tree,direction,region){
+    if(region===undefined)return;
+    const blocked=()=>Object.assign(Error('ACTION_BLOCKED · 未核实滚动区域，未发送手势'),
+      {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
+    const viewport=tree.viewport;
+    if(platform!=='android'||!['up','down'].includes(direction)||typeof region!=='function'||
+      typeof client.interactions.pan!=='function'||!boundRoute(tree,true)||tree.keyboard?.frame||
+      !Number.isFinite(viewport?.width)||!Number.isFinite(viewport?.height))throw blocked();
+    const rect=region(tree);
+    if(rect?.then){Promise.resolve(rect).catch(()=>{});throw blocked();}
+    const {x,y,width,height}=rect??{};
+    if(![x,y,width,height].every(Number.isFinite)||x<0||y<0||width<96||height<180||
+      x+width>viewport.width||y+height>viewport.height)throw blocked();
+    const down=direction==='down';
+    return {x:Math.round(x+width/2),y:Math.floor(y+height*(down ? .88 : .12)),dx:0,
+      dy:(down?-1:1)*Math.floor(height*.65),durationMs:460};
+  }
+  async function scrollOnce(direction,request,pull){
+    let refusal;
+    try{
+      await issue('scroll',async()=>{
+        try{
+          const operation=pull?client.interactions.pan({...pull,...request}):
+            client.interactions.scroll({direction,...request});
+          return await bounded(Promise.resolve(operation),request.signal);
+        }catch(error){
+          // SDK 0.22.4 checks the top edge before pulling. Normalize only
+          // explicit refusals here so the audit and the caller agree.
+          const reason=error?.details?.reason;
+          if(!pull&&direction==='refresh'&&['scroll_refresh_not_at_top','scroll_edge_capture_unreadable'].includes(reason)&&
+            [undefined,'no'].includes(error.details.dispatched)&&!requestCancelled(error))
+            refusal=Object.assign(Error('ACTION_BLOCKED · '+(reason==='scroll_refresh_not_at_top'?
+              '列表未在顶部':'无法读出列表顶部')+'，未发送下拉刷新'),
+              {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started',reason,details:{dispatched:'no'}});
+          throw refusal??error;
+        }
+      });
+    }catch(error){
+      if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT'||/^DEVICE_BUSY/.test(error?.message))throw error;
+      const reason=error?.details?.reason;
+      if(refusal&&error===refusal)throw error;
+      if(error?.details?.dispatched==='no')throw Object.assign(Error('ACTION_BLOCKED · 驱动未发送滚动操作'),
+        {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
+      if(requestCancelled(error))throw cancelledGesture(error,'滚动');
+      throw unknownGesture(direction==='refresh'?'refresh':'scroll',
+        reason==='scroll_no_progress'?reason:lostReceipt(error));
+    }
+  }
+  async function scrollTo(locator,{direction='down',maxScrolls=5,region,...timing}={}) {
     if(!['up','down','left','right'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
     limit(maxScrolls,0,30);
     let passes=0;
     const seen=new Set();
     return poll(async end=>{
       const tree=await page(dialogs??[],end);
+      if(otherApp(tree,app)||tree.locked||tree.foreground===false)throw blockedError('covered',{reason:'frame'});
       const {status,node,observation}=measureTree(()=>match(tree,locator));
       if(status==='ambiguous'||status==='covered'||observation.reason==='uncertain-button-bounds')throw blockedError(status,observation);
       if(status==='ready'||status==='disabled')return {ok:true,key:JSON.stringify([fields(node),geometry(node.rect)]),value:node};
       if(status==='unknown')return {ok:false,status,observation};
+      if(!canInspectViewport(tree))throw blockedError('unknown',observation);
       if(passes>=maxScrolls)throw blockedError(status,observation);
       const key=JSON.stringify(tree.nodes.filter(visible).map(n=>[fields(n),geometry(n.rect)]));
       if(seen.has(key)||tree.postGestureOutcome==='no-effect')throw Error('SCROLL_STOPPED · 页面没有变化或已回到原位置');
       seen.add(key);
       passes++;
+      const pan=regionPan(tree,direction,region);
       const remaining=end-performance.now();
       if(remaining<=0)throw observationError(waitTimeout('滚动前核验超时'),observation);
       const request=options(remaining);
-      try{
-        await gesture('滚动',()=>issue('scroll',()=>bounded(Promise.resolve(client.interactions.scroll({direction,...request})),request.signal)));
-      }catch(error){
-        if(!request.signal.aborted||error?.phase==='gesture')throw error;
-        throw Object.assign(Error('ACTION_UNCERTAIN · 滚动结果未确认，请先核对页面'),
-          {code:'ACTION_UNCERTAIN',phase:'gesture',effect:'unverified'});
+      const source=boundRoute(tree,true)&&scene(tree),sequence=gestureSequence+1;
+      try{await scrollOnce(direction,request,pan);}
+      catch(error){
+        if(error?.code!=='ACTION_UNCERTAIN'||!error.reason)throw error;
+        const alternate=await reconcile('scroll',error.reason,source,current=>{
+          const found=measureTree(()=>match(current,locator));
+          if(found.status==='missing')return;
+          const target=found.node;
+          if(!['ready','disabled'].includes(found.status)||found.matchedBy==='word-separators'||
+              !uniqueRef(current,target)||(!target.rect&&target.hittable!==true)||overlappingAction(current,target)||
+              [target.packageName,target.bundleId].some(id=>id&&id!==app))throw error;
+          return target;
+        },timing,end,sequence);
+        return {alternate};
       }
       return {ok:false,status,observation};
     },timing);
@@ -1561,27 +2206,35 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
   }
   // Variant names are observational hints only unless the project supplies
   // an object check on the dispatch frame and a separate effect check.
-  async function tapVerified(locator,{before,after,...timing}={}) {
+  async function tapVerified(locator,{before,after,navigation=false,...timing}={}) {
     if(typeof before!=='function'||typeof after!=='function')
       throw Error('VERIFICATION_REQUIRED · 需要对象与操作结果核验');
+    if(typeof navigation!=='boolean')throw Error('VERIFICATION_REQUIRED · 导航声明无效');
     const end=deadline(timing);
-    const trace={};
-    const receipt=await act('tap',locator,undefined,true,undefined,{before,timing,end,trace});
+    const trace={navigation};
+    const source=navigation?tree=>boundRoute(tree,false)&&before(tree)===true&&after(tree)===false:before;
+    const destination=navigation?tree=>boundRoute(tree,false)&&after(tree)===true:after;
+    const receipt=await act('tap',locator,undefined,true,undefined,{before:source,timing,end,trace});
+    if(navigation&&receipt.outcome==='unknown')
+      return reconcile('tap',trace.reason,trace.origin?.revision,tree=>destination(tree)&&tree,timing,end,trace.sequence);
     let observed;
     try{
       // Never auto-dismiss a dialog while checking effects, including a lost reply.
-      observed=await waitPage(after,timing,end,true,trace.origin);
+      observed=await waitPage(destination,timing,end,true,trace.origin);
     }catch(error){
-      const detail=internalTimeouts.has(error)||readCancellations.has(error)?' · '+error.message:'';
+      if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
+      const detail=(trace.reason==='helper-parse'?' [helper-parse]':'')+
+        (internalTimeouts.has(error)||readCancellations.has(error)?' · '+error.message:'');
       throw Object.assign(Error('ACTION_UNCERTAIN · 未核实操作结果，请先回读，勿重复点击'+detail,{cause:error}),
         {code:'ACTION_UNCERTAIN',effect:'unverified'});
     }
     if(receipt.outcome==='unknown')throw Object.assign(
-      Error('ACTION_UNCERTAIN · '+(trace.cancelled?'操作请求已取消':'操作回执丢失')+'，已观察到目标状态，勿重复点击'),
+      Error('ACTION_UNCERTAIN · '+(trace.cancelled?'操作请求已取消':'操作回执丢失')+'，已观察到目标状态，勿重复点击'+
+        (trace.reason==='helper-parse'?' [helper-parse]':'')),
       {code:'ACTION_UNCERTAIN',effect:'observed',...(trace.cancelled&&{phase:'gesture'})});
     return observed;
   }
-  async function act(action, locator, text, wait=true,accept,{before,timing,end,trace}={}) {
+  async function act(action, locator, text, wait=true,accept,{before,timing,end,trace,found}={}) {
     if(!['tap','type','clear'].includes(action))throw Error('INVALID_ACTION · 无效设备动作');
     const budget=timing?.timeoutMs??(firstSnapshot?45000:15000);
     const beforeTap=error=>{
@@ -1593,13 +2246,16 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return error;
     };
     let match;
-    try{match=await locate(locator,wait,true,timing,end);}
+    try{match=found??await locate(locator,wait,true,timing,end);}
     catch(error){throw beforeTap(error);}
     if (!match) return {outcome:'stale'};
     const {node,tree} = match;
     const prompt=permissionPrompt(tree);
     const target=ios&&!match.segment&&action==='tap'&&!prompt ? buttonTitle(tree,node)??node : node;
-    requireActionFrame(tree,target);
+    requireActionFrame(tree,target,trace?.navigation);
+    if(before&&action==='tap'&&!prompt&&overlappingAction(tree,target))
+      throw Object.assign(Error('LOCATOR_UNKNOWN · 两个独立控件的点击区域重叠，尚未点击。调整可见区域后重新核实目标'),
+        {code:'LOCATOR_UNKNOWN',targetDispatch:'not-started'});
     const ref = '@'+target.ref.replace(/^@/,'');
     const position = action==='tap' ? point(tree,target) : undefined;
     if(accept&&!accept(tree))return {outcome:'stale'};
@@ -1608,7 +2264,9 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       throw Error('VERIFICATION_REQUIRED · 名称变体需要唯一对象范围及 tapVerified 前后核验');
     if(before&&before(tree)!==true)throw Error('TARGET_CHANGED · 当前页面或操作对象未核实');
     if(trace){
+      trace.sequence=gestureSequence+1;
       const revision=scene(tree);
+      if(watchingTap&&revision===watchingTap.revision&&idleRoute(tree,app))trace.route=watchingTap;
       if(revision)trace.origin={revision,site:tapSite(target),parent:target.clickable===false&&ancestors(tree,target).some(n=>n.clickable===true)};
     }
     const remaining=before?end-performance.now():30000;
@@ -1620,7 +2278,8 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       else await issue('fill',()=>client.interactions.fill({ref,text,textStdin:true,...request}));
       return {outcome:'done',...(prompt&&{permission:prompt.kind}),point:position};
     } catch (error) {
-      if(error?.code==='DEVICE_AUDIT'||error?.code==='DEVICE_STOPPED')throw error;
+      if(error?.code==='DEVICE_AUDIT'||error?.code==='DEVICE_STOPPED'||/^DEVICE_BUSY/.test(error?.message))throw error;
+      if(trace)trace.reason=lostReceipt(error);
       if(!ios&&requestCancelled(error)){
         const failure=cancelledGesture(error);
         if(wait&&(!before||failure.code==='ACTION_BLOCKED'))throw failure;
@@ -1643,6 +2302,16 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       if(failure)throw Error('APP_LAUNCH_FAILED · '+failure.message,{cause:failure});
     }
     initialProcess=await processIdentity();
+    // A managed unattended run cannot establish continuity retroactively.
+    // Give a just-launched process one more read before any business writes.
+    if(!ios&&shared&&runId&&sink?.auditDevice&&process.env.TESTLAB_TRIP_AUDIT&&!initialProcess){
+      active();
+      initialProcess=await processIdentity();
+      active();
+      if(!initialProcess)throw Object.assign(
+        Error('DEVICE_PROCESS_UNKNOWN · 未能核实 Android 主进程归属和内核启动计数，无法证明进程连续运行。请检查设备连接、应用进程及系统读取权限。'),
+        {code:'DEVICE_PROCESS_UNKNOWN',targetDispatch:'not-started'});
+    }
     await checkNetwork('open');
     device={
       snapshot:()=>snapshot(),permissionPrompt:async()=>permissionPrompt(await snapshot()),page:()=>page(),returnTo,close,launch,
@@ -1655,22 +2324,37 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       },
       async tap(locator,timing){
         const current=sequence,trace={};
-        const result=await act('tap',locator,undefined,true,undefined,{timing,trace});
-        if(result.outcome==='done'&&current===sequence&&pending.size===1)previousTap=trace.origin;
+        let result;
+        try{result=await act('tap',locator,undefined,true,undefined,{timing,trace});}
+        finally{if(trace.sequence===gestureSequence)tapAttempt=current;}
+        if(result.outcome==='done'&&current===sequence){
+          if(pending.size===1)previousTap=trace.origin;
+          else if(trace.route?.sequence===sequence)trace.route.tap=trace.origin;
+        }
         return result;
       },tapVerified,
       fill:(locator,text)=>act('type',locator,text),
       clear:locator=>act('clear',locator,''),
       dismissKeyboard:()=>gesture('收起键盘',()=>issue('keyboard',()=>client.command.keyboard({action:'dismiss',...options()}))),
-      async scroll(direction='down') {
-        if(!['up','down','left','right'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
-        await gesture('滚动',()=>issue('scroll',()=>client.interactions.scroll({direction,...options()})));
+      async scroll(direction='down',onPage) {
+        if(!['up','down','left','right','refresh'].includes(direction))throw Error('INVALID_SCROLL · 滚动方向无效');
+        let pull;
+        if(onPage!==undefined){
+          if(direction!=='refresh'||typeof onPage!=='function')throw Error('INVALID_SCROLL · 刷新需同步页面判断');
+          const tree=await page(null);
+          if(ios)pull=tablePull(tree);
+          if(!boundRoute(tree,true)||tree.keyboard?.frame||tree.truncated||
+            (ios&&(!pull||typeof client.interactions.pan!=='function'))||onPage(tree)!==true)
+            throw Object.assign(Error('ACTION_BLOCKED · 未核实当前列表，未发送下拉刷新'),
+              {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
+        }
+        await scrollOnce(direction,options(),pull);
         return {outcome:'done'};
       },
       async back() {await gesture('返回',()=>issue('back',()=>client.command.back(options())));return {outcome:'done'};},
       async waitFor(locator,timing) {const {node}=await locate(locator,true,false,timing);return node;},
       async isVisible(locator) {return !!await locate(locator,false);},
-      waitUntil,waitPage:(check,timing,origin)=>waitPage(check,timing,undefined,timing?.observeOnly===true,origin),ensurePage,scrollTo,readFallback,observeWebView,sampleWebView,hybrid,
+      waitUntil,waitPage:publicWait,ensurePage,scrollTo,readFallback,observeWebView,sampleWebView,hybrid,
       async state(locator) {const tree=await snapshot();return summary(measureTree(()=>match(tree,locator)));},
       screenshot:()=>screenshot(),
     };
@@ -1681,13 +2365,14 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         const call=device[key];
         device[key]=async(...args)=>{
           const started=Date.now();
+          const actionLabel=key==='scroll'&&args[0]==='refresh'?'下拉刷新':label;
           try{
             const value=await call(...args);
             const meter=androidReads.getStore();
             const detail=meter&&(meter.retry||meter.longestMs>=2000)?' · '+timingText(readTiming(meter)):'';
-            await sink.note(label+detail,Date.now()-started,value?.outcome==='unknown',meter?.retry?'snapshot':undefined);
+            await sink.note(actionLabel+detail,Date.now()-started,value?.outcome==='unknown',meter?.retry?'snapshot':undefined);
             return value;
-          }catch(error){await sink.note(label,Date.now()-started,true);throw error;}
+          }catch(error){await sink.note(actionLabel,Date.now()-started,true);throw error;}
         };
       }
     }
@@ -1754,18 +2439,18 @@ export function testAccountTag(id) {
   return createHash('sha256').update('testlab-account\0').update(id.trim()).digest('hex').slice(0,16);
 }
 
-// A live, one-use connection is held until the baseline has been verified.
+// A live, one-use connection is held until the agreed final state has been checked.
 // Test code receives no token to reuse or serialize on the next attempt.
-export function preflightTestData(device,retry,mode='write') {
-  return connectGrant(device,undefined,retry,mode,true);
+export function preflightTestData(device,retry,mode='write',disposition) {
+  return connectGrant(device,undefined,retry,mode,true,disposition);
 }
-export function claimTestData(device,accountTag,retry,mode='write') {
-  return connectGrant(device,accountTag,retry,mode,false);
+export function claimTestData(device,accountTag,retry,mode='write',disposition) {
+  return connectGrant(device,accountTag,retry,mode,false,disposition);
 }
 export function accountTransition(device,retry,op,accountTag) {
   return connectGrant(device,accountTag,retry,'write',op);
 }
-async function connectGrant(device,accountTag,retry,mode,probe) {
+async function connectGrant(device,accountTag,retry,mode,probe,disposition) {
   const target=targets.get(device);
   const path=process.env.TESTLAB_WRITE_SOCKET;
   const reasons=new Map([
@@ -1773,9 +2458,12 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
     ['target\n','WRITE_TARGET · 请核对设备、应用、环境、运行和操作模式'],
     ['identity\n','WRITE_ACCOUNT · 当前设备登录账号与本次绑定不一致'],
     ['busy\n','WRITE_BUSY · 账号或数据被占用或尚未恢复'],
+    ['disposition\n','WRITE_DISPOSITION · 请核对本次授权与工程中保留现状的声明'],
   ]);
   const denied=line=>Error('WRITE_NOT_AUTHORIZED · '+(reasons.get(line)??'当前运行、设备、账号或尝试没有有效授权'));
   if(!target||!path||retry!==0||target.runId!==process.env.TESTLAB_RUN_ID)throw denied();
+  const keep=disposition==='keep-current';
+  if(disposition!==undefined&&(!keep||!['write','verify'].includes(mode)))throw denied('disposition\n');
   const socket=createConnection(path);
   socket.setEncoding('utf8');
   socket.on('error',()=>socket.destroy());
@@ -1788,6 +2476,10 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
       socket.off('data',receive);
       socket.off('close',broken);
       if(ok)resolve(expected===null?line:undefined);
+      else if(line==='ROUNDTRIP_BUDGET\n' && message.op==='trip' &&
+          message.event?.kind==='intent' && message.event.action==='add' && message.event.phase==='business'){
+        reject(Object.assign(Error('ROUNDTRIP_BUDGET'),{code:'ROUNDTRIP_BUDGET'}));
+      }
       else {
         socket.destroy();
         exchangeFailure??=/^ROUNDTRIP_[A-Z]+\n$/.test(line)?Error(line.trim()):denied(line);
@@ -1805,7 +2497,7 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
     socket.on('data',receive);
     socket.write(JSON.stringify(message)+'\n');
   });
-  const context={...target,environment:process.env.TESTLAB_ENV,retry,mode};
+  const context={...target,environment:process.env.TESTLAB_ENV,retry,mode,...(keep&&{supportsKeepCurrent:true})};
   if(['login','returnLogin','loginVerified'].includes(probe)){
     try{
       const value=await exchange({...context,op:probe,accountTag},probe==='loginVerified'?'verified':null);
@@ -1815,16 +2507,23 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
     return;
   }
   if(probe) {
-    try {await exchange({...context,op:'preflight'},'available');}
+    try {await exchange({...context,op:'preflight'},keep?'available-keep-current':'available');}
     finally {socket.destroy();}
-    return;
+    return disposition;
   }
-  await exchange({...context,accountTag},'authorized');
+  await exchange({...context,accountTag},keep?'authorized-keep-current':'authorized');
   writeConnections.set(device,socket);
+  async function finish(outcome) {
+    try {
+      if(outcome==='kept')await exchange({outcome,confirmed:true},'closed-kept');
+      else await exchange({outcome},'closed');
+      if(writeConnections.get(device)===socket)writeConnections.delete(device);
+    } finally {socket.destroy();}
+  }
   return {
     active:()=>targets.has(device)&&!socket.destroyed,
     async trip(event){
-      const json=event==='open'||event==='pending';
+      const json=event==='open'||event==='pending'||event==='canAdd';
       const answer=await exchange({op:'trip',event},json?null:'recorded');
       if(json)return JSON.parse(answer);
     },
@@ -1834,41 +2533,37 @@ async function connectGrant(device,accountTag,retry,mode,probe) {
     },
     begin:(readOnly=false,baseline)=>exchange({op:'begin',...(readOnly&&{readOnly:true}),...(baseline!==undefined&&{baseline})},'begin'),
     cleanup:()=>exchange({op:'cleanup'},'recorded'),
-    async finish(verified){
-      try {
-        await exchange({outcome:verified?'verified':'unverified'},'closed');
-        if(writeConnections.get(device)===socket)writeConnections.delete(device);
-      }
-      finally {socket.destroy();}
-    },
+    // Never allow an older truthy "verified" flag to certify intentional changes.
+    finish:verified=>finish(verified===true&&!keep?'verified':'unverified'),
+    ...(keep&&{finishKept:()=>finish('kept')}),
   };
 }
 
 // The report has a 2 MiB attachment budget. Transform the exact, already
 // screened frame; capturing again could show an unrelated or sensitive page.
-export async function reportImage(body) {
+export async function reportImage(body,timeoutMs=4000) {
   const max=2*1024*1024;
-  if(!Buffer.isBuffer(body))return;
+  if(!Buffer.isBuffer(body)||!Number.isSafeInteger(timeoutMs)||timeoutMs<1)return;
   if(body.length<=max)return body;
   const png=body.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'));
   const jpeg=data=>data[0]===0xff&&data[1]===0xd8&&data[2]===0xff;
   if(!png&&!jpeg(body))return;
   let dir;
   try {
+    const signal=AbortSignal.timeout(Math.min(4000,timeoutMs));
     const {writeFile}=await import('node:fs/promises');
     const {execFile}=await import('node:child_process');
     const {promisify}=await import('node:util');
     dir=await mkdtemp(join(tmpdir(),'tl-image-'));
     const input=join(dir,png?'original.png':'original.jpg'),output=join(dir,'report.jpg');
-    await writeFile(input,body,{mode:0o600,flag:'wx'});
-    const signal=AbortSignal.timeout(4000);
+    await writeFile(input,body,{mode:0o600,flag:'wx',signal});
     for(const [edge,quality] of [[0,90],[1920,86],[1440,82]]){
       const resize=edge?['-Z',String(edge)]:[];
       if(process.platform==='darwin')await promisify(execFile)('/usr/bin/sips',[...resize,'-s','format','jpeg','-s','formatOptions',String(quality),
         input,'--out',output],{signal,env:{TMPDIR:dir},maxBuffer:65536});
       else await promisify(execFile)('magick',[input,...(edge?['-resize',edge+'x'+edge+'>']:[]),'-quality',String(quality),output],
         {cwd:dir,signal,maxBuffer:65536});
-      const result=await readFile(output);
+      const result=await readFile(output,{signal});
       if(result.length<=max&&jpeg(result))return result;
     }
   } catch {return undefined;}

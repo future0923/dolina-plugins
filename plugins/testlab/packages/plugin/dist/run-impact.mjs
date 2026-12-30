@@ -40,7 +40,10 @@ const incomplete=r=>r.errors.length||r.acceptance.missing||r.acceptance.unresolv
 
 // This is a read-only comparison of two immutable records. Never re-open
 // the current checkout, combine outcomes, or authorize a rerun here.
-export function compareRuns(service,current,compareRunId,source){
+export function compareRuns(service,current,compareRunId,source,compareHelper){
+  if(compareHelper!==undefined&&(typeof compareHelper!=='string'||compareHelper.length>360||
+      !/^[^#\x00-\x1f]+#[^#\x00-\x1f]+$/.test(compareHelper)))throw Error('INVALID_HELPER');
+  const keyToReview=compareHelper&&sha(compareHelper);
   if(!source||typeof compareRunId!=='string'||compareRunId===current.run.runId||
     service.db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(compareRunId)?.conversation!==source)
     throw Error('RUN_NOT_FOUND');
@@ -86,12 +89,32 @@ export function compareRuns(service,current,compareRunId,source){
     const checks=required(a,p),declared=required(b,p);
     const outstanding=checks.filter(label=>!selected||!declared.includes(label)||current.acceptance.byProject[p]?.missingChecks.includes(label));
     const missing=[],lostHits=[];
+    // One unit per original case and helper, irrespective of execution count.
+    // A changed signature can include a transitive dependency. It proves
+    // neither adoption of the return value nor the business result.
+    const helperRecheck={changed:0,same:0,missing:0,unknown:0};
+    const requested=keyToReview&&{originalCallers:0,changed:0,same:0,missing:0,unknown:0};
     for(const c of original){
       const fresh=next.get(c.caseId);
       if(fresh?.project!==p||fresh.attempts.at(-1)?.status!=='passed')missing.push(c.caseId);
+      let lost=false;
       for(const key of old.hits.get(c.caseId)??[]){
-        if(!now.hits.get(c.caseId)?.has(key)){lostHits.push(c.caseId);break;}
+        const before=old.signatures.get(c.caseId)?.get(key);
+        const after=now.signatures.get(c.caseId)?.get(key);
+        let status;
+        if(fresh?.project!==p||!now.hits.get(c.caseId)?.has(key)){
+          lost=true;
+          status='missing';
+        }else if(!before||!after||[c,fresh].some(item=>item.attempts.length!==1||item.attempts[0].code?.state!=='matched')){
+          status='unknown';
+        }else status=before===after?'same':'changed';
+        helperRecheck[status]++;
+        if(key===keyToReview){
+          requested.originalCallers++;
+          requested[status]++;
+        }
       }
+      if(lost)lostHits.push(c.caseId);
     }
     const base=a.baselines[p],value=b.baselines[p];
     if(base?.state!=='recorded'||selected&&value?.state!=='recorded')reasons.add('unknownBaseline');
@@ -105,7 +128,22 @@ export function compareRuns(service,current,compareRunId,source){
     if(selected&&lostHits.length)affected.add(p);
     if(!selected||!checks.length||outstanding.length||missing.length||lostHits.length)covered=false;
     byProject[p]={selected,originalCases:original.length,missingCases:missing,missingChecks:outstanding,
-      unconfirmedCallers:lostHits,baseline:selected?value?.state:'notRun'};
+      unconfirmedCallers:lostHits,helperRecheck,baseline:selected?value?.state:'notRun'};
+    if(requested){
+      // A hit in a diagnostic copy must never stand in for the original
+      // caller. A signature includes dependencies, not just the function.
+      const formal=selected&&b.purpose==='regression'&&b.state==='passed'&&current.acceptance.allVerified===true&&
+        old.p.catalogId===now.p.catalogId&&old.p.file===now.p.file&&old.p.grep===now.p.grep&&
+        (current.acceptance.fullRegression===true||current.acceptance.selectedRegression===true)&&
+        !missing.length&&!outstanding.length&&checks.length>0&&equal(checks,declared)&&
+        a.environment===b.environment&&equal(target(a,p),target(b,p));
+      byProject[p].requestedHelper={...requested,formal,
+        next:!requested.originalCallers?'原运行无该方法命中证据。先核对方法标识和原调用入口。':
+          requested.missing||requested.unknown?'原调用入口缺失或版本未核实，不能用调试副本代替。':
+          requested.same?'仍有入口命中原方法版本，核对修复是否只改在临时副本中。':
+          !formal?'已命中变化的方法或依赖，仍缺原入口的正式通过。':
+          '原入口正式通过并命中变化的方法或依赖。另查具体改动和原断言是否使用了返回值。'};
+    }
   }
   if(!affected.size&&a.inputDigest!==b.inputDigest)reasons.add('unknownConsumers');
   const failed=previous.cases.filter(c=>c.result==='failed');

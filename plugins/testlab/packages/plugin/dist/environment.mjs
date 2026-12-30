@@ -40,7 +40,7 @@ export async function environment(service) {
   const running=['running','cancelling'].includes(service.repair?.state);
   if (!running || !service.toolVersions) service.toolVersions=await doctor(service);
   const {items}=service.toolVersions;
-  const base=['xcode','node','agent-device','java'].map(id=>{
+  const base=['xcode','node','agent-device','java'].filter(id=>id!=='xcode'||process.platform==='darwin').map(id=>{
     const item=items.find(x=>x.id===id);
     if (id==='agent-device') {
       const ready=item.state==='ok';
@@ -49,10 +49,10 @@ export async function environment(service) {
     }
     if(item.state!=='ok')return item;
     const found=item.detail.match(/\d+(?:\.\d+)*/)?.[0];
-    return {...item,title:item.title+(found?' '+found:''),detail:{xcode:'iOS 模拟器运行和构建',node:'运行 testlabd 和测试工程',java:'Android 构建'}[id]};
+    return {...item,title:item.title+(found?' '+found:''),detail:{xcode:'iOS 真机调试和构建',node:'运行 testlabd 和测试工程',java:'Android 构建'}[id]};
   });
   const installed=imageReady(image);
-  base.push({id:'android-image',title:'Android 17 模拟器镜像',state:installed?'ok':'missing',detail:imagePackage,fixIcon:'download',fix:!installed&&existsSync(manager)?'安装':null});
+  base.push({id:'android-image',title:'Android 17 模拟器镜像（可选）',state:installed?'ok':'optional',detail:'仅创建模拟器时需要，真机无需安装 · '+imagePackage,fixIcon:'download',fix:!installed&&existsSync(manager)?'安装':null});
   if(process.platform==='darwin') {
     const tool=await detectXcodeTool(service);
     base.splice(1,0,{id:'xcodebuildmcp',title:'XcodeBuildMCP（可选）',state:tool?'ok':'optional',

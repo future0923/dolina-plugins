@@ -368,12 +368,29 @@ test('a verified project lesson follows a new MCP conversation but never another
   await write('order',1);
   const failed=await run('initial');
   assert.equal(failed.state,'failed');
-  assert.deepEqual((await client.call('project_inspect')).preflight.recent,[]);
+  // These history lookups need no mobile inventory. Compare against the
+  // full preflight once below, after reopening the MCP connection.
+  assert.deepEqual((await client.call('project_inspect',{draft:true})).preflight.recent,[]);
   const lookup={lessons:{query:'订单'}};
-  assert.deepEqual((await client.call('project_inspect',lookup)).preflight.recent,[]);
+  assert.deepEqual((await client.call('project_inspect',{draft:true,...lookup})).preflight.recent,[]);
   const failedCase=(await client.call('run_report',{runId:failed.runId})).cases[0].caseId;
-  assert.equal((await client.call('project_inspect',{lessons:{caseId:failedCase}})).preflight.recent[0].failures,1);
+  assert.equal((await client.call('project_inspect',{draft:true,lessons:{caseId:failedCase}})).preflight.recent[0].failures,1);
   const diagnosis=await client.call('diagnosis_save',{runId:failed.runId,caseId:failedCase,category:'data',verified:['合成订单只有一条']});
+  const defect={runId:failed.runId,caseId:failedCase,category:'test',issueKey:'list-page',verified:['读取了另一页的订单数']};
+  await assert.rejects(client.call('diagnosis_save',{...defect,issueKey:'invalid key'}),/issueKey/);
+  const code=await client.call('diagnosis_save',defect);
+  const review=code.diagnosisReview;
+  assert.deepEqual(review.items.map(i=>[i.id,i.caseId,i.category,i.action]),[
+    [diagnosis.id,failedCase,'data','check_conditions'],[code.id,failedCase,'test','repair_offline']]);
+  assert.match(review.next,/task_checkpoint/);
+  assert.match(review.next,/离线/);
+  assert.match(review.next,/不重放/);
+  for(const brief of [true,false]){
+    const report=await client.call('run_report',{runId:failed.runId,brief});
+    assert.deepEqual(report.diagnosisReview,review);
+    if(brief)assert.doesNotMatch(JSON.stringify(report),/合成订单只有一条|读取了另一页/);
+    else assert.equal(report.diagnoses[1].issueKey,'list-page');
+  }
   const base={failedRunId:failed.runId,category:'data',helper:'helpers/orders.ts#seedOrders',problem:'缺少合成订单',solution:'先准备两条合成记录'};
   const save=runId=>client.call('project_lesson_save',{...base,runId});
   await assert.rejects(save(failed.runId),/先失败/);
@@ -388,12 +405,12 @@ test('a verified project lesson follows a new MCP conversation but never another
   const saved=await save(fixed.runId);
   assert.ok(saved.saved);
   assert.equal(saved.verificationRunId,fixed.runId,JSON.stringify(saved));
-  assert.deepEqual(saved.diagnosisIds,[diagnosis.id]);
+  assert.deepEqual(saved.diagnosisIds,[diagnosis.id,code.id]);
   await assert.rejects(peer.call('project_lesson_save',input),/RUN_NOT_FOUND/);
-  assert.deepEqual((await peer.call('project_inspect')).preflight.lessons,[]);
+  assert.deepEqual((await peer.call('project_inspect',{draft:true})).preflight.lessons,[]);
   const reopened=await connect(folder,data,plugin);
   try {
-    const initial=(await reopened.call('project_inspect')).preflight;
+    const initial=(await reopened.call('project_inspect',{draft:true})).preflight;
     assert.deepEqual(initial.lessons,[]);
     assert.deepEqual(initial.recent,[]);
     const {lessons}=(await reopened.call('project_inspect',lookup)).preflight;
@@ -706,6 +723,23 @@ test('Desktop @desktop',async({lab})=>{
   assert.equal(step.artifacts?.length??0,0);
 });
 
+test('nested waits use the same observed failure on the card and retain the original report', {timeout:30000},async t=>{
+  const error='WAIT_TIMEOUT · 读取设备页面超时 · 第 9 次观察耗时 109 ms 未完成 · 已完成 8 次观察，命中 0 次，上次条件未满足 · 末段连续 8 帧原生画面一致，核对 viewport';
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('flow',async({lab})=>{
+  await lab.step('outer',()=>lab.step('inner',async()=>{throw Error(${JSON.stringify(error)});}));
+});
+`);
+  assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,'failed');
+  const card=await s.rpc('tools/call',{name:'run_report',arguments:{runId,card:true},_meta:{'dolina/managedRead':true}});
+  const steps=report=>report.cases[0].attempts[0].steps.filter(s=>['outer','inner'].includes(s.title));
+  const [outer,inner]=steps(JSON.parse(card.content[0].text));
+  assert.match(inner.error,/已读取页面 8 次，均未满足条件/);
+  assert.equal(outer.error,inner.error+'本步骤耗时已包含子步骤的等待时间。');
+  for(const step of steps(await s.call('run_report',{runId})))assert.ok(step.error.includes(error));
+});
+
 test('Playwright dynamic flows expose planned checks before setup and attach nested evidence to their exact step', {timeout:30000},async t=>{
   const {s,runId}=await manualRun(t,`
 import {test} from './kit/index';
@@ -718,6 +752,11 @@ test('flow',async({lab})=>{
   assert.equal((await s.call('run_status',{runId,waitFor:'completion'})).state,'failed');
   const {events}=await s.call('run_status',{runId,afterSeq:0});
   assert.equal(events[0].kind,'run.stepPlans');
+  const brief=await s.call('run_report',{runId,brief:true});
+  assert.deepEqual(brief.checkProgress.byProject.api,
+    {required:3,matched:1,mismatched:1,incomplete:0,unobserved:1});
+  assert.deepEqual(brief.acceptance.missingChecks,['One','Two','Three']);
+  assert.equal(brief.acceptance.fullRegression,false);
   const card=await s.rpc('tools/call',{name:'run_report',arguments:{runId,card:true},_meta:{'dolina/managedRead':true}});
   for(const view of [await s.call('run_report',{runId}),JSON.parse(card.content[0].text)]){
     const [item]=view.cases;
@@ -2224,4 +2263,84 @@ test('new conversation gets a read-only repair review only for a proven changed 
   assert.equal(stale.reason,'helper_changed');
   assert.equal(stale.solution,undefined);
   assert.equal(stale.helper,undefined);
+});
+
+test('local routes reuse known states, reread an unfamiliar screen and dispatch one path per goal', {timeout:30000}, async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('existing inventory',async({lab})=>{
+  const calls:string[]=[];
+  const paths={empty:async()=>calls.push('create'),partial:async()=>calls.push('edit'),full:async()=>calls.push('remove')};
+  for(const key of ['empty','partial','full']){
+    let reads=0;
+    const result=await lab.route({label:'inventory',paths,intervalMs:5,
+      assist:{rule:'list',observed:'loading',options:['open']},
+      read:async(signal)=>{
+        signal.throwIfAborted();
+        reads++;
+        if(key==='partial'&&reads===1)return {state:'unknown'};
+        if(key==='full'&&reads===1)return {state:'pending'};
+        return {state:'ready',key};
+      }});
+    if(reads!==(key==='empty'?1:2)||result!==calls.length)throw Error('unexpected read or result');
+  }
+  await lab.check({label:'selected',expected:'create,edit,remove',actual:calls.join(',')});
+});`,{purpose:'regression',requiredChecks:['selected']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  assert.equal(report.run.state,'passed',report.cases[0].attempts[0].error);
+  assert.equal(report.acceptance.allVerified,true);
+});
+
+test('route cannot replace required states, replay uncertain writes or fall through on errors', {timeout:30000}, async t=>{
+  const {s,runId}=await manualRun(t,`
+import {test} from './kit/index';
+test('negative paths',async({lab})=>{
+  let dispatches=0;
+  for(const state of ['unknown','unconfirmed','full','constructor','empty']){
+    try {
+      await lab.route({label:'requires empty',intervalMs:5,
+        read:async()=>['unknown','unconfirmed'].includes(state)?{state}:{state:'ready',key:state},
+        paths:{empty:async()=>{dispatches++;throw Error('business error')},another:async()=>dispatches++}});
+      throw Error('unexpected success');
+    } catch (e) {
+      if(state==='empty' && e.message!=='business error')throw e;
+      if(e.message==='unexpected success')throw e;
+    }
+  }
+  await lab.check({label:'one attempt',expected:1,actual:dispatches});
+});`,{purpose:'regression',requiredChecks:['one attempt']});
+  await s.call('run_status',{runId,waitFor:'completion'});
+  const report=await s.call('run_report',{runId});
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  assert.deepEqual(attempt.observations.filter(o=>o.value==='blocked').map(o=>o.reason),
+    ['unknown','action-uncertain','missing','missing']);
+  assert.equal(report.run.state,'failed');
+});
+
+test('route assistance requires two unknown observations and a fresh local read, never dispatches the suggestion', {timeout:30000}, async t=>{
+  const {s,runId,meta,dir}=await manualRun(t,`
+import {test} from './kit/index';
+import {appendFileSync} from 'node:fs';
+test('resolve a page',async({lab})=>{
+  const actual=await lab.route({label:'screen',intervalMs:5,timeoutMs:10000,
+    assist:{rule:'verify location',observed:'unknown page',options:['archive','live']},
+    read:async(_,hint)=>{
+      appendFileSync('reads',String(hint)+'\\n');
+      return hint==='live'?{state:'ready',key:'confirmed'}:{state:'unknown'};
+    },
+    paths:{live:async()=>false,confirmed:async()=>true}});
+  await lab.check({label:'fresh',actual,expected:true});
+});`,{assistance:true});
+  const call=async(name,args)=>s.rpc('tools/call',{name,arguments:{runId,...args},_meta:meta});
+  const status=await call('run_status',{waitFor:'completion',waitMs:6000});
+  const item=JSON.parse(status.content[0].text).assistance;
+  assert.ok(item);
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\nundefined\n');
+  const reply=await call('run_assist',{request:item.request,option:1});
+  assert.equal(JSON.parse(reply.content[0].text).state,'delivered');
+  await call('run_status',{waitFor:'completion'});
+  assert.equal((await s.call('run_report',{runId})).run.state,'passed');
+  assert.equal(await readFile(join(dir,'reads'),'utf8'),'undefined\nundefined\nlive\n');
 });

@@ -39,6 +39,7 @@ function fixture(t,device=emu) {
   t.after(()=>{service.db.close();rmSync(root,{recursive:true,force:true});});
   service.db.prepare('INSERT INTO devices(key,model,managed,preview,captured) VALUES(?,?,?,?,?)')
     .run(device.platform+':'+device.id,JSON.stringify(device),1,'cached',Date.now());
+  service.usbPhoneHints=async()=>[];
   const probe={scans:0,captures:0};
   commands=async (_,args,{signal})=>{
     if(args[0]==='devices'){
@@ -151,11 +152,11 @@ test('a locked project does not block the fleet or authorize iOS maintenance',as
     const limited=await read();
     assert.ok(performance.now()-start<2000);
     assert.equal(limited.fleetTiming.stages.registrations.failed,1);
-    assert.equal(limited.devices[0].canDelete,false);
-    assert.equal(limited.devices[0].canReset,false);
+    assert.equal(limited.devices.find(d=>d.id===ios.id).canDelete,false);
+    assert.equal(limited.devices.find(d=>d.id===ios.id).canReset,false);
     other.exec('ROLLBACK');
     await (await refresh()).pending;
-    assert.equal((await read()).devices[0].canReset,true);
+    assert.equal((await read()).devices.find(d=>d.id===ios.id).canReset,true);
   } finally {other.close();}
 });
 
@@ -182,4 +183,104 @@ test('the last probe only receives the remaining shared scan budget',async t=>{
   const {fleetTiming}=await read();
   assert.equal(fleetTiming.durationMs,10_000);
   assert.equal(fleetTiming.stages.preview.maxMs,200);
+});
+
+test('visible empty grid discovers new phones before slow iOS, then tracks authorization and removal',async t=>{
+  const {service}=fixture(t);
+  service.db.exec('DELETE FROM devices');
+  const delayed=Promise.withResolvers();
+  let change,iosCalls=0,androidCalls=0,state='unauthorized';
+  service.watchAndroid=cb=>{change=cb;return ()=>{};};
+  service.deviceList=async({platforms:[platform]})=>{
+    if(platform==='ios'){iosCalls++;return delayed.promise;}
+    androidCalls++;
+    return {devices:state?[{platform:'android',kind:'device',name:'Phone',id:'usb',state}]:[],issues:[]};
+  };
+  const read=(section='devices',refresh=false)=>workspace(service,{section,refresh,watch:true});
+  assert.deepEqual(await read('devices',true),{pending:true});
+  const first=service.workspaceInventory;
+  let result;
+  for(let index=0;index<100&&!result?.partial;index++) {
+    await new Promise(resolve=>setTimeout(resolve,5));
+    result=await read('deviceStatus');
+  }
+  assert.equal(result.partial,true);
+  assert.equal(result.devices[0].state,'unauthorized');
+  assert.match(result.devices[0].note,/允许 USB 调试/);
+  assert.equal(service.db.prepare('SELECT count(*) n FROM devices').get().n,0);
+  state='device';
+  change();
+  for(let index=0;index<100&&result?.devices?.[0]?.state!=='idle';index++) {
+    result=await read('deviceStatus');
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.equal(result.partial,true);
+  assert.equal(result.devices[0].state,'idle');
+  delayed.resolve({devices:[{platform:'ios',kind:'device',id:'iphone',name:'Phone',state:'device'}],issues:[]});
+  await first.pending;
+  assert.equal((await read('deviceStatus')).devices.length,2);
+  assert.deepEqual(await read(),{unchanged:true});
+  for(const [next,want] of [['','offline'],['device','idle']]){
+    state=next;
+    change();
+    assert.deepEqual(await read(),{pending:true});
+    await service.workspaceInventory.pending;
+    const {devices}=await read('deviceStatus');
+    assert.deepEqual(devices.map(d=>[d.id,d.state]),[['usb',want],['iphone','idle']]);
+  }
+  assert.equal(iosCalls,1);
+  assert.equal(androidCalls,4);
+});
+
+test('USB-only diagnostic is ephemeral and never becomes a selectable or saved phone',async t=>{
+  const {service,refresh,read}=fixture(t);
+  service.usbPhoneHints=async()=>[{id:'usb-only',kind:'device',platform:'android',state:'no-adb',hint:'检查 USB 调试',name:'Phone'}];
+  await (await refresh()).pending;
+  const page=await read();
+  assert.equal(page.devices.find(d=>d.id==='usb-only').note,'检查 USB 调试');
+  assert.ok(!page.candidates.some(d=>d.id==='usb-only'));
+  assert.equal(service.db.prepare("SELECT 1 FROM devices WHERE key='android:usb-only'").get(),undefined);
+  service.usbPhoneHints=async()=>[];
+  await (await refresh()).pending;
+  assert.ok(!(await read()).devices.some(d=>d.id==='usb-only'));
+});
+
+test('detach keeps both platforms while iOS is slow, then Android-only refresh retains current raw iOS data',async t=>{
+  const {service}=fixture(t,ios);
+  const {unregisterDevice}=await import(pathToFileURL(join(dist,'fleet.mjs')));
+  const android={platform:'android',kind:'device',id:'usb',state:'device',name:'Phone'};
+  const apple={platform:'ios',kind:'device',id:'apple',state:'device',name:'Phone'};
+  let change,delay;
+  service.watchAndroid=cb=>{change=cb;return ()=>{};};
+  service.inventory=async()=>({devices:[ios],issues:[]});
+  service.deviceList=async({platforms:[platform]})=>{
+    if(platform==='ios'&&delay)await delay.promise;
+    return {devices:platform==='android'?[android]:[apple,ios],issues:[]};
+  };
+  const read=(section='devices',refresh=false)=>workspace(service,{section,watch:true,refresh});
+  const done=async()=>{
+    await service.workspaceInventory.pending;
+    return read('deviceStatus');
+  };
+  await read('devices',true);
+  assert.equal((await done()).devices.length,3);
+  const scope=(await read('open')).fleetScope;
+  assert.ok(scope);
+  await unregisterDevice(service,ios,true);
+  delay=Promise.withResolvers();
+  await read('devices',true);
+  for(let i=0;i<100&&!service.workspaceInventory.partial;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  const part=await read('deviceStatus');
+  assert.deepEqual(part.platforms,['android']);
+  assert.deepEqual(part.devices.map(d=>d.id),['usb','apple']);
+  delay.resolve();
+  assert.equal((await done()).devices.length,2);
+  change();
+  await read();
+  assert.equal((await done()).devices.length,2);
+  await workspace(service,{section:'devices'});
+  assert.deepEqual((await done()).devices.map(d=>[d.id,d.state]).sort(),[['apple','idle'],['usb','idle']]);
+  assert.equal((await read('overview')).fleetScope,scope);
+  service.storageRevision=(service.storageRevision??0)+1;
+  assert.notEqual((await read('overview')).fleetScope,scope);
 });

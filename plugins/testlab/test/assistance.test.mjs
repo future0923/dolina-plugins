@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import test from 'node:test';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const url=process.env.TESTLAB_STAGED_PLUGIN
   ?pathToFileURL(join(process.env.TESTLAB_STAGED_PLUGIN,'dist/runs.mjs')):new URL('../packages/plugin/dist/runs.mjs',import.meta.url);
@@ -104,6 +104,73 @@ test('navigation assistance rejects mismatched claims and a second claim after d
   rmSync(file);
   send();
   assert.equal(existsSync(file),false);
+});
+
+test('only the adjacent observation in the same live Playwright step reaches the requesting conversation',t=>{
+  const dir=scratch(t);
+  const {service,runId,source}=fixture(dir,true);
+  t.after(()=>service.db.close());
+  symlinkSync(resolve('node_modules'),join(dir,'node_modules'),'junction');
+  const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  writeFileSync(join(dir,'playwright.config.js'),"module.exports={projects:[{name:'ios'}]}");
+  writeFileSync(join(dir,'frame.spec.js'),`
+    const {test}=require('@playwright/test');
+    const {randomUUID}=require('node:crypto');
+    test('attachments',async({},info)=>{
+      for(const scenario of ['original','unmarked','intervening','wrong-step','wrong-name','invalid','duplicate']){
+        const id=randomUUID();
+        const attach=()=>info.attach('entry-'+(scenario==='wrong-name'?randomUUID():id)+'.png',{
+          contentType:'image/png',body:Buffer.from(scenario==='invalid'?'bm90LXBuZw==':'${image}','base64')});
+        if(scenario==='wrong-step')await test.step('earlier',attach);
+        await test.step('owner',async()=>{
+          if(scenario!=='wrong-step')await attach();
+          if(scenario==='intervening')await info.attach('another',{contentType:'text/plain',body:'later'});
+          await info.attach('assistance',{contentType:'application/vnd.dolina.assistance+json',
+            body:Buffer.from(JSON.stringify({token:randomUUID(),id,observed:scenario,label:'find',rule:'original',
+              options:['one','two'],entryFrame:scenario!=='unmarked',deadlineAt:Date.now()+60000}))});
+        });
+      }
+    });
+  `);
+  const reporter=fileURLToPath(new URL('reporter.mjs',url));
+  const result=spawnSync(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--workers=1','--reporter='+reporter],
+    {cwd:dir,timeout:20000,stdio:['ignore','pipe','pipe','pipe'],encoding:'utf8'});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  const requests=[];
+  const slot=service.active.get(runId);
+  for(const line of result.output[3].trim().split('\n')){
+    const e=JSON.parse(line);
+    service.append(runId,e);
+    if(e.kind!=='assist.wait')continue;
+    const item=slot.inputs.get(e.data.token);
+    assert.ok(item,e.data.observed);
+    const request=item.assistance.request;
+    requests.push(request);
+    const read=()=>service.assistanceFrame(runId,request,source);
+    if(['original','duplicate'].includes(e.data.observed)){
+      assert.deepEqual(read(),{type:'image',mimeType:'image/png',data:image});
+      assert.equal(service.assistanceFrame(runId,request,'another'),undefined);
+      assert.equal(service.assistanceFrame(runId,randomUUID(),source),undefined);
+      assert.equal(service.assistanceFrame(randomUUID(),request,source),undefined);
+      service.team={scope:'another'};
+      assert.equal(read(),undefined);
+      service.team=undefined;
+      slot.cancelling=true;
+      assert.equal(read(),undefined);
+      slot.cancelling=false;
+      const deadline=item.deadlineAt;
+      item.deadlineAt=Date.now()-1;
+      assert.equal(read(),undefined);
+      item.deadlineAt=deadline;
+      if(e.data.observed==='original'){
+        service.replyAssistance({runId,request,option:0},source);
+        assert.equal(read(),undefined);
+      }
+    }else assert.equal(read(),undefined,e.data.observed);
+  }
+  assert.equal(requests.length,7);
+  for(const request of requests)assert.equal(service.assistanceFrame(runId,request,source),undefined);
+  assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM events WHERE run=? AND body LIKE ?').get(runId,'%'+image+'%').n,0);
 });
 
 // Run the actual writer in a short-lived process. Terminate on each side

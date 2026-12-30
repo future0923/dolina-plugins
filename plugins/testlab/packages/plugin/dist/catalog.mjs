@@ -3,6 +3,7 @@
 import {createRequire} from 'node:module';
 import {relative,isAbsolute} from 'node:path';
 import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {readSuite,suiteDigest} from './team-files.mjs';
 import {flowStates} from './team.mjs';
 
@@ -18,8 +19,7 @@ export function selections(service,captured) {
   }));
 }
 
-// This is a display hint, never an authorization. Only inspect static, uniquely
-// selected specs. Indirect or ambiguous selections still require session scope.
+// Only request the existing single-run consent. A declaration never grants it.
 export function usesTestData(service,key,captured) {
   const suite=captured?.suite??readSuite(service.tests);
   const entry=selections(service,captured??{suite,ref:{digest:suiteDigest(suite)}})
@@ -27,10 +27,14 @@ export function usesTestData(service,key,captured) {
   if(!entry)throw Error('用例已变化，请刷新用例后重新选择');
   if(!entry.projects.some(p=>p==='android'||p==='ios')||entry.retries||entry.repeat>1)return false;
   const tag=/^(@[\w.-]+)\$$/.exec(entry.grep)?.[1];
+  const references=content=>[...content.matchAll(/@[\w.-]+(?=['"`])/g)].filter(m=>m[0]===tag);
   const matches=suite.files.filter(({path,content})=>entry.file ? path===entry.file :
-    tag && /\.(?:test|spec)\.[cm]?[tj]sx?$/.test(path) &&
-    [...content.matchAll(/@[\w.-]+(?=['"`])/g)].some(m=>m[0]===tag));
-  if(matches.length!==1||matches[0].content.length>256*1024||!/(?:withTestData|roundTrip)/.test(matches[0].content))return false;
+    tag && /\.(?:test|spec)\.[cm]?[tj]sx?$/.test(path) && references(content).length);
+  if(matches.length!==1||matches[0].content.length>256*1024)return false;
+  // A tagged, parameterized test may call a shared writer in another module.
+  // Never load that module or infer a sibling's intent from the import.
+  if(entry.restoreWrites===true&&tag)return references(matches[0].content).length===1;
+  if(!/(?:withTestData|roundTrip)/.test(matches[0].content))return false;
   try {return requireIndex('./code-index.mjs').usesTestDataInSpec(matches[0],tag);}
   catch {return false;}
 }
@@ -92,12 +96,15 @@ function definitionsFor(service,files) {
     };
   };
 }
-export function catalog(service,{definitions=false}={}) {
+export function catalog(service,{definitions=false,special=false}={}) {
   try {
     const suite=readSuite(service.tests);
     const definition=definitions && definitionsFor(service,suite.files);
     const states=service.team ? teamStates(service,suite) : null;
-    return {catalog:selections(service,{suite,ref:{digest:suiteDigest(suite)}}).map(({flow,published,catalogKey})=>({
+    // Only an explicit declaration moves an entry out of the everyday list.
+    // Keep the same selection and history machinery for dedicated checks.
+    return {catalog:selections(service,{suite,ref:{digest:suiteDigest(suite)}})
+      .filter(({flow})=>(flow.special===true)===special).map(({flow,published,catalogKey})=>({
       title:flow.title,projects:flow.projects,published,catalogKey,id:flow.id,
       ...(definition && {definition:definition(flow)}),
       ...(flow.file && {file:flow.file}),...(states?.get(flow.id) && {state:states.get(flow.id)})
@@ -151,19 +158,32 @@ function templateSelections(files) {
 
 // A receipt is derived from the persisted run and current suite. The caller
 // supplies neither the result nor the labels shown in the conversation.
+function matchesSelection(params,flow) {
+  const {projects}=params;
+  if(!Array.isArray(projects)||!projects.length||new Set(projects).size!==projects.length||
+     !projects.every(p=>flow.projects.includes(p)))return false;
+  if(!params.partialSelection)return projects.length===flow.projects.length;
+  if(flow.special||params.catalogId!==flow.id||!isDeepStrictEqual(params.catalogProjects,flow.projects)||
+     projects.length>=flow.projects.length||params.file!==flow.file||params.grep!==(flow.grep??null))return false;
+  const checks=Object.fromEntries(Object.entries(flow.requiredChecksByProject??{}).filter(([p])=>projects.includes(p)));
+  return isDeepStrictEqual(params.requiredChecks??[],flow.requiredChecks??[])&&
+    isDeepStrictEqual(params.requiredChecksByProject??{},checks);
+}
+
 export function delivery(service,{catalogKey,runId}) {
   if (typeof runId!=='string'||!runId||typeof catalogKey!=='string'||!catalogKey)
     throw Error('请同时提供首页用例和正式运行');
   const match=selections(service).find(entry=>entry.catalogKey===catalogKey);
   const params=JSON.parse(service.row(runId).params);
   if (!match || params.catalogKey!==catalogKey || (params.purpose??'regression')!=='regression' ||
-      params.team?.scope!==service.team?.scope || params.previous || params.partialSelection ||
-      params.projects.length!==match.flow.projects.length || !match.flow.projects.every(p=>params.projects.includes(p)))
-    throw Error('当前用例与正式运行范围不一致，请从最新用例完整运行');
+      params.team?.scope!==service.team?.scope || params.previous || !matchesSelection(params,match.flow))
+    throw Error('CATALOG_DELIVERY_MISMATCH · 当前用例与正式运行范围不一致。工程内其他文件变动也会更新目录标识。只读核对 run_report 和最新 overview，分开报告原轮结果与当前版本。不要为领取交付回执自动重跑或再次写入。');
   const {run,acceptance}=service.report(runId);
-  if (!acceptance.fullRegression) throw Error('验收不完整，请查看报告的逐端核对项');
-  const projects=match.flow.projects;
+  const selected=params.partialSelection===true;
+  if (!(selected?acceptance.selectedRegression:acceptance.fullRegression)) throw Error('验收不完整，请查看报告的逐端核对项');
+  const projects=selected?params.projects:match.flow.projects;
   return {catalogKey,runId,projects,title:match.flow.title,published:match.published,
+    ...(selected&&{scope:'selected',unselectedProjects:acceptance.unselectedProjects}),
     environment:params.environment,checks:projects.reduce((n,p)=>n+acceptance.byProject[p].required,0),
     unverified:projects.filter(p=>['ios','android'].includes(p)&&!run.targets?.[p]?.revisionVerified)};
 }

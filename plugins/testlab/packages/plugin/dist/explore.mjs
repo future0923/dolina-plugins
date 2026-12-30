@@ -1,7 +1,8 @@
 import {ensureAndroidScreen} from './android-screen.mjs';
-import {trackApp,requireInstalled,inventory} from './readiness.mjs';
+import {trackApp,requireInstalled,discoverDevices} from './readiness.mjs';
 import {mutation} from './writer.mjs';
 import {deviceModule} from './agent-device.mjs';
+import {iosDriver} from './ios-driver.mjs';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -150,16 +151,31 @@ async function stop(s) {
 }
 function renew(s){clearTimeout(s.timer);s.expires=Math.min(Date.now()+TTL,s.deadline);s.timer=setTimeout(()=>{if(!s.busy)void stop(s).catch(()=>{});},Math.max(0,s.expires-Date.now()));}
 function owner(s,conversation){if(conversation!==s.owner)throw Error('探索租约属于其他对话');}
+async function explorationSDK(service,found) {
+  const sdk=await import(deviceModule(service));
+  if(found.platform!=='ios'||found.kind!=='device')return sdk;
+  const driver=await (service.iosDriver??iosDriver)(found.id);
+  // A physical iPhone exploration owns an isolated daemon. Releasing it
+  // via startRuntime.stop drains the runner and checks device claims.
+  // sessions.close would additionally terminate the foreground application.
+  return {...sdk,createAgentDeviceClient:(config,deps)=>{
+    const client=sdk.createAgentDeviceClient(driver.state==='matched'?
+      {...config,iosXctestrunFile:driver.path}:config,deps);
+    return {...client,sessions:{...client.sessions,close:async()=>{}}};
+  }};
+}
 export async function start(service,args,conversation){
-  const {platform,device,app,activity,budget={}}=args;if(!['ios','android'].includes(platform)||typeof device!=='string'||typeof app!=='string'||!/^[\w.-]{2,180}$/.test(app))throw Error('请选择已登记设备及有效的 App 标识');
+  const {platform,device,app,activity,budget={}}=args;if(!['ios','android'].includes(platform)||typeof device!=='string'||typeof app!=='string'||!/^[\w.-]{2,180}$/.test(app))throw Error('请选择设备及有效的 App 标识');
   if(activity!==undefined && (typeof activity!=='string'||!/^[\w.$-]{1,180}$/.test(activity)))throw Error('无效的 activity');
   const minutes=budget.maxMinutes??30,max=budget.maxActions??100;
   if(!Number.isInteger(minutes)||minutes<1||minutes>120||!Number.isInteger(max)||max<1||max>300)throw Error('无效探索预算');
-  const registered=service.db.prepare('SELECT model FROM devices WHERE key=?').get(platform+':'+device);
-  if(!registered)throw Error('请先登记设备');
-  const model=JSON.parse(registered.model);
-  const {devices,issues}=await (service.inventory??inventory)();
+  const {devices,issues}=await discoverDevices(service,platform);
   const found=devices.find(d=>d.platform===platform&&d.id===device);
+  if(found?.state==='unauthorized')throw Error('DEVICE_UNAUTHORIZED · 请解锁手机并确认 USB 调试授权');
+  if(found?.state==='no permissions')throw Error('DEVICE_PERMISSION · 请检查本机 USB 访问权限和 udev 规则');
+  const registered=service.db.prepare('SELECT model FROM devices WHERE key=?').get(platform+':'+device);
+  if(!registered)throw Error('未找到目标设备，请检查连接或重新添加已移除的设备');
+  const model=JSON.parse(registered.model);
   if(found && model.kind!==found.kind)throw Error('DEVICE_CHANGED · 设备类型与登记不符，请重新核对');
   if(!found && issues?.some(i=>i.platform===platform))throw Error('DEVICE_CHECK_FAILED · 请先核对设备列表中的问题');
   if(found?.kind==='simulator' && found.state==='Shutdown')
@@ -171,9 +187,16 @@ export async function start(service,args,conversation){
   try{
     trackApp(service,conversation,platform,device,app);
     await requireInstalled(found,app,service.probeInstallation);
-    const sdk = await import(deviceModule(service));
+    const sdk = await explorationSDK(service,found);
     await keepAwake(s);
-    s.driver = await openDevice({platform,serial,app,activity,sdk,projectDir:service.tests,relaunch:false},release);
+    // Exploration imports the managed SDK itself. Bind the same launcher
+    // probes as the runner explicitly, or sessions.close() stops the app
+    // before the next driver can inspect it. An injected screen controller
+    // must also supply its own probes, never fall through to the host's adb.
+    const attach=platform==='android'&&found.kind==='device'&&!activity;
+    const androidState=attach?(service.androidState??(service.ensureAndroidScreen?undefined:'adb')):undefined;
+    s.driver = await openDevice({platform,serial,app,activity,sdk,projectDir:service.tests,relaunch:false,
+      androidState,androidAttachOnly:attach},release);
     s.started=Date.now();
     s.deadline=s.started+minutes*60000;
     const first=await snapshot(s);
@@ -181,7 +204,9 @@ export async function start(service,args,conversation){
     s.state='active';
     renew(s);
     save(s);
-    return first;
+    // Let a virtualized receipt reserve the phone's aspect ratio before
+    // explore_status arrives. Older receipts have no hint at all.
+    return {...first,screenSize:s.image?s.screenSize:null};
   } catch(e) { await stop(s); throw e; }
 }
 // Android may lock itself during a long exploration. Check the screen before

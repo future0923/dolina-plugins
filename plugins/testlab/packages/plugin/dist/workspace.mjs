@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {catalog,delivery,selections,usesTestData} from './catalog.mjs';
 import {launchOptions} from './run-targets.mjs';
 import {experience} from './project-lessons.mjs';
@@ -7,7 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {ruleChanges} from './rules.mjs';
 import { fleet } from './fleet.mjs';
-import { deviceList } from './devices.mjs';
+import { deviceList, usbPhoneHints, matchesUsbPhone, watchAndroid } from './devices.mjs';
 import { deviceVersion } from './agent-device.mjs';
 
 // Only the dashboard reads this projection. Evidence and attachments stay in the report.
@@ -66,7 +67,7 @@ export function invalidateExperience(service) {
 function snapshot(service) {
   let cache=snapshots.get(service);
   if (!cache || cache.storageRevision!==service.storageRevision || cache.team!==service.team || cache.directory!==service.tests) {
-    cache={storageRevision:service.storageRevision,team:service.team,directory:service.tests};
+    cache={fleetScope:randomUUID(),storageRevision:service.storageRevision,team:service.team,directory:service.tests};
     snapshots.set(service,cache);
   }
   return cache;
@@ -84,7 +85,7 @@ function inventory(service,refresh,poll=false) {
   if(poll&&!refresh&&scan?.unread)return scan;
   if (!scan || (!scan.pending && (refresh || Date.now()-scan.at>=ttl))) {
     const {last,lastAt}=scan??{};
-    scan={at:Date.now(),owner,...(last&&Date.now()-lastAt<ttl&&{last,lastAt})};
+    scan={at:Date.now(),owner,...(last&&Date.now()-lastAt<ttl&&{last,lastAt,raw:scan.raw})};
     service.workspaceInventory=scan;
   }
   return scan;
@@ -122,25 +123,142 @@ function fleetTimer() {
   return {stage,summary:()=>({durationMs:Math.round(performance.now()-start),stages})};
 }
 
-function readFleet(service,scan) {
-  if (!scan.pending) {
-    const timer=fleetTimer();
-    scan.error=undefined;
-    scan.value??=deviceList({stage:timer.stage});
-    const current=()=>service.workspaceInventory===scan&&(!scan.owner||snapshot(service)===scan.owner);
-    scan.pending=timer.stage('inventory',()=>scan.value,7000).then(data=>{
-      if(!current())throw Error('工作副本或设备已切换');
-      return fleet(service,data,{stage:timer.stage,current});
-    }).then(data=>{
-      scan.last={...data,fleetTiming:timer.summary()};
-      scan.lastAt=Date.now();
-      return scan.last;
-    }).finally(()=>{scan.pending=undefined;});
+// A dashboard subscription lives only while the visible device tab is reading.
+// ADB changes invalidate the Android projection immediately. Periodic probes
+// cover unpaired USB devices, iOS, AVDs and a missing/restarted ADB server.
+const listeners=new WeakMap();
+function observe(service) {
+  let item=listeners.get(service);
+  if(!item) {
+    item={dirty:false,epoch:0};
+    item.close=(service.watchAndroid??watchAndroid)(()=>{item.dirty=true;item.epoch++;});
+    listeners.set(service,item);
   }
+  clearTimeout(item.idle);
+  item.idle=setTimeout(()=>{
+    item.close();
+    listeners.delete(service);
+  },15000);
+  item.idle.unref?.();
+  return item;
+}
+
+export function getConnectionEpoch(service) {return observe(service).epoch;}
+
+function combine(parts) {
+  const rows=parts.filter(Boolean);
+  const field=key=>rows.flatMap(p=>p[key]??[]);
+  return {devices:field('devices'),issues:field('issues'),candidates:field('candidates'),reset:rows[0]?.reset};
+}
+
+function readFleet(service,scan,androidOnly=false) {
+  if (scan.pending)return scan.pending;
+  const timer=fleetTimer();
+  const current=()=>service.workspaceInventory===scan&&(!scan.owner||snapshot(service)===scan.owner);
+  const check=()=>{if(!current())throw Error('工作副本或设备已切换');};
+  scan.error=undefined;
+  scan.partial=undefined;
+  const finish=data=>{
+    check();
+    scan.last={...data,fleetTiming:timer.summary()};
+    scan.lastAt=Date.now();
+    return scan.last;
+  };
+  if(scan.value) {
+    // Existing callers may already have started an inventory read.
+    scan.pending=timer.stage('inventory',()=>scan.value,7000).then(data=>{
+      check();
+      return fleet(service,data,{stage:timer.stage,current});
+    }).then(finish);
+  } else {
+    const previous=scan.last;
+    // The raw list is also consumed by non-watching clients. Keep the whole
+    // inventory, including the last Android authorization update, in that cache.
+    const raw=androidOnly?{ios:scan.raw.ios}:{};
+    const completed=new Set();
+    const platforms=androidOnly?['android']:['android','ios'];
+    const other=platform=>previous&&Object.fromEntries(['devices','candidates','issues'].map(k=>
+      [k,(previous[k]??[]).filter(d=>d.platform===platform)]));
+    const requestFor=platform=>timer.stage('inventory',
+      ()=>(service.deviceList??deviceList)({platforms:[platform],stage:timer.stage}),7000)
+      .catch(error=>{
+        if(error.name!=='TimeoutError')throw error;
+        return {devices:[],issues:[{platform,message:'设备检测超时，请重新检测'}]};
+      });
+    const requests=platforms.map(requestFor);
+    scan.value=Promise.all(requests).then(rows=>combine(androidOnly?[...rows,raw.ios]:rows));
+    scan.value.catch(()=>{}); // A failed platform is reported by the projection below.
+    const parts={};
+    if(androidOnly)parts.ios=other('ios');
+    const joined=()=>combine([parts.android??other('android'),parts.ios??other('ios')]);
+    async function project(platform,request) {
+      const data=await request;
+      check();
+      const hints=platform==='android'
+        ?timer.stage('usb',signal=>(service.usbPhoneHints??usbPhoneHints)(data.devices,signal),1800).catch(()=>[])
+        :Promise.resolve([]);
+      const part=await fleet(service,data,{stage:timer.stage,current,platform});
+      check();
+      raw[platform]=data;
+      const publish=()=>{
+        completed.add(platform);
+        parts[platform]=part;
+        scan.partial={...joined(),platforms:[...completed]};
+      };
+      // ADB cannot see USB-only phones. Do not drop them on every poll
+      // while the slower USB reader is still running.
+      const defer=platform==='android'&&(parts.android??previous)?.devices.some(d=>d.state==='no-adb');
+      if(!defer)publish();
+      const missing=await hints;
+      check();
+      if(missing.length) {
+        const hidden=service.db.prepare("SELECT name FROM runtime_options WHERE name GLOB 'deviceHidden:android:*' AND value=1").all()
+          .map(({name})=>({platform:'android',kind:'device',id:name.slice('deviceHidden:android:'.length)}));
+        for(const d of missing) {
+          if(hidden.some(phone=>matchesUsbPhone(d,phone)))continue;
+          const known=part.devices.findIndex(phone=>matchesUsbPhone(d,phone));
+          const hint={...d,note:d.hint,os:'Android'};
+          if(known<0)part.devices.push(hint);
+          else if(part.devices[known].state==='offline')part.devices[known]={...hint,id:part.devices[known].id};
+        }
+      }
+      if(defer||missing.length)publish();
+    }
+    // Android may be authorized or unplugged while Xcode is still
+    // enumerating. Refresh only this side, serially, within the same budget.
+    let updating;
+    const initial=requests.map((request,i)=>project(platforms[i],request));
+    scan.refreshAndroid=()=>{
+      if(!parts.android||updating||timer.summary().durationMs>7000)return false;
+      updating=initial[0].then(()=>project('android',requestFor('android')))
+        .catch(error=>{scan.error=error;}).finally(()=>{updating=undefined;});
+      return true;
+    };
+    scan.pending=Promise.all(initial).then(async()=>{
+      scan.refreshAndroid=undefined;
+      await updating;
+      if(scan.error)throw scan.error;
+      check();
+      scan.raw=raw;
+      scan.value=Promise.resolve(combine([raw.android,raw.ios]));
+      return finish(joined());
+    });
+  }
+  scan.pending=scan.pending.finally(()=>{scan.pending=undefined;});
   return scan.pending;
 }
 
-function deviceSection(service,refresh,poll) {
+function deviceSection(service,refresh,poll,watch) {
+  const subscription=watch&&observe(service);
+  const previous=service.workspaceInventory;
+  let androidOnly=false;
+  if(subscription&&!poll&&!refresh&&previous?.owner===snapshot(service)&&previous.last&&!previous.pending) {
+    if(!previous.error&&Date.now()-(previous.fullAt??previous.at)<5000) {
+      if(!subscription.dirty)return {unchanged:true};
+      androidOnly=!!previous.raw?.ios&&Date.now()-previous.lastAt<ttl;
+    }
+    refresh=true;
+  }
   const scan=inventory(service,refresh,poll);
   if (poll && scan.error) {
     service.workspaceInventory=undefined;
@@ -152,7 +270,17 @@ function deviceSection(service,refresh,poll) {
     return {...scan.last,fleetTiming:{...scan.last.fleetTiming,ageMs,stale:ageMs>=ttl}};
   }
   scan.unread=true;
-  if (!scan.pending)readFleet(service,scan).catch(error=>{scan.error=error;});
+  if(subscription&&subscription.dirty&&scan.pending&&scan.refreshAndroid?.())subscription.dirty=false;
+  if (!scan.pending) {
+    if(subscription)subscription.dirty=false;
+    if(androidOnly&&!scan.raw?.ios)androidOnly=false;
+    if(androidOnly)scan.fullAt=previous.fullAt??previous.at;
+    readFleet(service,scan,androidOnly).catch(error=>{scan.error=error;});
+  }
+  if(watch&&scan.partial&&scan.delivered!==scan.partial) {
+    scan.delivered=scan.partial;
+    return {...scan.partial,pending:true,partial:true};
+  }
   return {pending:true};
 }
 
@@ -160,7 +288,8 @@ const transient = new Set([
   'PROTOCOL_CONNECTION_LOST','ECONNRESET','ECONNREFUSED','ETIMEDOUT','EPIPE',
   'EHOSTUNREACH','ENETUNREACH','EAI_AGAIN','ER_CON_COUNT_ERROR',
 ]);
-const sections = new Set(['open','overview','experience','cases','devices','deviceStatus','launchOptions']);
+export const agentSections = ['open','overview','devices','deviceStatus','cases','special'];
+const sections = new Set([...agentSections,'experience','launchOptions']);
 
 // Keep one local diagnostic for a failed read. Never persist the driver message,
 // SQL, addresses, arguments or credentials, even if the original error contains them.
@@ -196,15 +325,21 @@ export async function readWorkspace(service,args,managed=false) {
       await guardTeam(service);
       if (team!==service.team || service.switching) throw Error('工作副本已切换');
       stage='snapshot';
+      if (!managed && args.section==='experience')
+        throw Error('section=experience 仅供桌面查看。请用 project_inspect 的 lessons 按当前任务检索经验。');
       if (args.section==='launchOptions') {
-        if (!managed || args.runId!==undefined) throw Error('请从用例列表打开运行窗口');
+        if (!managed) throw Error('section=launchOptions 仅供桌面运行窗口使用。请用 section=overview 核对用例，另用 device_list 和 app_check 核对设备与应用。');
+        if (args.runId!==undefined) throw Error('请从用例列表打开运行窗口');
         const directory=service.tests;
-        const options=await launchOptions(service,selections(service),args.catalogKey,args.refresh===false);
+        const options=await launchOptions(service,()=>selections(service),args.catalogKey,args.refresh===false,{
+          platform:args.platform,watch:args.watch,epoch:args.watch&&args.platform==='android'?getConnectionEpoch(service):undefined,
+        });
         if (service.switching || team!==service.team || directory!==service.tests) throw Error('工作副本已切换');
+        if(options.unchanged||(options.checking&&args.platform&&args.platform!=='all'))return options;
         return {...options,testData:usesTestData(service,args.catalogKey)};
       }
       if (args.catalogKey!==undefined || args.runId!==undefined) return {delivery:delivery(service,args)};
-      return await workspace(service,args);
+      return await workspace(service,{...args,watch:managed&&args.watch===true});
     } catch (error) {
       noteFailure(service,args.section,stage,error,attempt+1);
       if (!transient.has(error.mysqlCode) || attempt>=waits.length ||
@@ -214,11 +349,12 @@ export async function readWorkspace(service,args,managed=false) {
   }
 }
 
-export async function workspace(service, {refresh=false,section}={}) {
+export async function workspace(service, {refresh=false,section,watch=false}={}) {
+  if(section==='special')return catalog(service,{definitions:true,special:true});
   const cache=snapshot(service);
   const team=service.team;
   if (section==='devices'||section==='deviceStatus') {
-    return deviceSection(service,refresh,section==='deviceStatus');
+    return deviceSection(service,refresh,section==='deviceStatus',watch);
   }
   if (section==='experience') {
     cache.experience=experience(service);
@@ -244,7 +380,7 @@ export async function workspace(service, {refresh=false,section}={}) {
     const inventory=service.workspaceInventory;
     const recent=inventory?.owner===cache && Date.now()-inventory.lastAt<ttl ? inventory.last : undefined;
     return {...cache.history,...catalog(service,{definitions:true}),...recent,experience:cache.experience,service:info,
-      split:true,cached,mysql,teamProject,hasDevices:!!recent,hasExperience:!!cache.experience};
+      split:true,fleetScope:cache.fleetScope,cached,mysql,teamProject,hasDevices:!!recent,hasExperience:!!cache.experience};
   }
   if (section!==undefined) throw Error('未知的工作区分区');
   // Keep the complete response for existing MCP callers.

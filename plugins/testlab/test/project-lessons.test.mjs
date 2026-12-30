@@ -5,10 +5,12 @@ import {readFileSync,readdirSync,cpSync,mkdirSync,mkdtempSync,realpathSync,rmSyn
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {duplexPair} from 'node:stream';
+import {once} from 'node:events';
 
 const pkg=resolve(process.env.TESTLAB_STAGED_PLUGIN??'packages/plugin');
 const {Runs}=await import(pathToFileURL(pkg+'/dist/runs.mjs'));
-const {projectLessons,lessonReview,saveLesson,experience,clearExperience}=await import(pathToFileURL(pkg+'/dist/project-lessons.mjs'));
+const {projectLessons,findingReviews,lessonReview,firstPassReview,saveLesson,experience,clearExperience}=await import(pathToFileURL(pkg+'/dist/project-lessons.mjs'));
 const {readSuite,suiteDigest}=await import(pathToFileURL(pkg+'/dist/team-files.mjs'));
 const {indexSuite}=await import(pathToFileURL(pkg+'/dist/code-index.mjs'));
 function fixture(t,base={}) {
@@ -194,6 +196,318 @@ test('first-pass practices need an explicit check in a complete regression and c
   assert.throws(()=>save({runId:record('passed')}),/failedRunId/);
 });
 
+function practice(t,params){
+  const ctx=fixture(t,params);
+  const file=join(ctx.root,'helpers','source.ts');
+  writeFileSync(file,`throw Error('never execute');
+    function local() {}
+    export function select() {local()}
+    export function compare() {}
+    export function assert() {}
+    export function read() {}`);
+  const hit='helpers/source.ts#select';
+  const pass=(opts={})=>{
+    const runId=ctx.record('passed',{hit,...opts});
+    ctx.service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+    return runId;
+  };
+  const review=(runId,who='owner')=>firstPassReview(ctx.service,ctx.service.report(runId),who);
+  const amend=(runId,change)=>{
+    const db=ctx.service.db;
+    const end=db.prepare("SELECT seq,body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end'").get(runId);
+    db.prepare('UPDATE events SET body=? WHERE run=? AND seq=?').run(JSON.stringify(change(JSON.parse(end.body))),runId,end.seq);
+  };
+  return {...ctx,hit,file,pass,review,amend};
+}
+
+test('first-pass review offers only verified exported methods, never saves or repeats a saved suggestion',t=>{
+  const {hit,service,root,pass,review,amend,read}=practice(t);
+  const runId=pass({expected:'private assertion value'});
+  const rows=indexSuite(root).rows;
+  amend(runId,e=>({...e,helpers:rows.flatMap(row=>[[row.key,row.signature],[row.key,row.signature]])}));
+  const first=review(runId);
+  assert.deepEqual(first.methods,[hit,'helpers/source.ts#compare','helpers/source.ts#assert']);
+  assert.equal(first.caseId,'order');
+  assert.equal(first.runId,runId);
+  assert.match(first.next,/issueKey/);
+  assert.doesNotMatch(JSON.stringify(first),/private assertion value|never execute|local\b/);
+  assert.deepEqual(review(runId),first);
+  assert.equal(review(runId,'different'),undefined);
+  assert.equal(review(runId,''),undefined);
+  assert.deepEqual(read(),[]);
+  const result=saveLesson(service,{runId,caseId:first.caseId,helper:first.methods[0],
+    issueKey:'sample',problem:'记录可能重名',solution:'按唯一键选择并核对'});
+  assert.equal(result.saved,true);
+  assert.equal(result.recheck,false);
+  assert.equal(review(runId),undefined);
+  assert.equal(review(pass()),undefined);
+  clearExperience(service,experience(service).token,true);
+  assert.equal(review(runId),undefined);
+  assert.deepEqual(review(pass()).methods,[hit]);
+});
+
+test('first-pass review is quiet on routine replays, earlier failed cases even across filters, and out-of-scope reports',t=>{
+  const p=practice(t);
+  const debug=p.pass({params:{purpose:'debug'}});
+  assert.equal(p.review(debug),undefined);
+  const first=p.pass();
+  assert.deepEqual(p.review(first).methods,[p.hit]);
+  p.service.team={scope:'alternate',directory:p.service.project};
+  assert.equal(p.review(first),undefined);
+  p.service.team=undefined;
+  const other=join(p.root,'..','alternative');
+  cpSync(p.root,other,{recursive:true});
+  Object.defineProperty(p.service,'tests',{value:other,configurable:true});
+  assert.equal(p.review(first),undefined);
+  delete p.service.tests;
+  const replay=p.pass({params:{grep:'other'}});
+  assert.equal(p.review(replay),undefined);
+  assert.equal(p.review(first),undefined);
+  const archive=practice(t),orphan=archive.record('failed',{diagnosis:null});
+  archive.service.db.prepare('DELETE FROM events WHERE run=?').run(orphan);
+  archive.service.db.prepare('INSERT INTO events VALUES(?,?,?,?)')
+    .run(orphan,1,new Date().toISOString(),JSON.stringify({kind:'retention.summary'}));
+  assert.equal(archive.review(archive.pass()),undefined);
+  const f=practice(t);
+  f.record('failed',{params:{grep:'previous'},diagnosis:null});
+  for(let i=0;i<61;i++)f.record('passed',{caseId:'other'+i});
+  const latest=f.pass();
+  assert.equal(f.review(latest),undefined);
+  assert.throws(()=>saveLesson(f.service,{runId:latest,caseId:'order',issueKey:'sample',
+    problem:'记录可能重名',solution:'按唯一键选择并核对'}),/failedRunId/);
+});
+
+test('first-pass review suppresses missing, local, failed, repeated, unverified and partial helper evidence',t=>{
+  for(const options of [{hit:undefined},{hit:'helpers/source.ts#local'},{mismatch:true},
+    {params:{previous:'other'}},{params:{partialSelection:true}},{params:{requiredChecks:[]}},
+    {extra:[{kind:'data.restore',caseId:'order',label:'修改',value:'pending'}]}]){
+    const p=practice(t);
+    assert.equal(p.review(p.pass(options)),undefined);
+  }
+  for(const changed of [{proven:false},{attempt:1},{project:'android'},{helpers:[]}]){
+    const p=practice(t),runId=p.pass();
+    p.amend(runId,e=>({...e,...changed}));
+    assert.equal(p.review(runId),undefined);
+  }
+});
+
+test('first-pass gaps identify stale evidence without revealing the method or its inputs',t=>{
+  const phone=practice(t,{projects:['android'],appId:'org.example.app'});
+  const view=phone.review(phone.pass());
+  assert.equal(view.reason,'revision_unknown');
+  assert.equal(view.methods,undefined);
+  assert.doesNotMatch(JSON.stringify(view),/org\.example|select|source\.ts/);
+  const p=practice(t),runId=p.pass();
+  p.amend(runId,e=>({...e,helpers:[[e.helpers[0][0],'private-stale-signature']]}));
+  const stale=p.review(runId);
+  assert.equal(stale.reason,'helper_changed');
+  assert.doesNotMatch(JSON.stringify(stale),/private-stale|source\.ts|select/);
+  writeFileSync(p.file,'export function select(){return 2}');
+  assert.equal(p.review(runId).reason,'code_changed');
+  const unknown=practice(t);
+  assert.equal(unknown.review(unknown.pass({code:{state:'unknown'}})).reason,'code_unknown');
+});
+
+const selection={projects:['android'],catalogProjects:['android','ios'],partialSelection:true,
+  catalogId:'daily',catalogKey:'original',appId:'org.example.orders'};
+const measured={baseline:{build:'1'.repeat(64),data:'2'.repeat(64),dependencies:'3'.repeat(64)},
+  extra:[{kind:'device.target',platform:'android',device:'sample',appId:selection.appId,state:'installed'}]};
+
+test('selected practices and repair suggestions stay on the proven platform and require the same fresh evidence',t=>{
+  const {service,record,hit,file,pass,review,read}=practice(t,selection);
+  const failedRunId=record('failed',{hit,...measured});
+  writeFileSync(file,'export function select(){return 2}');
+  const runId=pass({...measured,params:{catalogKey:'repaired'}});
+  const report=service.report(runId);
+  assert.equal(report.acceptance.selectedRegression,true);
+  assert.equal(report.acceptance.fullRegression,false);
+  assert.equal(review(runId),undefined);
+  assert.equal(lessonReview(service,report,'other'),undefined);
+  assert.deepEqual(lessonReview(service,report,'owner').methods,[hit]);
+  const lesson={runId,failedRunId,helper:hit,issueKey:'choice',problem:'分类匹配',solution:'核对选中分类'};
+  assert.throws(()=>saveLesson(service,{...lesson,failedRunId:undefined,caseId:'order'}),/failedRunId/);
+  assert.equal(saveLesson(service,lesson).recheck,false);
+  assert.deepEqual(experience(service).rows[0].projects,['android']);
+  assert.equal(lessonReview(service,report,'owner'),undefined);
+  const android=()=>read({platform:'android'})[0];
+  assert.equal(android().verificationRunId,runId);
+  assert.deepEqual(read({platform:'ios'}),[]);
+  const other={projects:['ios']};
+  const ios=pass({params:other});
+  assert.throws(()=>saveLesson(service,{...lesson,runId:ios}),/同一环境/);
+  record('failed',{params:other,hit});
+  assert.equal(android().verificationRunId,runId);
+  pass({...measured,params:{catalogSpecial:true}});
+  assert.equal(android().reason,'incomplete_regression');
+  pass({...measured,expected:'changed'});
+  assert.equal(android().reason,'assertions_changed');
+  pass({...measured,baseline:{...measured.baseline,data:'4'.repeat(64)}});
+  assert.equal(android().reason,'baseline_changed');
+  assert.equal(android().verificationRunId,undefined);
+  assert.equal(android().recheck,true);
+  const latest=pass(measured);
+  assert.equal(android().verificationRunId,latest);
+  writeFileSync(file,'export function select(){return 3}');
+  assert.equal(android().reason,'helper_changed');
+});
+
+test('a partial receipt without a formal single-platform verdict cannot establish first pass',t=>{
+  const p=practice(t,selection);
+  const unknown=p.pass();
+  assert.equal(p.review(unknown).reason,'revision_unknown');
+  for(const params of [{catalogProjects:undefined},{caseTag:'local'},{previous:'r0'},
+      {purpose:'debug'},{catalogSpecial:true},{requiredChecks:[]},{unattended:true},
+      {source:{platforms:{android:{revision:'unverified'}}}}]){
+    const runId=p.pass({...measured,params});
+    assert.notEqual(p.service.report(runId).acceptance.selectedRegression,true);
+    assert.equal(p.review(runId),undefined);
+    assert.throws(()=>saveLesson(p.service,{runId,caseId:'order',issueKey:'first',
+      problem:'初始分类',solution:'核对选中项'}),/正式回归/);
+  }
+});
+
+test('mixed runs do not turn a failed platform into a first pass or mask a later conflicting helper',t=>{
+  const both={...selection,partialSelection:false,appId:undefined,projects:['android','ios'],
+    appIds:{android:selection.appId,ios:'org.example.ios'}};
+  const first=practice(t,selection);
+  first.record('failed',{params:both});
+  const runId=first.pass(measured);
+  assert.equal(first.review(runId),undefined);
+  assert.throws(()=>saveLesson(first.service,{runId,caseId:'order',issueKey:'first',
+    problem:'初始分类',solution:'核对选中项'}),/failedRunId/);
+  const p=practice(t,selection);
+  p.record('failed',{params:{...both,projects:['ios','android']}});
+  const single=p.pass(measured);
+  assert.deepEqual(p.review(single).methods,[p.hit]);
+  assert.equal(saveLesson(p.service,{runId:single,helper:p.hit,caseId:'order',issueKey:'first',
+    problem:'初始分类',solution:'核对选中项'}).recheck,false);
+  const status=()=>p.read({platform:'android'})[0];
+  p.record('failed',{params:both});
+  assert.equal(status().reason,'recheck');
+  const repaired=p.pass(measured);
+  assert.equal(status().verificationRunId,repaired);
+  p.record('failed',{params:both,caseId:'other',hit:p.hit});
+  for(let i=0;i<61;i++)p.record('passed',{caseId:'noise',params:{purpose:'debug'}});
+  assert.equal(status().reason,'helper_recheck');
+  p.pass({...measured,caseId:'other',params:{catalogProjects:undefined}});
+  assert.equal(status().reason,'helper_recheck');
+  p.pass({...measured,caseId:'other'});
+  assert.equal(status().verificationRunId,repaired);
+});
+
+for(const selected of [false,true])test(`MCP ${selected?'selected':'full'} first pass suggests only the exercised export from Playwright to the original agent`, {timeout:30000},async t=>{
+  const {serveClient}=await import(pathToFileURL(pkg+'/dist/protocol.mjs'));
+  const {root,service}=fixture(t);
+  cpSync(join(pkg,'templates/project/kit'),join(root,'kit'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(root,'node_modules'),'junction');
+  writeFileSync(join(root,'playwright.config.ts'),"export default {projects:[{name:'api'},{name:'web'}]}");
+  if(selected)writeFileSync(join(root,'testlab.flows.json'),JSON.stringify([
+    {id:'choice',title:'Choice',projects:['api','web'],grep:'active record$',requiredChecks:['unique record']}
+  ]));
+  writeFileSync(join(root,'helpers/list.ts'),`
+    export function pick(rows){return rows.find(row=>row.active).id}
+    export function unused(){return true}
+  `);
+  writeFileSync(join(root,'order.spec.ts'),`
+    import {test} from './kit/index';
+    import {pick} from './helpers/list';
+    test('active record',async({lab})=>{
+      const rows=[{id:'one',active:false},{id:'two',active:true}];
+      await lab.check({label:'unique record',expected:'two',actual:pick(rows)});
+    });
+  `);
+  const [client,socket]=duplexPair();
+  serveClient(socket,service);
+  let serial=0;
+  async function rpc(method,params){
+    const data=once(client,'data');
+    client.write(JSON.stringify({jsonrpc:'2.0',id:++serial,method,params})+'\n');
+    const {result,error}=JSON.parse((await data)[0]);
+    assert.equal(error,undefined);
+    assert.ok(!result.isError,result.content?.[0]?.text);
+    return result;
+  }
+  async function call(name,args,meta={}){
+    const result=await rpc('tools/call',{name,arguments:args,_meta:{'dolina/sourceConversation':'owner',...meta}});
+    return JSON.parse(result.content[0].text);
+  }
+  try{
+    await rpc('initialize',{protocolVersion:'2025-03-26'});
+    const {tools}=await rpc('tools/list',{});
+    const lesson=tools.find(tool=>tool.name==='project_lesson_save');
+    assert.ok(lesson.inputSchema.required.includes('runId'));
+    const skill=name=>readFileSync(join(pkg,'skills/testlab',name),'utf8');
+    const reports=skill('references/reports.md');
+    for(const text of [lesson.description,skill('SKILL.md'),reports]){
+      assert.match(text,/memory_save.*scope=project.*kind=preference.*kind=rule.*不加 .?project-lesson/);
+    }
+    assert.match(reports,/标签被拒.*重试.*回读/);
+    assert.match(reports,/尚未保存.*不改存全局.*设置 → 记忆.*测试 → 项目经验/);
+    const options=selected?{catalogKey:(await call('workspace_snapshot',{section:'overview'})).catalog[0].catalogKey}
+      :{requiredChecks:['unique record']};
+    const {runId}=await call('run_start',{requestId:'first',projects:['api'],purpose:'regression',
+      environment:'local',...options});
+    await call('run_status',{runId,waitFor:'completion'});
+    const report=await call('run_report',{runId});
+    assert.equal(report.acceptance.fullRegression,!selected,JSON.stringify(report.errors));
+    if(selected){
+      assert.equal(report.acceptance.selectedRegression,true);
+      assert.deepEqual(report.acceptance.unselectedProjects,['web']);
+    }
+    assert.equal(report.lessonReview,undefined);
+    const {caseId,methods}=report.firstPassReview;
+    assert.equal(caseId,report.cases[0].caseId);
+    assert.deepEqual(methods,['helpers/list.ts#pick']);
+    assert.deepEqual((await call('run_report',{runId,brief:true})).firstPassReview,report.firstPassReview);
+    for(const meta of [{'dolina/sourceConversation':'other'},{'dolina/userGesture':true},{'dolina/managedRead':true}])
+      assert.equal((await call('run_report',{runId},meta)).firstPassReview,undefined);
+    assert.equal((await call('run_report',{runId,card:true})).firstPassReview,undefined);
+    assert.deepEqual(experience(service).rows,[]);
+    const saved=await call('project_lesson_save',{runId,caseId,helper:methods[0],issueKey:'active-choice',
+      problem:'首项可能停用',solution:'选择启用项并核对标识'});
+    assert.ok(saved.saved&&!saved.recheck);
+    const next={'dolina/sourceConversation':'next'};
+    const active=await call('project_inspect',{draft:true,lessons:{query:'首项可能停用'}},next);
+    assert.deepEqual(active.preflight.lessons[0].projects,['api']);
+    const other=await call('project_inspect',{draft:true,lessons:{query:'首项可能停用',platform:'web'}},next);
+    assert.deepEqual(other.preflight.lessons,[]);
+    assert.equal(active.preflight.lessons[0].helper,methods[0]);
+    assert.match(JSON.stringify(active).slice(0,300),/选择启用项并核对标识/);
+    assert.equal((await call('run_report',{runId})).firstPassReview,undefined);
+    const diag=await call('diagnosis_save',{runId,caseId,category:'test',verified:['原始诊断内容'],issueKey:'choice'});
+    assert.equal(diag.findingReview.diagnosisId,diag.id);
+    const resume=await call('run_report',{runId,brief:true});
+    assert.equal(resume.findingReviews.items[0].diagnosisId,diag.id);
+    assert.doesNotMatch(JSON.stringify(resume.findingReviews),/原始诊断内容/);
+    assert.equal((await call('run_report',{runId,brief:true},{'dolina/sourceConversation':'other'})).findingReviews,undefined);
+    const draft=await call('project_lesson_save',{runId,diagnosisId:diag.id,category:'locator',
+      issueKey:'active-state',problem:'选择状态依赖当前分组',solution:'核实分组名称与选中项'});
+    assert.equal(draft.kind,'finding');
+    const view=await call('project_inspect',{draft:true,lessons:{query:'选择状态'}});
+    assert.equal(view.preflight.findings[0].recheck,true);
+    assert.equal(view.preflight.findings[0].verifyNext,'核实分组名称与选中项');
+    assert.deepEqual(Object.keys(view.preflight).slice(0,3),['lessons','findings','recent']);
+    assert.doesNotMatch(JSON.stringify(view.preflight.findings),/原始诊断内容/);
+    assert.equal((await call('run_report',{runId,brief:true})).findingReviews,undefined);
+    writeFileSync(join(root,'helpers/list.ts'),'export function pick(rows){return rows[0].id}');
+    for(const filter of [{lessons:{query:'unique record'}},{reuse:{helper:methods[0]}}]){
+      const response=await call('project_inspect',{draft:true,...filter},next);
+      assert.match(JSON.stringify(response).slice(0,300),/helper_changed/);
+      const {preflight}=response;
+      const [warning]=preflight.lessons;
+      assert.equal(warning.reason,'helper_changed');
+      assert.ok(warning.recheck&&!warning.solution&&!warning.helper);
+      assert.ok(preflight.reuse.matches.every(m=>!m.lessonIndexes));
+    }
+  }finally{
+    client.destroy();socket.destroy();
+    for(const runId of [...service.waiting.keys(),...service.active.keys()]){
+      service.cancel(runId);
+      await service.status({runId,waitFor:'completion',waitMs:4000});
+    }
+  }
+});
+
 test('shared terms do not bring back weaker matches from unrelated cases',t=>{
   const {save,read}=fixture(t);
   save({problem:'日期控件切换后缺少合成批次'},{caseId:'calendar'});
@@ -222,6 +536,30 @@ test('targeted lessons bind the successful receipt and the specific verified dia
   assert.equal(lookup().solution,undefined);
   assert.equal(lookup().verificationRunId,undefined);
   assert.deepEqual(experience(service).rows,[]);
+});
+
+test('all independent diagnoses must stay verified, including blockers recorded before a test issue',t=>{
+  const {service,record,read}=fixture(t);
+  const runId=record('failed',{diagnosis:null});
+  const add=(category,extra)=>service.saveDiagnosis({runId,caseId:'order',category,verified:['已核实'],...extra});
+  const blocker=add('data',{missing:['数据来源待确认']});
+  const navigation=add('test',{issueKey:'navigation'});
+  const selection=add('test',{issueKey:'selection'});
+  const save=()=>saveLesson(service,{failedRunId:runId,runId:record('passed'),problem:'未识别列表空态',solution:'分别核实页面和候选'});
+  assert.equal(save().reason,'diagnosis_unverified');
+  const updated=add('data');
+  const ids=save().diagnosisIds;
+  assert.deepEqual(new Set(ids),new Set([updated.id,navigation.id,selection.id]));
+  assert.equal(ids.includes(blocker.id),false);
+  assert.equal(read()[0].recheck,false);
+  const revised=add('test',{issueKey:'navigation'});
+  assert.equal(read()[0].reason,'diagnosis_unverified');
+  assert.deepEqual(new Set(save().diagnosisIds),new Set([updated.id,revised.id,selection.id]));
+  service.deleteDiagnosis(selection,true);
+  assert.equal(read()[0].reason,'diagnosis_unverified');
+  add('product');
+  add('test');
+  assert.equal(save().reason,'diagnosis_unverified');
 });
 
 test('unverified, product, missing and inferred diagnoses stay candidates after another passing run',t=>{
@@ -390,4 +728,244 @@ test('repeat hints require matching source, inputs, failing step and symptom and
   assert.equal(review(run('other')),undefined);
   writeFileSync(join(root,'order.spec.ts'),'export const order=2;');
   assert.equal(review(run('other')),undefined);
+});
+
+test('saved practice proofs survive a busy debug window without extending recent results',t=>{
+  const {service,save,record,read}=fixture(t);
+  const first=save();
+  const debug=()=>record('passed',{caseId:'stock',params:{grep:'stock',purpose:'debug'}});
+  for(let i=0;i<59;i++)debug();
+  assert.equal(read()[0].verificationRunId,first.runId); // failure just outside the window
+  for(let i=0;i<7;i++)debug();
+  assert.equal(read()[0].verificationRunId,first.runId);
+  assert.equal(experience(service).rows.length,1);
+  assert.deepEqual(projectLessons(service,{},{}).recent.map(r=>r.purpose),['debug']);
+  assert.deepEqual(projectLessons(service,{caseId:'order'},{targeted:true}).recent,[]);
+  const late=saveLesson(service,{runId:first.runId,failedRunId:first.failedRunId,
+    issueKey:'late',problem:'订单需预置',solution:'先验证数据'});
+  assert.equal(late.recheck,false);
+  assert.equal(late.verificationRunId,first.runId);
+});
+
+test('older verification includes intervening case failures and other callers of the saved helper',t=>{
+  const {root,service,save,record,read}=fixture(t);
+  const helper='helpers/amount.ts#amount';
+  writeFileSync(join(root,'helpers/amount.ts'),'export function amount(){return 1}');
+  save({helper},{hit:helper});
+  const noise=()=>{
+    for(let i=0;i<61;i++)record('passed',{caseId:'other',params:{purpose:'debug',grep:'other'}});
+  };
+  record('failed',{hit:helper,caseId:'shipment',params:{grep:'shipment'}});
+  noise();
+  assert.equal(read()[0].reason,'helper_recheck');
+  record('passed',{hit:helper,caseId:'shipment',params:{grep:'shipment'}});
+  record('failed',{params:{purpose:'debug',grep:'custom'}});
+  noise();
+  assert.equal(read()[0].reason,'recheck');
+  assert.equal(experience(service).rows.length,0);
+  const latest=record('passed',{hit:helper});
+  noise();
+  assert.equal(read()[0].verificationRunId,latest);
+});
+
+test('older proof lookup honors expiry, team, test root, repair scope and clear watermark',t=>{
+  const {root,service,save,record,read}=fixture(t);
+  const first=save();
+  service.team={scope:'alternate',directory:service.project};
+  record('failed');
+  service.team=undefined;
+  const other=join(root,'..','second');
+  cpSync(root,other,{recursive:true});
+  Object.defineProperty(service,'tests',{value:other,configurable:true});
+  record('failed');
+  delete service.tests;
+  record('failed',{params:{repair:{id:'draft'}}});
+  for(let i=0;i<61;i++)record('passed',{caseId:'stock',params:{purpose:'debug'}});
+  assert.equal(read()[0].verificationRunId,first.runId);
+  const end=service.db.prepare('UPDATE runs SET ended=? WHERE id=?');
+  end.run(new Date(Date.now()-31*86400000).toISOString(),first.failedRunId);
+  assert.equal(read()[0].reason,'source_missing');
+  end.run(new Date().toISOString(),first.failedRunId);
+  assert.equal(read()[0].verificationRunId,first.runId);
+  const path=join(service.dir,readdirSync(service.dir).find(n=>/^lessons-.*\.json$/.test(n)));
+  const old=readFileSync(path);
+  clearExperience(service,experience(service).token,true);
+  writeFileSync(path,old);
+  for(let i=0;i<61;i++)record('passed',{caseId:'stock',params:{purpose:'debug'}});
+  assert.equal(read()[0].reason,'source_missing');
+});
+
+test('a final write interruption is distinct from a device block and only offers a separate scoped finding',t=>{
+  const {service,record,read}=fixture(t,{projects:['ios']});
+  const failedRunId=record('failed',{diagnosis:null}),other=record('failed',{diagnosis:null}),runId=record('passed');
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const stop={kind:'runner.error',phase:'preflight',pendingWriteRunId:failedRunId,interruptedWrite:'ios'};
+  const block=(run,event)=>service.db.prepare('INSERT INTO events VALUES(?,?,?,?)')
+    .run(run,20,new Date().toISOString(),JSON.stringify(event));
+  block(failedRunId,stop);
+  const attempt=(owner,prior=failedRunId)=>saveLesson(service,{failedRunId:prior,runId,
+    problem:'列表隐藏',solution:'核实可见区域'},owner);
+  assert.throws(()=>attempt('owner'),/原运行结束时数据处置未确认.*diagnosis_save.*findingReview/);
+  assert.throws(()=>attempt('peer'),e=>/数据处置未确认/.test(e.message)&&!e.message.includes('findingReview'));
+  block(other,{kind:'runner.error',phase:'preflight'});
+  assert.throws(()=>attempt('owner',other),/原运行有阻塞/);
+  assert.equal(experience(service).rows.length,0);
+  const diagnosisId=service.saveDiagnosis({runId,category:'test',verified:['列表位于第二屏']},'owner').id;
+  const result=saveLesson(service,{runId,diagnosisId,issueKey:'visible-area',problem:'列表位于第二屏',solution:'检查首屏可见范围'},'owner');
+  assert.equal(result.kind,'finding');
+  assert.equal(result.recheck,true);
+  assert.deepEqual(read(),[]);
+});
+
+test('a scoped diagnosis can be summarized before regression without disclosing raw evidence or authorizing a repair',t=>{
+  const {service,record}=fixture(t);
+  const runId=record('failed',{diagnosis:null,params:{purpose:'debug'}});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const diagnose=more=>service.saveDiagnosis({runId,caseId:'order',category:'test',issueKey:'tab',
+    verified:['private log line'],inferred:['unconfirmed'],...more},'owner').id;
+  const note={runId,diagnosisId:diagnose(),category:'navigation',issueKey:'active-tab',
+    problem:'目录保留上次分类',solution:'核对当前选中项'};
+  const lookup=(filter={query:'上次分类'})=>projectLessons(service,filter,{targeted:true});
+  const save=(fields={},owner='owner')=>saveLesson(service,{...note,...fields},owner);
+  assert.throws(()=>save({},'peer'),/原对话/);
+  assert.throws(()=>save({solution:'token:abc'}),/凭据/);
+  assert.throws(()=>save({helper:'helpers/entry.ts#pick'}),/排查发现/);
+  assert.throws(()=>save({diagnosisId:diagnose({category:'product'})}),/核实/);
+  assert.equal(save().recheck,true);
+  assert.equal(save({solution:'核对当前页面和选中项'}).kind,'finding');
+  assert.equal(experience(service).rows.length,1);
+  assert.deepEqual(lookup().lessons,[]);
+  assert.equal(lookup().findings[0].verifyNext,'核对当前页面和选中项');
+  assert.doesNotMatch(JSON.stringify(lookup().findings),/private|unconfirmed|solution|helper|owner/);
+  for(const filter of [{},{query:'其他任务'},{caseId:'other'},{query:'分类',platform:'ios'},{query:'分类',environment:'other'}])
+    assert.equal(lookup(filter).findings,undefined);
+  assert.equal(lookup({caseId:'order'}).findings.length,1);
+  service.team={scope:'another'};
+  assert.equal(lookup().findings,undefined);
+  service.team=undefined;
+  const view=experience(service);
+  clearExperience(service,view.token,true,view.rows[0].id);
+  assert.equal(lookup().findings,undefined);
+  save();
+  const changed=diagnose({missing:['need evidence']});
+  assert.equal(lookup().findings,undefined);
+  assert.throws(()=>save({diagnosisId:changed}),/核实/);
+  note.diagnosisId=diagnose();
+  save();
+  clearExperience(service,experience(service).token,true);
+  assert.equal(lookup().findings,undefined);
+  assert.throws(()=>save(),/原对话/);
+});
+
+test('changed method keeps the original condition visible without recommending its old steps',t=>{
+  const {service,root,save}=fixture(t);
+  const path=join(root,'helpers/change.ts');
+  writeFileSync(path,'export function adjust(){return 1}');
+  const helper='helpers/change.ts#adjust';
+  save({helper},{hit:helper});
+  writeFileSync(path,'export function adjust(){return 2}');
+  const [row]=experience(service).rows;
+  assert.equal(row.reason,'helper_changed');
+  assert.match(row.solution,/复核/);
+  assert.doesNotMatch(row.solution,/准备合成订单/);
+  const [hint]=projectLessons(service,{query:'订单'},{targeted:true}).lessons;
+  assert.equal(hint.solution,undefined);
+  assert.equal(hint.helper,undefined);
+});
+
+test('a repeat pass still prompts for an unsaved repair with the same tested method',t=>{
+  const {root,service,record}=fixture(t);
+  const hit='helpers/source.ts#price';
+  const change=n=>writeFileSync(join(root,'helpers/source.ts'),'export function price(){return '+n+'}');
+  change(1);
+  const failedRunId=record('failed',{hit});
+  change(2);
+  record('passed',{hit});
+  const runId=record('passed',{hit});
+  const report=service.report(runId);
+  report.sourceConversation='origin';
+  assert.equal(lessonReview(service,report,'other'),undefined);
+  assert.equal(lessonReview(service,report,'origin')?.failedRunId,failedRunId);
+  saveLesson(service,{failedRunId,runId,helper:hit,problem:'金额口径',solution:'核对明细'});
+  assert.equal(lessonReview(service,report,'origin'),undefined);
+});
+
+test('resuming a report only suggests pending original diagnoses and respects deletion and replacement',t=>{
+  const {service,record}=fixture(t);
+  const runId=record('failed',{diagnosis:null,params:{purpose:'debug'}});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const diagnose=(issueKey,more={})=>service.saveDiagnosis({runId,caseId:'order',category:'test',issueKey,
+    verified:['private line'],...more},'owner').id;
+  const first=diagnose('tab'),second=diagnose('popup');
+  diagnose('wait',{missing:['wait']});
+  diagnose('product',{category:'product'});
+  const review=(owner='owner')=>findingReviews(service,service.report(runId),owner);
+  assert.equal(review('peer'),undefined);
+  assert.deepEqual(review().items.map(i=>i.diagnosisId),[first,second]);
+  assert.doesNotMatch(JSON.stringify(review()),/private|wait|product|owner/);
+  const save=()=>saveLesson(service,{runId,diagnosisId:first,issueKey:'tab',problem:'初始分类',solution:'检查选中项'},'owner');
+  save();
+  const view=experience(service);
+  assert.equal(save().duplicate,true);
+  assert.equal(experience(service).token,view.token);
+  assert.deepEqual(review().items.map(i=>i.diagnosisId),[second]);
+  clearExperience(service,view.token,true,view.rows[0].id);
+  diagnose('popup',{missing:['wait']});
+  assert.equal(review(),undefined);
+  const current=diagnose('tab');
+  assert.equal(review().items.at(0).diagnosisId,current);
+});
+
+test('repair hints distinguish newly reached code and independent causes without renewing duplicate proof',t=>{
+  const {root,service,record}=fixture(t);
+  const helper='helpers/order.ts#seed';
+  const change=value=>writeFileSync(join(root,'helpers/order.ts'),'export function init(){}; export function seed(){return '+value+'}');
+  change(1);
+  const failedRunId=record('failed',{hit:'helpers/order.ts#init',diagnosis:{issueKey:'tab'}});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(failedRunId,'owner');
+  const diagnosisId=service.saveDiagnosis({runId:failedRunId,caseId:'order',category:'test',issueKey:'sync',verified:['private line']},'owner').id;
+  saveLesson(service,{runId:failedRunId,diagnosisId,category:'data',issueKey:'sync',problem:'旧分类',solution:'核对选中项'},'owner');
+  change(2);
+  const runId=record('passed',{hit:helper});
+  const report=service.report(runId);
+  report.sourceConversation='owner';
+  const review=()=>lessonReview(service,report,'owner');
+  assert.deepEqual(review().newHits,[helper]);
+  assert.deepEqual(review().issues.map(i=>i.issueKey),['tab','sync']);
+  const save=issueKey=>saveLesson(service,{runId,failedRunId,category:'data',issueKey,helper,problem:'标签',solution:'核对当前分类'});
+  save('sync');
+  assert.equal(save('sync').duplicate,true);
+  assert.deepEqual(review().issues.map(i=>i.issueKey),['tab']);
+  const view=experience(service);
+  clearExperience(service,view.token,true,view.rows.find(row=>row.problem==='标签').id);
+  assert.deepEqual(review().issues.map(i=>i.issueKey),['tab']);
+  save('sync');
+  save('tab');
+  assert.equal(review(),undefined);
+  const lookup=()=>projectLessons(service,{query:'旧分类'},{targeted:true});
+  assert.equal(lookup().findings.length,1);
+  change(3);
+  assert.equal(lookup().findings,undefined);
+});
+
+test('a direct task or exact helper lookup still warns of a changed dependency when the saved prose differs',t=>{
+  const {root,service,save,record}=fixture(t);
+  const helper='helpers/input.ts#prepare';
+  const change=n=>writeFileSync(join(root,'helpers/rule.ts'),'export const factor='+n);
+  change(1);
+  writeFileSync(join(root,'helpers/input.ts'),"import {factor} from './rule'; export function prepare(x){return x*factor}");
+  const params={catalogId:'batch',planTitle:'批次生成',requiredChecks:['条目数量']};
+  save({helper,problem:'缺少输入',solution:'核实来源'},{hit:helper,params,label:'条目数量'});
+  const read=(filter={},methods=[])=>projectLessons(service,filter,{targeted:true,methods}).lessons;
+  assert.equal(read({query:'批次生成'})[0].solution,'核实来源');
+  change(2);
+  for(let i=0;i<62;i++)record('passed',{caseId:'other',params:{purpose:'debug'}});
+  for(const rows of [read({query:'批次生成'}),read({query:'条目数量'}),read({query:'batch'}),read({},[helper])]){
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].reason,'helper_changed');
+    assert.ok(rows[0].recheck&&!rows[0].solution&&!rows[0].helper&&!rows[0].viaHelper);
+    assert.doesNotMatch(JSON.stringify(rows),/批次生成|条目数量|核实来源|helpers\/input/);
+  }
+  for(const filter of [{},{query:'批次'},{query:'批次生成',environment:'other'},{query:'批次生成',caseId:'other'}])
+    assert.deepEqual(read(filter),[]);
 });

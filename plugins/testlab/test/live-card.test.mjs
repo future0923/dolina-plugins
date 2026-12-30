@@ -9,6 +9,7 @@ import {pathToFileURL} from 'node:url';
 const dist=process.env.TESTLAB_STAGED_PLUGIN
   ?pathToFileURL(join(process.env.TESTLAB_STAGED_PLUGIN,'dist')+'/'):new URL('../packages/plugin/dist/',import.meta.url);
 const {Runs}=await import(new URL('runs.mjs',dist));
+const {briefReport}=await import(new URL('workflow.mjs',dist));
 const {sharedReport}=await import(new URL('team-report.mjs',dist));
 
 async function session(t, params) {
@@ -89,6 +90,28 @@ test('device display is per run and platform, survives driver updates, source in
   assert.equal(report.run.targets.android.device,'private-avd');
   assert.equal(report.run.targets.android.sha256,'a'.repeat(64));
   assert.doesNotMatch(JSON.stringify(sharedReport(report,{})),/deviceKind|deviceLabel|Checkout phone|iPhone|Pixel|private-|emulator-5554/);
+});
+
+test('only installed app scope can pass without the selected source receipt',async t=>{
+  for(const mode of ['installed','legacy','missing','wrong','verified']){
+    const spec={appId:'org.example.app',revision:'main',commit:'c'.repeat(40)};
+    const target={platform:'ios',device:'sim',revisionVerified:false};
+    const installed=mode==='installed'||mode==='legacy';
+    const {service,id,emit}=await session(t,{projects:['ios'],requiredChecks:['Ready'],
+      ...(installed?{appId:spec.appId}:{source:{app:'app',platforms:{ios:spec}}})});
+    if(mode!=='missing')emit({kind:'device.target',...target,
+      ...(mode==='legacy'?{requestedRevision:'main'}:{configuredRevision:'main'})});
+    if(mode==='wrong'||mode==='verified')emit({kind:'source.install',platform:'ios',device:'sim',...spec,
+      version:'1.0 (1)',sha256:'a'.repeat(64),commit:mode==='wrong'?'d'.repeat(40):spec.commit});
+    emit({kind:'case.begin',caseId:'a',project:'ios'});
+    emit({kind:'check',caseId:'a',data:{label:'Ready',actual:true,expected:true}});
+    emit({kind:'case.end',caseId:'a',result:'passed',outcome:'expected'});
+    service.finish(id,'passed');
+    const {acceptance}=service.report(id);
+    const eligible=mode==='installed'||mode==='verified';
+    assert.equal(acceptance.fullRegression,eligible,mode);
+    assert.deepEqual(acceptance.unverifiedRevisions,eligible?undefined:['ios'],mode);
+  }
 });
 
 test('legacy reports never infer device type from an id or accept credentials as display labels',async t=>{
@@ -327,6 +350,68 @@ test('named plans stay aligned across nested failures, retries, skipped phases, 
   verify(['skipped','pending','passed','failed'],['d',null,'f','g']);
 });
 
+test('live and brief observations count the same nine of twelve even if the enclosing case fails',async t=>{
+  const requiredChecks=Array.from({length:12},(_,i)=>'Check '+i);
+  const {service,id,emit,read}=await session(t,{projects:['android'],requiredChecks});
+  const send=(kind,data)=>emit({kind,caseId:'a',project:'android',attempt:0,...data});
+  const verify=matched=>{
+    const report=service.report(id);
+    for(const view of [read(),report,briefReport(report)]){
+      assert.deepEqual(view.checkProgress.byProject.android,
+        {required:12,matched,mismatched:0,incomplete:0,unobserved:12-matched});
+      assert.equal(view.summary.passed,0);
+      assert.doesNotMatch(JSON.stringify(view.checkProgress),/private/);
+    }
+    assert.equal(report.acceptance.fullRegression,false);
+    assert.deepEqual(report.acceptance.missingChecks,requiredChecks);
+  };
+  verify(0);
+  send('case.begin',{title:'Trip',plannedSteps:2,plannedStepTitles:['Prepare','Work']});
+  send('step.begin',{category:'test.step',title:'Work',stepId:'work'});
+  const observations=requiredChecks.slice(0,9).map(label=>({label,actual:{id:'private'},expected:{id:'private'}}));
+  for(const [i,data] of observations.entries()){
+    send('step.end',{stepId:'attach'+i,evidenceStepId:'work',evidence:[{kind:'check',data}]});
+    verify(i+1);
+  }
+  assert.equal(service.report(id).cases[0].attempts[0].checks.length,0);
+  send('step.end',{stepId:'work',error:'incomplete run'});
+  for(const data of observations)send('check',{data});
+  send('case.end',{result:'failed',outcome:'unexpected'});
+  send('check',{data:{...observations[0],label:requiredChecks[9]}});
+  verify(9);
+  service.progressCache.clear();
+  verify(9);
+  assert.equal(read().summary.failed,1);
+});
+
+test('observations isolate platforms, conflicts, multiple cases and the most recent attempt',async t=>{
+  const {service,id,emit,read}=await session(t,{projects:['ios','android'],requiredChecks:['A'],
+    requiredChecksByProject:{android:['A','B','C','D']}});
+  const send=(caseId,kind,data)=>emit({kind,caseId,attempt:0,...data});
+  const verdict=(caseId,label,actual,attempt=0)=>send(caseId,'check',{attempt,data:{label,actual,expected:true}});
+  for(const caseId of ['a','b','c'])send(caseId,'case.begin',{project:caseId==='a'?'ios':'android',title:'Flow'});
+  verdict('a','A',true);
+  verdict('b','A',false);
+  verdict('c','A',true);
+  verdict('b','B',true);
+  verdict('b','C',true);
+  verdict('c','C',undefined);
+  verdict('b','Other',true);
+  send('c','step.end',{stepId:'skip',skipped:true,evidence:[{kind:'check',data:{label:'D',actual:1,expected:1}}]});
+  const verify=android=>{
+    for(const view of [read(),briefReport(service.report(id))]){
+      assert.deepEqual(view.checkProgress.byProject.ios,{required:1,matched:1,mismatched:0,incomplete:0,unobserved:0});
+      assert.deepEqual(view.checkProgress.byProject.android,{required:4,...android});
+    }
+  };
+  verify({matched:1,mismatched:1,incomplete:1,unobserved:1});
+  send('b','case.end',{result:'failed',outcome:'unexpected'});
+  send('b','case.begin',{attempt:1,project:'android',title:'Retry'});
+  verdict('b','A',false,0);
+  verdict('b','D',true,1);
+  verify({matched:2,mismatched:0,incomplete:1,unobserved:1});
+});
+
 test('saved check plans stay pending before launch, follow evidence by platform and reset on retry',async t=>{
   const projects=['ios','android','api'];
   const {service,id,emit,read}=await session(t,{projects});
@@ -430,5 +515,45 @@ test('numeric totals count outer steps only, invalid declarations and overruns s
   for(const plannedStepTitles of [['A','A'],['A'],['','B'],[42,'A']]){
     send('case.begin',undefined,{plannedSteps:2,plannedStepTitles});
     unknown();
+  }
+});
+
+test('coarse wrapper steps cannot replace a more detailed single-case checklist at discovery or on retry',async t=>{
+  const projects=['android','web'];
+  const checks=Array.from({length:12},(_,i)=>'Condition '+i);
+  const {service,id,emit,read}=await session(t,{projects});
+  const views=()=>[read(),service.report(id)];
+  const outer={plannedSteps:2,plannedStepTitles:['Connect','Exercise all groups']};
+  emit({kind:'run.stepPlans',projects,requiredChecks:[],requiredChecksByProject:{android:checks,web:['Only']}});
+  emit({kind:'run.begin',total:2,plannedByProject:{android:1,web:1},singlePlans:{android:outer,web:outer}});
+  for(const view of views()){
+    assert.deepEqual(view.stepPlansByProject.android.map(x=>x.title),checks);
+    assert.deepEqual(view.stepPlansByProject.web.map(x=>x.title),outer.plannedStepTitles);
+  }
+  const send=(kind,data)=>emit({kind,project:'android',caseId:'flow',...data});
+  send('case.begin',{title:'Flow',...outer});
+  send('step.begin',{title:outer.plannedStepTitles[1],stepId:'wrapper',category:'test.step'});
+  send('step.begin',{title:checks[0],stepId:'nested',parentId:'wrapper',category:'test.step'});
+  for(const view of views())assert.ok(view.cases[0].stepPlan.every(x=>x.state==='pending'));
+  send('step.end',{stepId:'attach',evidenceStepId:'nested',evidence:[
+    {kind:'check',data:{label:checks[0],actual:'ok',expected:'ok'}}]});
+  send('step.end',{stepId:'nested'});
+  send('step.end',{stepId:'wrapper',error:'connection lost'});
+  send('case.end',{outcome:'unexpected',result:'failed'});
+  service.progressCache.clear();
+  for(const view of views()){
+    const item=view.cases[0];
+    assert.equal(item.plannedSteps,12);
+    assert.equal(item.stepPlanKind,'checks');
+    assert.equal(item.stepPlan[0].stepId,'nested');
+    assert.equal(item.stepPlan[0].state,'passed');
+    assert.ok(item.stepPlan.slice(1).every(x=>x.state==='pending'));
+  }
+  send('case.begin',{title:'Flow',attempt:1,plannedSteps:2});
+  send('check',{attempt:1,data:{label:checks[5],actual:'no',expected:'ok'}});
+  for(const view of views()){
+    assert.equal(view.cases[0].stepPlan.length,12);
+    assert.equal(view.cases[0].stepPlan[0].state,'pending');
+    assert.equal(view.cases[0].stepPlan[5].state,'failed');
   }
 });

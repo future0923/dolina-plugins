@@ -4,7 +4,7 @@ import {beginTripCleanup,tripJournal,pendingTrip,closeTrip} from './unattended.m
 import {createServer} from 'node:net';
 import {dirname,join} from 'node:path';
 import {once} from 'node:events';
-import {existsSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readdirSync,rmSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {advanceData} from './resource-lock.mjs';
@@ -29,10 +29,14 @@ export function validateWriteScope(scope,projects) {
   const recovery=scope?.recoverRunId!==undefined;
   const original=recovery?scope.recoverRunId:scope?.verifyRunId;
   const selected=scope?.projects;
+  const keep=scope?.disposition==='keep-current';
+  if(scope?.disposition!==undefined&&(!keep||recovery||scope.dataTags!==undefined||
+     !Array.isArray(selected)||selected.length!==projects.length))
+    throw Error('WRITE_SCOPE_INVALID · 保留现状仅用于本次普通移动写入或只读核验，不能用于清理或共享数据');
   if(!Array.isArray(selected)||!selected.length||selected.length>2||
      new Set(selected).size!==selected.length||
      selected.some(p=>!Object.hasOwn(devices,p)||!projects.includes(p))||
-     Object.keys(scope).some(key=>!['projects','accountTag','accountTags','dataTags','verifyRunId','recoverRunId'].includes(key))||
+     Object.keys(scope).some(key=>!['projects','accountTag','accountTags','dataTags','verifyRunId','recoverRunId','disposition'].includes(key))||
      (recovery&&scope.verifyRunId!==undefined)||
      (scope.accountTags===undefined?!tag(scope.accountTag):scope.accountTag!==undefined||!mapping(scope.accountTags,selected))||
      (scope.dataTags!==undefined&&!mapping(scope.dataTags,selected))||
@@ -41,7 +45,10 @@ export function validateWriteScope(scope,projects) {
     throw Error('WRITE_SCOPE_INVALID · 请按已选平台提供 accountTags、一个共用 accountTag 或单平台只读身份预检返回的 identityRunId，数据摘要须覆盖所选平台。没有可用的账号标识时，先按随包技能 data.md 的「只读身份预检」调试一次');
   const accountTags=Object.freeze(Object.fromEntries(selected.map(p=>[p,scope.accountTag??scope.accountTags[p]])));
   const dataTags=Object.freeze({...scope.dataTags});
+  if(keep&&new Set(Object.values(accountTags)).size!==selected.length)
+    throw Error('WRITE_SCOPE_INVALID · 保留现状需要每端独立身份');
   const grant=Object.freeze({accountTags,dataTags,projects:Object.freeze([...selected]),
+    ...(keep&&{disposition:'keep-current',requireStarted:true}),
     original,mode:recovery?'recover':original?'verify':'write',expiresAt:Date.now()+ttl});
   issued.add(grant);
   return grant;
@@ -107,7 +114,7 @@ function reserve(root,accountTag,{original,identity,allowEmpty=false,tickets,ope
     if(original){
       if(!(allowEmpty&&!pending)&&(pending?.run!==original||pending.target!==identity))
         throw Error('WRITE_RECOVERY_MISMATCH · 请核对原运行、账号、平台、环境和应用。若可能已恢复，先用原运行的 run_report.recoveryProof 查历史回执，不重复清理');
-    }else if(pending)throw Error(`WRITE_RECOVERY_REQUIRED · 原运行 ${pending.run} 尚未恢复。已授权清理时用 writeScope.recoverRunId 和 lab.recoverTestData 清理并复核；只核验用 verifyRunId。`);
+    }else if(pending)throw Error(`WRITE_RECOVERY_REQUIRED · 原运行 ${pending.run} 仍有数据待核实。回到原会话，不重放。已知原会话正在处理时继续独立工作，不重复询问用户。收到核实结果并确认释放后再继续冲突操作。用户明确允许保留现状时，普通本地单端写入用 writeScope.verifyRunId 配合 disposition=keep-current 和 lab.verifyTestData 只读核实，单账号无人值守往返用 run_keep_state 核对日志。仅核验原基线用 verifyRunId。仅获准还原时用 recoverRunId 和 lab.recoverTestData。`);
     const path=join(dir,digest(accountTag)+'.runner.sqlite');
     if(tickets||existsSync(path)){
       const ticket=advanceData(path);
@@ -208,14 +215,15 @@ function beginCleanup(state,run,context) {
   });
 }
 
-function sealRecovery({db,schema},resource,original,target,verification) {
+function sealRecovery({db,schema},resource,original,target,verification,{keep=false}={}) {
   transaction(db,()=>{
-    db.exec(`CREATE TABLE IF NOT EXISTS ${schema}.recovery_proof(
+    const table=keep?'trip_kept':'recovery_proof';
+    db.exec(`CREATE TABLE IF NOT EXISTS ${schema}.${table}(
       run TEXT NOT NULL, target TEXT NOT NULL, verification TEXT NOT NULL, at TEXT NOT NULL,
       PRIMARY KEY(run,target))`);
     if(db.prepare(`DELETE FROM ${schema}.pending WHERE run=? AND target=?`).run(original,target).changes!==1)
       throw Error('WRITE_RECOVERY_MISMATCH');
-    const saved=db.prepare(`INSERT OR REPLACE INTO ${schema}.recovery_proof VALUES (?,?,?,?)`)
+    const saved=db.prepare(`INSERT OR REPLACE INTO ${schema}.${table} VALUES (?,?,?,?)`)
       .run(original,target,verification,new Date().toISOString());
     closeTrip(db,schema,original);
     if(saved.changes!==1)throw Error('WRITE_RECOVERY_UNCONFIRMED');
@@ -224,8 +232,8 @@ function sealRecovery({db,schema},resource,original,target,verification) {
     if(db.prepare(`SELECT 1 FROM ${schema}.sqlite_master WHERE name='recovery_context'`).get())
       db.prepare(`DELETE FROM ${schema}.recovery_context WHERE run=?`).run(original);
     // A local, bounded history. Missing receipts never count as verified.
-    db.exec(`DELETE FROM ${schema}.recovery_proof WHERE rowid IN
-      (SELECT rowid FROM ${schema}.recovery_proof ORDER BY rowid DESC LIMIT -1 OFFSET 256)`);
+    db.exec(`DELETE FROM ${schema}.${table} WHERE rowid IN
+      (SELECT rowid FROM ${schema}.${table} ORDER BY rowid DESC LIMIT -1 OFFSET 256)`);
     if(resource) {
       // An interrupted legacy begin could leave only the account marker.
       const table=resource.schema+'.pending';
@@ -233,6 +241,80 @@ function sealRecovery({db,schema},resource,original,target,verification) {
       if(count>1||db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())throw Error('WRITE_RECOVERY_MISMATCH');
     }
   });
+}
+
+function keptReceipt(db,runId,target) {
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trip_kept'").get())return;
+  const row=db.prepare('SELECT at FROM trip_kept WHERE run=? AND target=?').get(runId,target);
+  if(row)return {state:'kept',runId,keptAt:row.at,restored:false};
+}
+
+// A user decision to retain the live collection is distinct from a verified
+// restoration. Never dispatch a device action or mint another write grant.
+// Only single-account journals with fully acknowledged pairs qualify.
+export function keepTripState(service,{runId,decision},source) {
+  if(!source||typeof source!=='string'||typeof runId!=='string'||decision!=='keep-current'||service.team?.scope)
+    throw Error('WRITE_KEEP_SCOPE · 仅在原会话按用户明确要求保留现状');
+  const row=service.db.prepare(`SELECT r.params,r.state,r.ended FROM runs r JOIN run_origins o ON r.id=o.run
+    WHERE r.id=? AND o.conversation=? AND NOT EXISTS
+      (SELECT 1 FROM runtime_options WHERE name='archived:'||r.id AND value=1)`).get(runId,source);
+  if(!row?.ended||!['failed','error','cancelled','interrupted'].includes(row.state))throw Error('RUN_NOT_FOUND');
+  const p=JSON.parse(row.params),platform=p.projects?.[0],app=p.appIds?.[platform]??p.appId;
+  if(!p.writeBinding||p.unattended!==true||p.team||p.accountContract||p.stability||p.writeOriginal||
+      !Array.isArray(p.projects)||p.projects.length!==1||!Object.hasOwn(devices,platform)||
+      !app||!p.environment||!p[platform+'Device'])throw Error('WRITE_KEEP_SCOPE');
+  if(service.db.prepare("SELECT 1 FROM runs WHERE ended IS NULL AND json_extract(params,'$.writeOriginal')=?").get(runId))
+    throw Error('WRITE_ACCOUNT_BUSY');
+  // The target digest excludes shared datasets. A different binding cannot match.
+  const target=targetIdentity(p.environment,platform,app);
+  const dir=join(dirname(service.dir),'test-data-locks');
+  const match=[];
+  // Preflight handles expire and raw account identities are not retained in
+  // reports. Locate only this exact run and target before acquiring its lock.
+  for(const entry of readdirSync(dir,{withFileTypes:true})){
+    if(!entry.isFile()||!/^([a-f0-9]{64})\.sqlite$/.test(entry.name))continue;
+    const file=join(dir,entry.name);
+    let db;
+    try{
+      db=new DatabaseSync(file,{readOnly:true});
+      const kept=keptReceipt(db,runId,target);
+      if(kept)return kept;
+      if(db.prepare('SELECT 1 FROM pending WHERE run=? AND target=?').get(runId,target))match.push(file);
+    }catch(error){if(error.errcode!==5)throw error;}
+    finally{db?.close();}
+  }
+  if(match.length!==1)throw Error('WRITE_KEEP_SCOPE · 未找到唯一匹配的本地集合待办，检查是否有其他任务正在占用');
+  const db=new DatabaseSync(match[0]);
+  try{
+    db.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA fullfsync=ON; PRAGMA synchronous=EXTRA; BEGIN EXCLUSIVE; COMMIT');
+    if(db.prepare('PRAGMA journal_mode').get()?.journal_mode!=='delete'||
+        db.prepare('PRAGMA locking_mode').get()?.locking_mode!=='exclusive'||
+        db.prepare('PRAGMA synchronous').get()?.synchronous!==3)throw Error('WRITE_STORAGE_UNSAFE');
+    const kept=keptReceipt(db,runId,target);
+    if(kept)return kept;
+    const pending=db.prepare('SELECT run,target FROM pending').all();
+    if(pending.length!==1||pending[0].run!==runId||pending[0].target!==target)throw Error('WRITE_KEEP_SCOPE');
+    const store={db,schema:'main'};
+    const ctx=recoveryContext(store,runId,target,p[platform+'Device']);
+    if(!ctx?.journal||ctx.baseline!==null||ctx.cleanup)throw Error('WRITE_KEEP_SCOPE');
+    const {events}=pendingTrip(store,runId);
+    const open=new Map();
+    for(const [i,e] of events.entries()){
+      if(e.kind!=='intent')continue;
+      const receipt=events[i+1];
+      if(receipt?.kind!=='receipt'||receipt.outcome!=='returned'||receipt.group!==e.group||
+          receipt.action!==e.action||receipt.target!==e.target||receipt.phase!==e.phase)
+        throw Error('WRITE_KEEP_UNCERTAIN · 仍有未确认操作，保留待办');
+      if(e.action==='add')open.set(e.group,e.target);
+      else if(e.action==='remove'&&open.get(e.group)===e.target)open.delete(e.group);
+      else throw Error('WRITE_KEEP_UNCERTAIN');
+    }
+    if(open.size)throw Error('WRITE_KEEP_UNCERTAIN · 存在未完成的新增，先核实归属和结果');
+    const ticket=match[0].replace(/\.sqlite$/,'.runner.sqlite');
+    if(existsSync(ticket))advanceData(ticket);
+    sealRecovery(store,undefined,runId,target,runId,{keep:true});
+    return keptReceipt(db,runId,target);
+  }finally{db.close();}
 }
 
 // Read the original guard's decision, never a count of empty locks. Both
@@ -266,6 +348,8 @@ export function readRecoveryProof(service,runId,query,source) {
     db.exec('BEGIN');
     const pending=db.prepare('SELECT run,target FROM pending').get();
     if(pending?.run===runId&&pending.target===original.identity)return {state:'pending'};
+    const kept=keptReceipt(db,runId,original.identity);
+    if(kept)return kept;
     const proof=db.prepare('SELECT rowid,verification,at FROM recovery_proof WHERE run=? AND target=?')
       .get(runId,original.identity);
     if(!proof||!Number.isFinite(Date.parse(proof.at)))return unknown;
@@ -360,6 +444,10 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
   if(!runId||!environment||!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+ttl||expiresAt<=Date.now())
     throw Error('WRITE_SCOPE_EXPIRED · 本次授权已过期');
   if(!issued.delete(writeScope))throw Error('WRITE_SCOPE_REPLAY · 本次授权不存在或已使用');
+  const keep=writeScope.disposition==='keep-current';
+  if(keep&&(tripOptions?.strict||tripOptions?.batch||sequence||mode==='recover'))
+    throw Error('WRITE_SCOPE_INVALID · 保留现状不能用于专项往返、换号或恢复');
+  const permitted=()=>!targets.TESTLAB_ACTION_PERMIT||existsSync(targets.TESTLAB_ACTION_PERMIT);
   const selected=projects.filter(p=>!excluded.has(p));
   const assigned=new Map(selected.map(platform=>{
     const serial=targets[devices[platform]];
@@ -397,7 +485,11 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
         }
       }
       target.account=accounts.get(key);
-      if(original)target.context=recoveryContext(target.account,original,target.identity,target.device);
+      if(original){
+        target.context=recoveryContext(target.account,original,target.identity,target.device);
+        if(keep&&(target.context?.journal||pendingTrip(target.account,original)))
+          throw Error('WRITE_KEEP_SCOPE · 集合往返必须核对原操作回执');
+      }
       if(data&&!target.account.failed) {
         if(!resources.has(data)) {
           try {
@@ -458,6 +550,8 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
       try{msg=JSON.parse(line);}catch{return socket.destroy();}
       line='';
       if(state?.owner===socket){
+        if(keep&&(msg?.op==='trip'||msg?.op==='cleanup'||!permitted()))
+          return socket.end('disposition\n');
         if(msg?.op==='trip'){
           // Never return original identifiers, nor a journal from another
           // account or a different recovery claim.
@@ -470,6 +564,8 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
               // the socket close notification after an interrupted worker.
               state.trip=trip.result(false);
               socket.write(JSON.stringify(trip.context)+'\n');
+            }else if(trip&&msg.event==='canAdd'&&started){
+              socket.write(JSON.stringify(trip.canAdd())+'\n');
             }else if(trip&&typeof msg.event==='object'){
               if(msg.event?.kind==='intent'&&msg.event.phase==='business'&&loginDenied())
                 throw Error('ROUNDTRIP_LOGIN');
@@ -481,6 +577,9 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
               socket.write('recorded\n');
             }else throw Error('ROUNDTRIP_SCOPE');
           }catch(error){
+            // A late add is rejected before any intent is recorded. The
+            // owner still needs the connection for independent readback.
+            if(error.message==='ROUNDTRIP_BUDGET')return socket.write('ROUNDTRIP_BUDGET\n');
             socket.end((/^ROUNDTRIP_[A-Z]+$/.test(error.message)?error.message:'ROUNDTRIP_STORAGE')+'\n');
           }
           return;
@@ -509,6 +608,7 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
           return;
         }
         if(!started&&msg?.op==='begin'&&Date.now()<expiresAt){
+          if(keep&&((mode==='verify')!==(msg.readOnly===true)))return socket.end('disposition\n');
           if(loginDenied())return socket.end('ROUNDTRIP_LOGIN\n');
           if(msg.baseline!==undefined&&(original||typeof msg.baseline!=='string'||
               msg.baseline.length>baselineLimit||msg.baseline.includes('\0')||!msg.baseline.isWellFormed()))
@@ -532,10 +632,15 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
           socket.write('begin\n');
           return;
         }
-        state.failed=!started||msg?.outcome!=='verified';
+        // Keep and restore are distinct receipts. Neither can be upgraded from a
+        // failed work callback or an inconclusive observation by changing a label.
+        const retained=keep&&started&&msg?.outcome==='kept'&&msg.confirmed===true;
+        const incompatible=msg?.outcome==='kept'&&!retained||keep&&msg?.outcome==='verified';
+        state.failed=!started||(keep?!retained:msg?.outcome!=='verified');
         if(!state.failed){
           try{
-            sealRecovery(state,target.resource,original??runId,target.identity,runId);
+            sealRecovery(state,target.resource,original??runId,target.identity,runId,{keep:retained});
+            if(retained)state.retained=true;
             state.pendingRun=undefined;
           }catch{state.failed=true;return socket.destroy();}
         }
@@ -545,7 +650,7 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
           target.resource.owner=undefined;
           target.resource.failed=state.failed;
         }
-        socket.end('closed\n');
+        socket.end(incompatible?'disposition\n':retained?'closed-kept\n':'closed\n');
         return;
       }
       const login=sequence&&['login','returnLogin','loginVerified'].includes(msg?.op);
@@ -576,7 +681,10 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
       if(loginDenied())return respond('ROUNDTRIP_LOGIN');
       if(device.account?.failed||device.account?.owner||device.resource?.owner||device.resource?.failed)return respond('busy');
       // Never consume a grant or create a recovery marker on a probe.
-      if(msg.op==='preflight')return respond('available');
+      // Negotiate before prepare AND before granting writes. A previous kit
+      // would otherwise auto-restore a change the user explicitly wants to keep.
+      if((msg.supportsKeepCurrent===true)!==keep||keep&&!permitted())return respond('disposition');
+      if(msg.op==='preflight')return respond(keep?'available-keep-current':'available');
       if(writeScope.currentAccount) {
         if(!tag(msg.accountTag))return respond('identity');
         if(!accounts.has(msg.accountTag)) {
@@ -600,7 +708,7 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
       state.platform=msg.platform;
       if(target.resource)target.resource.owner=socket;
       socket.setTimeout(0);
-      socket.write('authorized\n');
+      socket.write(keep?'authorized-keep-current\n':'authorized\n');
     });
   });
   const dispose=()=>{
@@ -619,6 +727,7 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
   return {
     path,tripResult:()=>states.find(state=>state.trip)?.trip,pendingRun:()=>states.find(state=>state.pendingRun)?.pendingRun,
     loginRestored:()=>sequence?loginPhase==='restored':undefined,
+    retained:()=>states.filter(state=>state.retained).map(state=>state.platform),
     unavailable:selected.filter(platform=>accounts.get(accountTags[platform])?.error),
     failures:()=>selected.flatMap(platform=>{
       const state=assigned.get(platform)?.account??states.find(s=>s.platform===platform);

@@ -20,8 +20,8 @@ const isFunction=n=>['FunctionDeclaration','ArrowFunctionExpression','FunctionEx
 const literal=n=>n?.type==='StringLiteral'?n.value:n?.type==='TemplateLiteral'&&!n.expressions.length?n.quasis[0].value.cooked:undefined;
 const nameOf=n=>n?.type==='Identifier'?n.name:undefined;
 const loc=n=>n.loc.start.line;
-function syntax(code,file) {
-  return parse(code,{sourceType:'unambiguous',attachComment:true,plugins:['typescript',...(/x$/.test(file)?['jsx']:[])]});
+function syntax(code,file,tokens=false) {
+  return parse(code,{tokens,sourceType:'unambiguous',attachComment:true,plugins:['typescript',...(/x$/.test(file)?['jsx']:[])]});
 }
 
 function sources(tests) {
@@ -179,6 +179,15 @@ function declaration(path) {
     const host=parent.parentPath.node;
     const owner=nameOf(host.id);
     if(owner && nameOf(node.key))return {name:owner+'.'+node.key.name,statement:path,object:host.id};
+    // coverage.cjs stamps object methods even when the adapter is passed
+    // directly to a function. Do not make these methods exports of the
+    // receiver. uniqueName disambiguates repeated sites by source position.
+    if(path.isObjectMethod()&&!node.computed&&nameOf(node.key)&&
+       parent.listKey==='arguments'&&['CallExpression','OptionalCallExpression','NewExpression'].includes(host.type)){
+      const callee=host.callee;
+      const name=nameOf(callee)??(!callee.computed&&nameOf(callee.property));
+      return {name:(name||'call')+'.argument.'+node.key.name,statement:path,argument:true};
+    }
     // A factory can return an adapter literal with executable methods. Its
     // method positions are stamped by coverage.cjs just like a named object.
     // Keep each actual hit independent of merely calling the factory.
@@ -214,6 +223,42 @@ const fallbackValue=n=>n?.type==='NullLiteral'||n?.type==='BooleanLiteral'||
 function returnValue(body) {
   if(body?.type!=='BlockStatement')return body;
   if(body.body.length===1&&body.body[0].type==='ReturnStatement')return body.body[0].argument;
+}
+// Only flag an immediate repeat. A conditional branch, a fresh observation
+// or a changed target needs semantic review. Never echo the action payload.
+function repeatedAction(path,key,code) {
+  const call=path.node;
+  const receiver=nameOf(call.callee.object);
+  if(!receiver||!['back','tap','tapVerified','click','submit','post','patch','put','delete'].includes(key))return;
+  const same=(other,scope)=>{
+    if(other?.type==='AwaitExpression')other=other.argument;
+    if(other?.type!=='CallExpression'||other.callee.computed||nameOf(other.callee.object)!==receiver||
+       nameOf(other.callee.property)!==key||scope.getBinding(receiver)!==path.scope.getBinding(receiver))return false;
+    const [a]=call.arguments,[b]=other.arguments;
+    if(!a||!b)return !a&&!b;
+    if(nameOf(a))return nameOf(a)===nameOf(b)&&scope.getBinding(a.name)===path.scope.getBinding(a.name);
+    if(literal(a)!==undefined)return literal(a)===literal(b);
+    return a.type==='ObjectExpression'&&a.end-a.start<=1024&&code.slice(a.start,a.end)===code.slice(b.start,b.end);
+  };
+  const expression=node=>node?.type==='ReturnStatement'?node.argument:node?.expression;
+  const parent=path.parentPath;
+  if(parent.isMemberExpression()&&!parent.node.computed&&nameOf(parent.node.property)==='catch'&&
+     parent.parentPath.isCallExpression()&&parent.key==='callee'){
+    const handler=parent.parentPath.get('arguments.0');
+    if(isFunction(handler.node)){
+      const body=handler.node.body;
+      if(same(body.type==='BlockStatement'?expression(body.body[0]):body,handler.scope))return 'blind-retry';
+    }
+    return;
+  }
+  const statement=parent.isAwaitExpression()?parent.parentPath:parent;
+  if(!statement.inList||!statement.isExpressionStatement()&&!statement.isReturnStatement())return;
+  if(key==='back'&&same(expression(statement.getPrevSibling().node),statement.scope))return 'blind-back';
+  const block=statement.parentPath;
+  if(!block.isBlockStatement()||statement.key!==block.node.body.length-1||
+      block.key!=='block'||!block.parentPath.isTryStatement()||!block.parent.handler)return;
+  const handler=block.parentPath.get('handler.body');
+  if(same(expression(handler.node.body[0]),handler.scope))return 'blind-retry';
 }
 function assumption(path,key) {
   const [arg]=path.node.arguments;
@@ -266,13 +311,12 @@ function assumption(path,key) {
     (n?.type==='MemberExpression' && nameOf(n.object)===param &&
       ['name','title','text','label','value','id'].includes(nameOf(n.property))) ||
     (n?.type==='CallExpression' && n.arguments.length===1 && nameOf(n.arguments[0])===param);
-  const fixed=n=>{
-    if(typeof literal(n)==='string')return !!literal(n).trim();
-    if(!nameOf(n)||nameOf(n)===param||arg.body.type==='BlockStatement')return false;
-    const b=path.scope.getBinding(n.name);
-    return b?.constant&&b.kind==='const'&&b.path.node.id===b.identifier&&!!literal(b.path.node.init)?.trim();
-  };
-  const list=n=>n?.type==='ArrayExpression'&&n.elements.length>0&&n.elements.every(fixed);
+  // Resolve constants from the callback's lexical scope, including local
+  // aliases. Do not substitute an outer literal for a shadowing parameter.
+  const callback=path.get('arguments.0');
+  const fixed=(n,scope=callback)=>!!literal(localData(scope,n)?.node)?.trim();
+  const list=data=>data?.node.type==='ArrayExpression'&&data.node.elements.length>0&&data.node.elements.length<=128&&
+    data.node.elements.every(item=>fixed(item,data.path));
   const matches=(n,depth=0)=>{
     if(!n||depth>6)return false;
     if(n.type==='LogicalExpression')return matches(n.left,depth+1)||matches(n.right,depth+1);
@@ -280,13 +324,12 @@ function assumption(path,key) {
     // locator. Flag direct data comparisons and fixed sets of eligible rows.
     if(either(n,x=>nameOf(x)===param||
         (fromRow(x)&&['name','title','id'].includes(nameOf(x.property))),fixed))return true;
+    if(either(n,x=>fromRow(x)&&nameOf(x.property)==='id',
+      x=>localData(callback,x)?.node.type==='NumericLiteral'))return true;
     if(n.type!=='CallExpression'||nameOf(n.callee.property)!=='includes'||!fromRow(n.arguments[0]))return false;
-    const obj=n.callee.object;
-    if(list(obj))return true;
-    if(!nameOf(obj)||nameOf(obj)===param||arg.body.type==='BlockStatement')return false;
-    const binding=path.scope.getBinding(obj.name);
-    const init=binding?.constant&&binding.path.node.init;
-    return list(init)||(init?.type==='ConditionalExpression'&&list(init.consequent)&&list(init.alternate));
+    const source=localData(callback,n.callee.object);
+    return list(source)||(source?.node.type==='ConditionalExpression'&&
+      list(localData(source.path,source.node.consequent))&&list(localData(source.path,source.node.alternate)));
   };
   const body=arg.body.type==='BlockStatement'?arg.body.body.find(n=>n.type==='ReturnStatement')?.argument:arg.body;
   if(matches(body))return 'fixed-candidate';
@@ -362,14 +405,178 @@ function localData(path,node,depth=0) {
   if(binding?.constant&&binding.kind==='const'&&binding.path.node.id===binding.identifier)
     return localData(binding.path,binding.path.node.init,depth+1);
 }
-function dataField(data,key) {
+function dataProperty(data,key) {
   if(data?.node.type!=='ObjectExpression')return;
-  const {node,path}=data;
+  const {node}=data;
   for(let i=node.properties.length-1;i>=0;i--){
     const prop=node.properties[i];
     if(prop.computed||prop.type==='SpreadElement')return;
-    if((nameOf(prop.key)??literal(prop.key))===key)return localData(path,prop.value);
+    if((nameOf(prop.key)??literal(prop.key))===key)return prop;
   }
+}
+function dataField(data,key) {
+  const prop=dataProperty(data,key);
+  if(prop)return localData(data.path,prop.value);
+}
+// Intentionally narrow. A wait for eventual business state, a terminal
+// condition or an explicit read-only check is not a navigation request.
+function passiveEntry(path,owner) {
+  const name=owner?.name?.split('.').at(-1);
+  if(!name)return false;
+  const words=name.replace(/([a-z])([A-Z])/g,'$1 $2').split(/[ _-]/).map(x=>x.toLowerCase());
+  if(!words.some(word=>['entry','startup','launch','navigate','navigation'].includes(word))&&
+     !/(?:启动|入口|导航)/.test(name))return false;
+  const config=localData(path,path.node.arguments[1]);
+  if(dataField(config,'observeOnly')?.node.value===true)return false;
+  if(dataField(config,'intent')?.node.value==='entry'&&config.node.properties.some(p=>
+    !p.computed&&(nameOf(p.key)??literal(p.key))==='entry'&&
+    (p.type==='ObjectMethod'||['Identifier','ArrowFunctionExpression','FunctionExpression','MemberExpression'].includes(p.value?.type))))return false;
+  return !config?.node.properties?.some(p=>!p.computed&&(nameOf(p.key)??literal(p.key))==='stopWhen');
+}
+// Navigation should recognize a destination even if the current collection
+// is empty. Only inspect explicit entry predicates, never ordinary content
+// waits, and avoid treating counts of matched UI anchors as business data.
+function entryData(path,key) {
+  const args=path.node.arguments;
+  let fn;
+  if(key==='enterPage'){
+    const config=localData(path,args.at(-1)),arrived=dataProperty(config,'arrived');
+    fn=arrived?.type==='ObjectMethod'&&arrived.kind==='method'?arrived:localData(config?.path,arrived?.value)?.node;
+  }else{
+    if(key==='waitPage'&&literal(dataField(localData(path,args[1]),'intent')?.node)!=='entry')return;
+    fn=localData(path,args[0])?.node;
+  }
+  if(!isFunction(fn)&&fn?.type!=='ObjectMethod')return;
+  const lastWord=n=>(nameOf(n)??nameOf(n?.property)??nameOf(n?.callee)??'')
+    .split(/_|(?=[A-Z])/).at(-1).toLowerCase();
+  const collection=n=>['rows','items','cards','candidates','records','products','results'].includes(lastWord(n));
+  const count=n=>n?.type==='MemberExpression'&&!n.computed&&(
+    (['length','size'].includes(nameOf(n.property))&&collection(n.object))||
+    collection(n.property)||/^(?:row|item|card|candidate|record|product|result)Count$/.test(nameOf(n.property)));
+  const positive=(a,op,b)=>count(a)&&b?.type==='NumericLiteral'&&(
+    (op==='>'&&b.value>=0)||(['>=','===','=='].includes(op)&&b.value>0));
+  const mixed=(n,depth=0)=>{
+    if(!n||depth>8)return false;
+    if(n.type==='LogicalExpression'){
+      if(n.operator==='||'&&[n.left,n.right].some(side=>/empty/i.test(
+        nameOf(side)??nameOf(side.property)??nameOf(side.callee)??'')))return false;
+      return mixed(n.left,depth+1)||mixed(n.right,depth+1);
+    }
+    if(n.type==='BinaryExpression')return positive(n.left,n.operator,n.right)||
+      positive(n.right,({'<':'>','<=':'>=','===':'===','==':'=='})[n.operator],n.left);
+    return n.type==='CallExpression'&&nameOf(n.callee.property)==='some'&&collection(n.callee.object);
+  };
+  const body=fn.body;
+  return body.type==='BlockStatement'?body.body.some(s=>s.type==='ReturnStatement'&&mixed(s.argument)):mixed(body);
+}
+
+// A swallowed failure inside a retry loop can renew the full timeout on
+// every attempt. This is a review hint, not proof that no progress occurred.
+function retryWait(path) {
+  const config=localData(path,path.node.arguments[1]);
+  if(config?.node.type!=='ObjectExpression')return false;
+  const timeout=dataProperty(config,'timeoutMs')?.value;
+  if(!timeout||!['Identifier','NumericLiteral'].includes(timeout.type))return false;
+  if(nameOf(timeout)&&/remaining|left|budget/i.test(timeout.name))return false;
+  if(!path.parentPath.isAwaitExpression())return false;
+  const statement=path.parentPath.parentPath;
+  const block=statement.parentPath;
+  if(!block?.isBlockStatement()||block.key!=='block'||!block.parentPath.isTryStatement())return false;
+  const attempt=block.parentPath,handler=attempt.node.handler;
+  const exit=s=>['ThrowStatement','ReturnStatement','BreakStatement'].includes(s.type);
+  if(!handler||handler.body.body.some(exit)||attempt.node.finalizer?.body.some(exit))return false;
+  const body=attempt.parentPath;
+  if(!body.isBlockStatement()||body.key!=='body'||body.node.body.slice(attempt.key+1).some(exit))return false;
+  const loop=body.parentPath;
+  return loop.isForStatement()||loop.isWhileStatement()||loop.isDoWhileStatement();
+}
+// A title alone can also be a back button, an ancestor or a row. Only
+// inspect a whole-page boolean guard, never the contents of an assertion.
+function pageLabelVeto(path){
+  const {node,parent}=path;
+  const rejecting=node.operator==='||'&&parent.type==='IfStatement'&&parent.test===node;
+  if(rejecting){
+    const body=parent.consequent;
+    const ret=body.type==='BlockStatement'?body.body[0]:body;
+    if(ret?.type!=='ReturnStatement'||ret.argument?.value!==false)return;
+  }else if(node.operator!=='&&'||!(parent.type==='ReturnStatement'||parent.type==='ArrowFunctionExpression'))return;
+  const viewport=new Set(),labels=[],stack=[node];
+  for(let i=0;stack.length&&i<128;i++){
+    const part=stack.pop();
+    if(part.type==='LogicalExpression'&&part.operator===node.operator){
+      stack.push(part.right,part.left);
+      continue;
+    }
+    const negative=part.type==='UnaryExpression'&&part.operator==='!';
+    const expr=negative?part.argument:part;
+    if(expr.type!=='CallExpression')continue;
+    const name=nameOf(expr.callee),[tree,word]=expr.arguments,id=nameOf(tree);
+    if(!id)continue;
+    if(negative===rejecting&&name==='canInspectViewport')viewport.add(id);
+    if(negative!==rejecting&&['has','hasText','containsText'].includes(name)&&
+        expr.arguments.length===2&&literal(word)?.trim())labels.push([id,loc(expr)]);
+  }
+  return new Set(labels.filter(([id])=>viewport.has(id)).map(([,line])=>line));
+}
+
+// A minute is a review threshold only. A hidden target may need scrolling
+// or an earlier branch, but a slow business result can need the full wait.
+function longWait(path) {
+  const config=localData(path,path.node.arguments[1]);
+  if(config?.node.type!=='ObjectExpression'||path.node.arguments.length!==2)return false;
+  const timeout=dataField(config,'timeoutMs')?.node;
+  if(timeout?.type!=='NumericLiteral'||timeout.value<60_000)return false;
+  // Unknown options may include a route or terminal check. Do not execute
+  // spreads, computed properties or getters to decide which options apply.
+  return config.node.properties.every(p=>p.type==='ObjectProperty'&&!p.computed&&
+    ['timeoutMs','stableMs','intervalMs','observeOnly'].includes(nameOf(p.key)??literal(p.key)));
+}
+// The wait result is discarded, then a second page is used immediately.
+// A deliberately independent read still takes precedence over this hint.
+function repeatRead(path){
+  const receiver=nameOf(path.node.callee.object);
+  if(!receiver||!path.node.arguments.length||!path.parentPath.isAwaitExpression())return false;
+  const statement=path.parentPath.parentPath;
+  if(!statement.isExpressionStatement()||!statement.inList)return false;
+  const next=statement.getNextSibling();
+  const value=next.isVariableDeclaration()&&next.node.declarations.length===1?
+    next.node.declarations[0].init:next.isReturnStatement()?next.node.argument:undefined;
+  const read=value?.type==='AwaitExpression'&&value.argument;
+  return read?.type==='CallExpression'&&!read.arguments.length&&read.callee.type==='MemberExpression'&&
+    !read.callee.computed&&nameOf(read.callee.property)==='page'&&nameOf(read.callee.object)===receiver&&
+    path.scope.getBinding(receiver)?.constant===true&&next.scope.getBinding(receiver)===path.scope.getBinding(receiver);
+}
+// A complete adapter literal can suggest reviewing the second trip to a
+// detail page. It cannot prove that owns() is safe before openFromList().
+const tripMethods=['read','candidates','locate','act','openFromList','owns'];
+function repeatDetail(path) {
+  const {properties}=path.node;
+  if(properties.length<tripMethods.length)return false;
+  const methods=new Map();
+  for(const prop of properties){
+    const key=nameOf(prop.key)??literal(prop.key);
+    if(prop.computed||!key||key==='locateOpened'||key==='__proto__'||methods.has(key))return false;
+    methods.set(key,prop);
+  }
+  if(!methods.has('openFromList'))return false;
+  // Exclude fragments passed to a builder or extended after declaration.
+  const direct=p=>p.parentPath.isReturnStatement()||p.parentPath.isArrowFunctionExpression()&&p.key==='body'||
+    p.parentPath.isArrayExpression();
+  while(['TSAsExpression','TSSatisfiesExpression','TSTypeAssertion'].includes(path.parent.type))path=path.parentPath;
+  if(!direct(path)){
+    if(!path.parentPath.isVariableDeclarator()||!nameOf(path.parent.id))return false;
+    const binding=path.scope.getBinding(path.parent.id.name);
+    if(binding?.kind!=='const'||!binding.constant||!binding.referencePaths.every(direct))return false;
+  }
+  return tripMethods.every(key=>{
+    const prop=methods.get(key);
+    if(!prop||prop.generator)return false;
+    if(prop.type==='ObjectMethod')return prop.kind==='method';
+    const fn=localData(path,prop.value)?.node;
+    if(fn)return isFunction(fn)&&!fn.generator;
+    const binding=nameOf(prop.value)&&path.scope.getBinding(prop.value.name);
+    return binding?.constant&&binding.path.isFunctionDeclaration()&&!binding.path.node.generator;
+  });
 }
 function roundTripChecks(target,path,guard) {
   const plan=localData(path,path.node.arguments[0]);
@@ -387,10 +594,54 @@ function recordGuard(map,key,guard) {
   else if(guard.arm&&map.get(key)?.arm===-guard.arm)map.set(key,undefined);
 }
 
-function analyze(mod,files,review) {
+// Exact helper review only. Compare token sequences (not formatting or
+// comments). Keep member names, normalize simple parameter names, and widen
+// longer candidates to include literal edits. Never emit the tokens or use
+// a similarity hint to approve extraction, a replacement or a verification.
+function shape(tokens,fn) {
+  const body=fn.body;
+  if(!body||body.end-body.start>32768)return;
+  let lo=0,hi=tokens.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>>1;
+    if(tokens[mid].start<body.start)lo=mid+1;
+    else hi=mid;
+  }
+  const names=new Map(fn.params.map((param,i)=>[nameOf(param),i]));
+  const parts=[];
+  for(let i=lo;i<tokens.length&&tokens[i].start<body.end;i++){
+    const {type,value}=tokens[i],kind=type.label;
+    if(!kind)continue;
+    if(kind==='name'&&names.has(value)&&!['.','?.'].includes(tokens[i-1]?.type.label))
+      parts.push(['param',names.get(value)]);
+    else parts.push([kind,value]);
+  }
+  if(parts.length<3||!parts.some(([k])=>k==='name'||k==='param'))return;
+  const exact=hash(JSON.stringify([fn.params.length,parts]));
+  const similar=parts.length>=6&&hash(JSON.stringify([fn.params.length,
+    parts.map(([k,v])=>['string','num','template'].includes(k)?[k]:[k,v])]));
+  return {exact,similar};
+}
+
+// This is syntactic use only. A value expression may still feed an unrelated
+// check, and a bare awaited command may intentionally be used for its effect.
+function usageOf(path,member){
+  const ref=member?path.parentPath:path;
+  if(!ref.parentPath.isCallExpression()||ref.key!=='callee')return 'reference';
+  let call=ref.parentPath;
+  while(call.parentPath.isAwaitExpression()||call.parentPath.isTSAsExpression()||
+    call.parentPath.isTSNonNullExpression())call=call.parentPath;
+  const parent=call.parentPath;
+  if(parent.isExpressionStatement()||parent.isUnaryExpression({operator:'void'}))return 'discarded';
+  const id=parent.isVariableDeclarator()&&parent.node.id;
+  if(nameOf(id)&&parent.scope.getBinding(id.name)?.referenced===false)return 'discarded';
+  return 'value';
+}
+
+function analyze(mod,files,review,detail) {
   const {code,file}=mod, funcs=[], cases=[], references=[], owners=new Map(), nodes=new Map();
   const plans=new Map();
-  const ast=syntax(code,file);
+  const ast=syntax(code,file,detail);
   const addSource=value=>{
     const dep=resolveFile(files,file,value);
     if(dep)mod.deps.add(dep);
@@ -422,7 +673,9 @@ function analyze(mod,files,review) {
     ImportDeclaration(path){
       const node=path.node, dep=addSource(node.source.value);
       if(!dep)return;
-      for(const s of node.specifiers)mod.imports.set(s.local,{dep,name:s.imported?.name??(s.type==='ImportDefaultSpecifier'?'default':'*')});
+      for(const s of node.specifiers)mod.imports.set(s.local,{dep,name:s.imported?.name??(s.type==='ImportDefaultSpecifier'?'default':'*'),
+        ...(detail&&node.importKind!=='type'&&s.importKind!=='type'&&{
+          unused:path.scope.getBinding(s.local.name)?.referenced===false})});
     },
     ExportNamedDeclaration(path){
       const n=path.node, dep=addSource(n.source?.value);
@@ -435,18 +688,23 @@ function analyze(mod,files,review) {
     },
     // A module-level plan is a container for callbacks, never a callable
     // helper. Track references without evaluating or exporting its values.
-    'MemberExpression|OptionalMemberExpression'({node:n,parent,parentPath}){
+    'MemberExpression|OptionalMemberExpression'(path){
+      const {node:n,parent,parentPath}=path;
       if(review&&!n.computed&&nameOf(n.property)==='partial'&&nameOf(n.object?.property)==='visibility'&&
          (parent.type==='UnaryExpression'&&parent.operator==='!'&&parentPath.parent?.operator!=='!'||
           parent.type==='IfStatement'&&parent.test===n||
           parent.type==='LogicalExpression'&&parent.operator==='||'))
-        review(mod,loc(n),'viewport-filter');
+        review(mod,loc(n),'viewport-filter',owner(path));
       if(n.type!=='MemberExpression')return;
       if(review&&n.computed&&n.property.type==='NumericLiteral'&&n.property.value===0&&positional(n))
-        review(mod,loc(n),'fixed-position');
+        review(mod,loc(n),'fixed-position',owner(path));
     },
-    CatchClause({node:n}){
-      if(review&&fallbackValue(returnValue(n.body)))review(mod,loc(n),'error-as-state');
+    ObjectExpression(path){
+      if(review&&repeatDetail(path))review(mod,loc(path.node),'repeat-detail',owner(path));
+    },
+    CatchClause(path){
+      const n=path.node;
+      if(review&&fallbackValue(returnValue(n.body)))review(mod,loc(n),'error-as-state',owner(path));
     },
     VariableDeclarator(path){
       const {id,init}=path.node;
@@ -462,16 +720,36 @@ function analyze(mod,files,review) {
       plans.set(id,plan);
       owners.set(init,plan);
     },
+    OptionalCallExpression(path){
+      if(review)(owner(path)??mod).dynamicCall=true;
+    },
+    LogicalExpression(path){
+      if(review)for(const line of pageLabelVeto(path)??[])
+        review(mod,line,'page-label-veto',owner(path));
+    },
     CallExpression(path){
       const n=path.node,c=n.callee, key=nameOf(c.property)??nameOf(c);
+      if(review&&!c.computed&&['enterPage','ensurePage','waitPage'].includes(key)&&entryData(path,key))
+        review(mod,loc(n),'entry-data',owner(path));
+      if(review&&!c.computed&&['waitPage','waitUntil','ensurePage'].includes(key)){
+        const retry=retryWait(path);
+        if(retry)review(mod,loc(n),'retry-wait',owner(path));
+        if(c.type==='MemberExpression'){
+          if(key==='waitPage'&&passiveEntry(path,owner(path)))review(mod,loc(n),'entry-wait',owner(path));
+          else if(!retry&&longWait(path))review(mod,loc(n),'long-wait',owner(path));
+        }
+      }
       if(review&&nameOf(c)==='openDevice'&&field(n.arguments[0],'relaunch')?.value===true)
-        review(mod,loc(n),'app-restart');
+        review(mod,loc(n),'app-restart',owner(path));
       if(review&&nameOf(c)==='setTimeout'&&n.arguments[1]?.type==='NumericLiteral'&&
           path.parentPath.isArrowFunctionExpression()&&path.parentPath.parentPath.isNewExpression()&&
-          nameOf(path.parentPath.parent.callee)==='Promise')review(mod,loc(n),'fixed-delay');
+          nameOf(path.parentPath.parent.callee)==='Promise')review(mod,loc(n),'fixed-delay',owner(path));
       if(review&&c.type==='MemberExpression'&&!c.computed) {
+        if((key==='waitUntil'||key==='waitPage')&&repeatRead(path))review(mod,loc(n),'repeat-read',owner(path));
+        const repeat=repeatedAction(path,key,code);
+        if(repeat)review(mod,loc(n),repeat,owner(path));
         const kind=assumption(path,key);
-        if(kind)review(mod,loc(n),kind);
+        if(kind)review(mod,loc(n),kind,owner(path));
       }
       if(c.type==='Import'){
         mod.openInputs=true;
@@ -492,7 +770,10 @@ function analyze(mod,files,review) {
                 binding.parent.source.value==='@dolina/testlab'&&safeName(id)&&/^[A-Za-z][\w-]{0,63}$/.test(id))
               item.debugId=id;
           }
-          if(review&&!item.debug&&spec.test(file))item.tags=new Set(testTags(path,n.arguments[0]));
+          if(review&&!item.debug&&spec.test(file)){
+            item.tags=new Set(testTags(path,n.arguments[0]));
+            if(item.tags.size!==1&&!title)item.dynamicCall=true;
+          }
           item.stepTitles=fixedStepTitles(fn);
           cases.push(item);
           owners.set(fn,item);
@@ -500,6 +781,8 @@ function analyze(mod,files,review) {
       }
       const target=owner(path);
       if(!target)return;
+      if(review&&(c.computed||c.type==='CallExpression'||c.type==='Import'||
+         (nameOf(c)&&path.scope.getBinding(c.name)?.kind==='param')))target.dynamicCall=true;
       if(review&&!c.computed&&nameOf(c.object)==='lab'&&['check','checkGroup','roundTrip'].includes(key)){
         const first=n.arguments[0],guard=branchOf(path,owners),prior=target.duplicateLine;
         if(key==='roundTrip')roundTripChecks(target,path,guard);
@@ -507,9 +790,10 @@ function analyze(mod,files,review) {
           if(check?.type!=='ObjectExpression'||check.properties.some(p=>p.computed||p.type==='SpreadElement'))continue;
           recordCheck(target,path,field(check,'label'),guard);
         }
-        if(!prior&&target.duplicateLine)review(mod,target.duplicateLine,'duplicate-check');
+        if(!prior&&target.duplicateLine)review(mod,target.duplicateLine,'duplicate-check',target);
       }
-      if(['step','test','tap','check','checkGroup','precondition','ensure','withTestData','roundTrip','withRestore'].includes(key)) {
+      // Tap arguments are locators, not author-supplied purpose labels.
+      if(['step','test','check','checkGroup','precondition','ensure','withTestData','roundTrip','withRestore'].includes(key)) {
         const first=n.arguments[0];
         const labels=[labelText(first)||labelText(field(first,'label'))];
         if(key==='checkGroup')for(const item of first?.elements??[])labels.push(labelText(field(item,'label')));
@@ -522,12 +806,18 @@ function analyze(mod,files,review) {
         }
       }
     },
+    ReturnStatement(path){
+      if(!path.node.argument)return;
+      const entry=owners.get(path.getFunctionParent()?.node);
+      if(entry?.output==='none')entry.output='expression';
+    },
     Function:{
       enter(path){
         const decl=declaration(path);
         if(!safeName(decl?.name))return;
         const n=path.node, stmt=decl.statement, parent=stmt.parentPath;
         const entry={file,name:decl.name,line:loc(n),col:n.loc.start.column,params:params(n),calls:new Set(),
+          async:n.async===true,output:n.generator?'generator':n.body?.type==='BlockStatement'?'none':'expression',
           object:decl.object,...tags(stmt),captures:new Set(),start:stmt.node.start,end:stmt.node.end,
           global:parent.isProgram()||parent.isExportDeclaration(),
           movable:parent.isProgram()&&ast.program.sourceType==='module'&&
@@ -535,8 +825,12 @@ function analyze(mod,files,review) {
               stmt.node.declarations.length===1&&!decl.binding.typeAnnotation)&&
             path.scope.getBinding(decl.name)?.constant===true&&
             !n.generator&&!n.declare&&!!n.body&&spec.test(file)&&file.endsWith('.ts')};
+        if(detail)entry.shape=shape(ast.tokens,n);
         if(decl.binding)nodes.set(decl.binding,entry);
         if(decl.object)plans.get(decl.object)?.calls.add(entry);
+        // Preserve static dependencies of the enclosing call for impact
+        // review. Only the Playwright worker can record an actual method hit.
+        if(decl.argument)owner(parent)?.calls?.add(entry);
         owners.set(n,entry);
         funcs.push(entry);
         stack.push({entry,node:n});
@@ -556,13 +850,13 @@ function analyze(mod,files,review) {
       if(!target||!bind)return;
       const member=path.parentPath.isMemberExpression()&&!path.parent.computed&&path.parent.object===n?nameOf(path.parent.property):undefined;
       references.push({target,identifier:memberOf(path,member)??bind.identifier,member,at:loc(n),
-        guard:review&&path.key==='callee'?branchOf(path,owners):undefined});
+        usage:detail&&usageOf(path,member),guard:review&&path.key==='callee'?branchOf(path,owners):undefined});
     },
     ThisExpression(path){
       for(const {entry} of stack)entry.movable=false;
       const member=path.parentPath.isMemberExpression()&&!path.parent.computed?nameOf(path.parent.property):undefined;
       const identifier=memberOf(path,member),target=owner(path);
-      if(identifier&&target)references.push({target,identifier,member,at:loc(path.node)});
+      if(identifier&&target)references.push({target,identifier,member,at:loc(path.node),usage:detail&&usageOf(path,member)});
     },
     'Super|MetaProperty|TSTypeReference|AssignmentExpression|UpdateExpression|JSXElement'(path){
       for(const {entry} of stack)entry.movable=false;
@@ -595,7 +889,7 @@ function resolveExport(files,file,key,member,seen=new Set()) {
 
 function connect(files) {
   const usages=[];
-  for(const mod of files.values())for(const {target,identifier,member,at,guard} of mod.references) {
+  for(const mod of files.values())for(const {target,identifier,member,at,guard,usage} of mod.references) {
     const link=mod.imports.get(identifier);
     const row=mod.nodes.get(identifier)??(member?mod.funcs.find(f=>f.object===identifier&&f.name===identifier.name+'.'+member):mod.plans.get(identifier))??
       (link&&resolveExport(files,link.dep,link.name==='*'?member:link.name,link.name==='*'?undefined:member));
@@ -609,6 +903,11 @@ function connect(files) {
       const guards=target.callGuards??=new Map();
       if(!target.calls.has(row)||guards.has(row))recordGuard(guards,row,guard);
     }
+    if(usage){
+      const uses=target.uses??=new Map();
+      if(!uses.has(row))uses.set(row,new Set());
+      uses.get(row).add(usage);
+    }
     target.calls.add(row);
     (row.callers??=new Set()).add(target.file+':'+at);
   }
@@ -620,6 +919,7 @@ function connect(files) {
     else target.title=[target.title,...plan.words].join(' ').slice(0,1024);
     const pending=new Set([plan]);
     for(const current of pending) {
+      (target.plans??=new Set()).add(current);
       for(const child of current.nested??[])pending.add(child);
       for(const callback of current.calls) {
         target.calls.add(callback);
@@ -641,10 +941,10 @@ function connect(files) {
 
 // Match the file and source position stamped by the Playwright transformer.
 // The dependency digest invalidates transitive callers after a helper edit.
-export function indexSuite(root,review) {
+export function indexSuite(root,review,detail=false) {
   const result=sources(root), {files,skipped}=result;
   for(const [key,mod] of files) {
-    try {analyze(mod,files,review);}
+    try {analyze(mod,files,review,detail);}
     catch {files.delete(key);skipped.push(key);}
   }
   connect(files);
@@ -683,12 +983,13 @@ function score(query,source) {
   const words=terms(source);
   return [...query].filter(w=>words.has(w)).length;
 }
-function history(service,options,root) {
+function history(service,options,root,detail) {
   const byKey=new Map();
   if(!service.db)return byKey;
   // Local events follow the existing project, team and retention boundaries.
   const runs=service.db.prepare("SELECT id,state,params,ended FROM runs WHERE state IN ('passed','failed','error') AND json_extract(params,'$.repair') IS NULL AND json_extract(params,'$.team.scope') IS ? AND rowid>? ORDER BY rowid DESC LIMIT 60").all(service.team?.scope??null,options.after??0);
-  const select=service.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end' ORDER BY seq");
+  const kinds=detail?"('case.begin','case.end')":"('case.end')";
+  const select=service.db.prepare(`SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind') IN ${kinds} ORDER BY seq`);
   const lost=service.db.prepare("SELECT 1 FROM events WHERE run=? AND json_extract(body,'$.kind')='retention.summary' LIMIT 1");
   const begin=service.db.prepare(`SELECT json_extract(body,'$.inputDigest') AS digest,
     json_extract(body,'$.sharedDigest') AS shared, json_extract(body,'$.inputRoot') AS root FROM events
@@ -717,8 +1018,13 @@ function history(service,options,root) {
     // An archived run may contain a newer counterexample. Do not resurrect
     // older local proofs when the corresponding observations are gone.
     if(localHistoryComplete&&lost.get(run.id))localHistoryComplete=false;
+    const locations=detail&&localHistoryComplete&&start?.root===inputRoot?new Map():undefined;
     for(const {body} of select.iterate(run.id)) {
       const e=JSON.parse(body);
+      if(e.kind==='case.begin'){
+        locations?.set(e.caseId,e);
+        continue;
+      }
       if(!Array.isArray(e.helpers)||options.platform&&e.project!==options.platform)continue;
       const source=p.source?.platforms?.[e.project]??p.source;
       const revision=source?.commit??source?.revision;
@@ -751,6 +1057,8 @@ function history(service,options,root) {
           }
           continue;
         }
+        if(locations&&key===detail.key&&digest===detail.signature&&e.code?.state==='matched')
+          detail.observe(locations.get(e.caseId),e,run.id);
         const contested=counterexamples.has(token);
         const proof={digest,app,revision,platform:e.project,environment:p.environment,runId:run.id,caseId:e.caseId,
           state:contested?'recheck':state};
@@ -807,6 +1115,7 @@ function summarize(index,history,row,detail) {
     if(['ios','android','api','mobile','web'].includes(part))hints.add(part);
   const usage=row.words.filter(w=>safeName(w)&&/^[\p{L}\p{M} ·_-]{2,40}$/u.test(w));
   return {helper:row.id,line:row.line,params:row.params.slice(0,16),exportAs:row.exportAs,
+    async:row.async,output:row.output,reviewKinds:[...(row.reviewKinds??[])],
     use:row.exportAs?'import':row.global?'local':'closure',purpose:[...new Set(usage)].slice(0,3),
     platformHints:[...hints],evidence,unverified:!evidence.length,
     captures:[...row.captures].filter(safeName).slice(0,limit),
@@ -818,30 +1127,38 @@ function summarize(index,history,row,detail) {
 
 // A label found in a branch is not execution evidence. Report only the number
 // we cannot pair locally. Dynamic labels and imported helpers need review.
-function checkContracts(index,hints) {
+function contractSource(index) {
   const file='testlab.flows.json',path=join(index.root,file);
   let flows;
   try {
     const stat=lstatSync(path,{throwIfNoEntry:false});
-    if(!stat)return false;
-    if(!stat.isFile()||stat.size>256*1024||stat.nlink!==1||realpathSync(path)!==path)return true;
+    if(!stat)return {flows:[],tagged:new Map()};
+    if(!stat.isFile()||stat.size>256*1024||stat.nlink!==1||realpathSync(path)!==path)return;
     flows=JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''));
-  }catch{return true;}
-  if(!Array.isArray(flows)||flows.length>128)return true;
+  }catch{return;}
+  if(!Array.isArray(flows)||flows.length>128)return;
   const tagged=new Map();
   for(const mod of index.files.values())for(const item of mod.cases)
     for(const tag of item.tags??[])tagged.set(tag,tagged.has(tag)?null:item);
+  return {flows,tagged};
+}
+const contractTag=flow=>typeof flow?.grep==='string'&&/^(@[\w.-]+)\$$/.exec(flow.grep)?.[1];
+function checkContracts(source,report,platform,selected) {
+  if(!source)return true;
+  const {flows,tagged}=source;
   let incomplete=false;
   for(const [i,flow] of flows.entries()){
+    if(selected!==undefined&&i+1!==selected)continue;
+    if(platform&&Array.isArray(flow?.projects)&&!flow.projects.includes(platform))continue;
     if(!flow?.requiredChecks&&!flow?.requiredChecksByProject)continue;
-    const groups=[flow.requiredChecks??[],...Object.values(flow.requiredChecksByProject??{})];
+    const groups=[flow.requiredChecks??[],...(platform?[flow.requiredChecksByProject?.[platform]??[]]:
+      Object.values(flow.requiredChecksByProject??{}))];
     if(groups.length>17||groups.some(g=>!Array.isArray(g)||g.length>64||g.some(v=>typeof v!=='string'))){
       incomplete=true;
       continue;
     }
     const needed=new Set(groups.flat());
-    const tag=typeof flow.grep==='string'&&/^(@[\w.-]+)\$$/.exec(flow.grep)?.[1];
-    const item=tagged.get(tag);
+    const item=tagged.get(contractTag(flow));
     const conditional=new Map();
     if(item){
       // A local helper used on just one path does not close the contract.
@@ -863,28 +1180,241 @@ function checkContracts(index,hints) {
       }
     }
     if(!needed.size)continue;
-    const source=item?.file??file;
-    if(!hints.has(source))hints.set(source,[]);
-    const rows=hints.get(source);
-    if(conditional.size)rows.unshift({kind:'branch-check',file:source,line:Math.min(...conditional.values()),
+    const file=item?.file??'testlab.flows.json';
+    if(conditional.size)report(item,{kind:'branch-check',file,line:Math.min(...conditional.values()),
       flow:i+1,conditional:conditional.size});
     const unconfirmed=needed.size-conditional.size;
-    if(unconfirmed)rows.unshift({kind:'check-contract',file:source,line:item?.line??1,flow:i+1,unconfirmed});
-    if(rows.length>13)rows.length=13;
+    if(unconfirmed)report(item,{kind:'check-contract',file,line:item?.line??1,flow:i+1,unconfirmed});
   }
   return incomplete;
 }
 
-export function lookup(service,options={}) {
-  const {query='',helper,offset=0}=options;
-  for(const field of ['environment','app','revision','platform']){
-    const v=options[field];
-    if(v!==undefined&&(typeof v!=='string'||!v.trim()||v.length>240))throw Error('无效的代码检索条件');
+const probes={
+  'fixed-candidate':'candidate','fixed-position':'candidate','empty-list':'membership','count-only':'membership',
+  'error-as-state':'read-failure','node-absence':'hidden-node','viewport-filter':'clipped-list',
+  'fixed-delay':'late-ready','app-restart':'warm-start','entry-wait':'alternate-entry','self-check':'wrong-result',
+  'duplicate-check':'check-cardinality','check-contract':'missing-check','branch-check':'alternate-path',
+  'blind-retry':'lost-receipt','blind-back':'alternate-entry',
+  'entry-data':'alternate-entry','page-label-veto':'alternate-entry','retry-wait':'late-ready','long-wait':'clipped-list',
+  'repeat-detail':'wrong-result','repeat-read':'late-ready'
+};
+
+// A target selects an existing index entry. Never turn a client string into
+// a filesystem lookup, a grep expression, or fallback to a broader scan.
+export function qualityScope(q){
+  const valid=q&&typeof q==='object'&&!Array.isArray(q)&&
+    Object.keys(q).every(k=>['flowId','helper','scope','platform'].includes(k))&&
+    ['flowId','helper','scope'].filter(k=>Object.hasOwn(q,k)).length===1&&
+    (q.platform===undefined||typeof q.platform==='string'&&/^[\w.-]{1,64}$/.test(q.platform));
+  if(valid){
+    if(q.scope==='suite')return 'suite';
+    if(typeof q.flowId==='string'&&/^[a-zA-Z][\w.-]{0,63}$/.test(q.flowId)&&!q.flowId.includes('..'))return 'flow';
+    if(typeof q.helper==='string'&&q.helper.length<=360&&
+      /^(?:[\p{L}\p{M}\p{N}_ -][\p{L}\p{M}\p{N}_. -]*\/)*[\p{L}\p{M}\p{N}_ -][\p{L}\p{M}\p{N}_. -]*#[\p{L}$_][\p{L}\p{M}\p{N}$_.]*(?:@\d+\.\d+)?$/u.test(q.helper))return 'helper';
   }
-  if(typeof query!=='string'||query.length>240||helper!==undefined&&(typeof helper!=='string'||helper.length>360)||
-    !Number.isSafeInteger(offset)||offset<0)throw Error('无效的代码检索条件');
-  const hints=new Map();
-  const index=indexSuite(service.tests,({file},line,kind)=>{
+  throw Error('QUALITY_SCOPE · 请选择一个已保存的流程、已索引的方法或明确的全套件范围');
+}
+
+function reachableRows(roots){
+  const rows=new Set(roots);
+  for(const row of rows){
+    for(const dep of row.calls)rows.add(dep);
+    for(const plan of row.plans??[])rows.add(plan);
+  }
+  return rows;
+}
+
+// Compare independent entries in this manifest only. Neither title similarity
+// nor a shared device helper establishes the same business requirement.
+// Keep all text local. Only expose bounded identifiers, locations and hints.
+function peerReview(contracts,number,reachable,findings,budget){
+  const {flows,tagged}=contracts,source=flows[number-1];
+  const describe=flow=>{
+    const [platform]=Array.isArray(flow?.projects)?flow.projects:[];
+    const entry=tagged.get(contractTag(flow));
+    if(!safeName(platform)||!/^[\w.-]{1,64}$/.test(platform)||flow.projects.length!==1||
+      !entry||entry.debug||!safeName(entry.file)||!safeName(flow.id)||
+      !/^[a-zA-Z][\w.-]{0,63}$/.test(flow.id)||flow.id.includes('..')||
+      flows.some(other=>other!==flow&&other?.id===flow.id))return;
+    const groups=[flow.requiredChecks??[],flow.requiredChecksByProject?.[platform]??[]];
+    if(groups.some(g=>!Array.isArray(g)||g.length>64||g.some(v=>typeof v!=='string'||v.length>256)))return;
+    const checks=new Set(groups.flat().map(s=>s.trim()).filter(Boolean));
+    const words=text=>new Set([...terms(text)].filter(w=>w.length>=2&&!/^\d+$/.test(w)&&
+      !['ios','android','iphone','ipad',platform.toLowerCase()].includes(w)));
+    const title=typeof flow.title==='string'?flow.title.slice(0,256):'';
+    return {entry,platform,checks,title:words(title),labels:words([...checks].join(' '))};
+  };
+  const target=describe(source);
+  if(!target)return;
+  const helpers=rows=>[...rows].filter(r=>r.exportAs&&r.id?.length<=160&&
+    !unsafe.test(r.id)&&Buffer.byteLength(r.id)<=180);
+  const intersection=(a,b)=>[...a].filter(x=>b.has(x)).length;
+  const matches=[];
+  for(const flow of flows){
+    const peer=describe(flow);
+    if(!peer||peer.platform.toLowerCase()===target.platform.toLowerCase()||peer.entry===target.entry)continue;
+    const common=intersection(target.checks,peer.checks);
+    const same=common>0&&common===target.checks.size&&common===peer.checks.size;
+    // Scattered fragments from otherwise unrelated operations (for example
+    // a common list name and a generic equality check) are weak evidence.
+    const related=intersection(target.labels,peer.labels)>=Math.max(4,
+      Math.max(target.labels.size,peer.labels.size)/4);
+    const titleWords=intersection(target.title,peer.title),title=titleWords>=2;
+    // An empty baseline, a guest entry, and other starting conditions may
+    // differ. Compare declared outcomes, not identical preconditions.
+    if(!common&&(!title||(!related&&target.checks.size&&peer.checks.size)))continue;
+    const rows=reachableRows([peer.entry]),exports=helpers(rows);
+    const shared=exports.filter(r=>reachable.has(r));
+    if(!same&&!(common&&title)&&!shared.length)continue;
+    const signals=[];
+    if(same)signals.push('checks');
+    else if(common)signals.push('partial-checks');
+    else if(related)signals.push('check-terms');
+    if(title)signals.push('title');
+    if(shared.length)signals.push('helpers');
+    const weight=(same?8:common?4:0)+(title?2:0)+(shared.length?1:0)+Math.min(titleWords,32)/64;
+    matches.push({flowId:flow.id,peer,signals,weight});
+  }
+  matches.sort((a,b)=>b.weight-a.weight);
+  // Compare the source hints before truncation. Contract coverage depends
+  // on the specific platform and must be inspected on each side separately.
+  const kinds=rows=>new Set(findings.filter(f=>!f.flow&&rows.has(f.owner)).map(f=>f.kind));
+  const targetKinds=kinds(reachable),candidates=[];
+  let truncated=false;
+  const take=(rows,n)=>{
+    if(rows.length>n)truncated=true;
+    return rows.slice(0,n);
+  };
+  for(const {flowId,peer,signals} of take(matches,3)){
+    const {platform,entry:{file,line}}=peer;
+    const rows=reachableRows([peer.entry]),exports=helpers(rows),peerKinds=kinds(rows);
+    const ids=shared=>take(exports.filter(r=>reachable.has(r)===shared),3).map(r=>r.id);
+    const diff=(a,b)=>take([...a].filter(x=>!b.has(x)).sort(),6);
+    const candidate={flowId,platform,file,line,signals,sharedHelpers:ids(true),peerHelpers:ids(false),
+      targetOnlyKinds:diff(targetKinds,peerKinds),peerOnlyKinds:diff(peerKinds,targetKinds)};
+    if((budget-=Buffer.byteLength(JSON.stringify(candidate))+1)<0){truncated=true;break;}
+    candidates.push(candidate);
+  }
+  return {status:matches.length>1?'ambiguous':matches.length?'candidate':'none',truncated,candidates};
+}
+
+function focusedQuality(index,contracts,findings,{flowId,helper,platform},scope){
+  const gaps=new Set(),roots=new Set(),affected=new Set();
+  const files=[...index.files.values()];
+  // Digest of static inputs only. It is not an execution or authorization key.
+  const inputDigest=hash(JSON.stringify([files.map(m=>[m.file,m.digest]),contracts?.flows,index.skipped,index.truncated]));
+  const unavailable=reason=>{
+    gaps.add(reason);
+    return {scope,inputDigest,coverage:'unavailable',gaps:[...gaps],items:[],truncated:false};
+  };
+  if(index.truncated||index.reviewLimit)gaps.add('index-limit');
+  if(index.skipped.length)gaps.add('skipped-files');
+  if(!contracts)gaps.add('invalid-manifest');
+  let number;
+  if(scope==='flow'){
+    if(!contracts)return unavailable('invalid-manifest');
+    const targets=contracts.flows.filter(flow=>flow?.id===flowId);
+    if(targets.length!==1)return unavailable(targets.length?'ambiguous-flow':'missing-flow');
+    const flow=targets[0],tag=contractTag(flow);
+    if(!tag)return unavailable('unresolved-selector');
+    if(!Array.isArray(flow.projects)||!flow.projects.length||flow.projects.some(p=>typeof p!=='string'||!p))
+      return unavailable('invalid-manifest');
+    if(platform&&!flow.projects.includes(platform))return unavailable('platform-mismatch');
+    const target=contracts.tagged.get(tag);
+    if(!target)return unavailable(target===null?'ambiguous-case':'unresolved-case');
+    number=contracts.flows.indexOf(flow)+1;
+    roots.add(target);
+  }else if(scope==='helper'){
+    const rows=index.rows.filter(row=>row.id===helper);
+    if(rows.length!==1)return unavailable(rows.length||index.rows.some(row=>row.file+'#'+row.name===helper)?
+      'ambiguous-helper':'missing-helper');
+    roots.add(rows[0]);
+  }else if(!files.length)return unavailable('no-sources');
+
+  // Walk only the selected graph. A sibling test in the exact same file can
+  // have opposite requirements and must not be mistaken for the target.
+  const reachable=reachableRows(roots);
+  if(scope==='helper'){
+    const callers=new Map();
+    for(const row of [...index.rows,...files.flatMap(m=>m.cases)])for(const dep of row.calls){
+      if(!callers.has(dep))callers.set(dep,new Set());
+      callers.get(dep).add(row);
+    }
+    for(const row of roots)affected.add(row);
+    for(const row of affected)for(const caller of callers.get(row)??[])affected.add(caller);
+  }
+  const targets=scope==='suite'?files.flatMap(m=>[m,...m.cases,...m.funcs,...m.plans.values()]):[...reachable,...affected];
+  if(targets.some(row=>row.dynamicCall))gaps.add('dynamic-call');
+  if(targets.some(row=>index.files.get(row.file)?.openInputs))gaps.add('open-inputs');
+  // A project label in the manifest limits the required checks, not the
+  // arbitrary conditionals inside a shared helper.
+  if(platform&&scope!=='flow')gaps.add('platform-unresolved');
+  const incomplete=checkContracts(contracts,(owner,hint)=>{
+    findings.push({...hint,owner});
+  },platform,number);
+  if(incomplete)gaps.add('incomplete-contracts');
+
+  const ranks={target:0,callee:1,caller:2};
+  const candidates=[];
+  for(const {owner,...item} of findings){
+    if(!index.files.has(item.file)&&item.file!=='testlab.flows.json')continue;
+    const relation=scope==='suite'||roots.has(owner)?'target':reachable.has(owner)?'callee':affected.has(owner)?'caller':undefined;
+    if(!relation)continue;
+    candidates.push({...item,relation,probe:probes[item.kind]});
+  }
+  const compare=(a,b)=>a===b?0:a<b?-1:1;
+  candidates.sort((a,b)=>ranks[a.relation]-ranks[b.relation]||compare(a.file,b.file)||a.line-b.line||
+    compare(a.kind,b.kind)||(a.flow??0)-(b.flow??0));
+  const kinds=new Set(),first=[],rest=[];
+  for(const item of candidates){
+    (kinds.has(item.kind)?rest:first).push(item);
+    kinds.add(item.kind);
+  }
+  const items=[];
+  let remaining=12*1024-512;
+  for(const item of [...first,...rest]){
+    if(items.length===12||(remaining-=Buffer.byteLength(JSON.stringify(item))+1)<0)break;
+    items.push(item);
+  }
+  const result={scope,inputDigest,coverage:gaps.size?'partial':'complete',gaps:[...gaps],items,truncated:items.length<candidates.length};
+  if(scope==='flow'){
+    // A shared graph can fill the item limit with another platform's checks.
+    // Keep exact helper lookups available even when the line hints are capped.
+    if(result.truncated){
+      const keys=new Set();
+      for(const {owner,kind} of findings){
+        if(kind!=='page-label-veto'||!reachable.has(owner)||!owner?.id||
+           owner.id.length>160||!safeName(owner.name)||privatePath.test(owner.file))continue;
+        keys.add(owner.id);
+        if(keys.size===8)break;
+      }
+      const ids=[...keys];
+      if(ids.length&&Buffer.byteLength(JSON.stringify(ids))<remaining-64)result.pageLabelHelpers=ids;
+    }
+    const budget=Math.min(4096,12*1024-Buffer.byteLength(JSON.stringify(result))-128);
+    const peers=peerReview(contracts,number,reachable,findings,budget);
+    if(peers)result.peerReview=peers;
+  }
+  return result;
+}
+
+export function lookup(service,options={}) {
+  return inspectSources(service,{reuse:options}).reuse;
+}
+
+// Share parsing and the call graph without forcing a history read or changing
+// the legacy helper pagination and review when only quality is requested.
+export function inspectSources(service,{reuse,quality}){
+  const scope=quality===undefined?undefined:qualityScope(quality);
+  const findings=[],hints=new Map();
+  let capped=false;
+  const index=indexSuite(service.tests,({file},line,kind,owner)=>{
+    if(scope){
+      if(findings.length<32768)findings.push({file,line,kind,owner});
+      else capped=true;
+    }
+    if(!reuse)return;
+    if(owner?.output)(owner.reviewKinds??=new Set()).add(kind);
     if(!hints.has(file))hints.set(file,[]);
     const rows=hints.get(file);
     // Several tests can reuse the same literal plan. Only report its duplicate once.
@@ -895,9 +1425,105 @@ export function lookup(service,options={}) {
       if(duplicate>=0)rows.splice(duplicate,1);
     }
     if(rows.length<13)rows.push({file,line,kind});
-  });
-  const historyByKey=history(service,options,index.root);
+  },!!reuse?.helper);
+  const contracts=contractSource(index);
+  if(capped)index.reviewLimit=true;
+  return {
+    ...(reuse&&{reuse:rankedHelpers(service,reuse,index,hints,contracts)}),
+    ...(scope&&{quality:focusedQuality(index,contracts,findings,quality,scope)})
+  };
+}
+// Index evidence by the exact case location and the actual compiled spec.
+// A helper hit proves entry only. Even a successful check in the same test
+// cannot establish that the test used the result or exercised every branch.
+function helperImpact(index,row,options){
+  const items=[],gaps=new Set(),locations=new Map();
+  const files=[...index.files.values()];
+  if(index.truncated)gaps.add('index-limit');
+  if(index.skipped.length)gaps.add('skipped-files');
+  const counts={caller:0,importOnly:0,similar:0};
+  for(const mod of files){
+    if(mod.openInputs)gaps.add('open-inputs');
+    if(mod.dynamicCall||mod.cases.some(c=>c.dynamicCall)||mod.funcs.some(f=>f.dynamicCall))gaps.add('dynamic-call');
+    for(const c of mod.cases){
+      const key=c.file+':'+c.line;
+      locations.set(key,locations.has(key)?null:c);
+    }
+  }
+  const byCase=new Map();
+  for(const c of row.impact??[]){
+    const usage=[...(c.uses?.get(row)??['indirect'])];
+    const item={kind:'caller',file:c.file,line:c.line,debug:c.debug,usage};
+    items.push(item);
+    counts.caller++;
+    if(!locations.get(c.file+':'+c.line))gaps.add('ambiguous-case');
+    byCase.set(c,item);
+  }
+  for(const mod of files)for(const [node,link] of mod.imports){
+    if(link.name==='*'||link.unused===undefined)continue;
+    if(resolveExport(index.files,link.dep,link.name)!==row)continue;
+    if(link.unused){
+      items.push({kind:'importOnly',file:mod.file,line:loc(node)});
+      counts.importOnly++;
+    }else if(!mod.references.some(ref=>ref.identifier===node))gaps.add('unresolved-reference');
+  }
+  if(!row.shape)gaps.add('shape-unavailable');
+  else for(const candidate of index.rows){
+    if(row===candidate||!candidate.shape)continue;
+    const exact=row.shape.exact===candidate.shape.exact;
+    if(!exact&&(!row.shape.similar||row.shape.similar!==candidate.shape.similar))continue;
+    items.push({kind:'similar',helper:candidate.id,line:candidate.line,
+      similarity:exact?'body':'literal-variation',affectedCount:candidate.impact?.size??0});
+    counts.similar++;
+  }
+  return {
+    key:row.key,signature:row.signature,
+    observe(location,e,runId){
+      if(!location||location.project!==e.project||location.attempt!==e.attempt||
+        index.files.get(location.sourceFile)?.digest!==e.code.spec)return;
+      const item=byCase.get(locations.get(location.sourceFile+':'+location.line));
+      if(!item)return;
+      const seen=item.observed??=[];
+      if(seen.some(hit=>hit.platform===e.project))return;
+      if(seen.length>=8){gaps.add('history-limit');return;}
+      seen.push({platform:e.project,runId,caseId:e.caseId,result:e.result});
+    },
+    page(){
+      const inputDigest=hash(JSON.stringify([index.root,index.scope,row.id,
+        files.map(m=>[m.file,m.digest]),index.skipped,index.truncated,items]));
+      if(options.impactDigest!==undefined&&options.impactDigest!==inputDigest)
+        throw Error('REUSE_CHANGED · 方法影响范围或命中记录已变化，请重新检查');
+      const start=options.impactOffset??0,visible=[];
+      let remaining=12*1024;
+      for(const item of items.slice(start,start+30)){
+        if((remaining-=Buffer.byteLength(JSON.stringify(item))+1)<0&&visible.length)break;
+        visible.push(item);
+      }
+      const next=start+visible.length;
+      return {inputDigest,signature:row.signature,counts,total:items.length,items:visible,
+        gaps:[...gaps],...(next<items.length&&{next}),
+        note:'静态清单仅供复查。observed 是同版本用例和方法最近的分端进入记录，不证明采用返回值。discarded 可能只用副作用。相似实现须核对语义，缺少命中不能排除影响。'};
+    }
+  };
+}
+
+function rankedHelpers(service,options,index,hints,contracts) {
+  const {query='',helper,offset=0}=options;
+  for(const field of ['environment','app','revision','platform']){
+    const v=options[field];
+    if(v!==undefined&&(typeof v!=='string'||!v.trim()||v.length>240))throw Error('无效的代码检索条件');
+  }
+  if(typeof query!=='string'||query.length>240||helper!==undefined&&(typeof helper!=='string'||helper.length>360)||
+    !Number.isSafeInteger(offset)||offset<0)throw Error('无效的代码检索条件');
+  const {impactOffset=0,impactDigest}=options;
+  if(!Number.isSafeInteger(impactOffset)||impactOffset<0||
+     (impactOffset||impactDigest!==undefined)&&(!helper||offset||typeof impactDigest!=='string'||!(/^[a-f0-9]{64}$/).test(impactDigest)))
+    throw Error('无效的影响清单分页，请传入精确方法及上次清单的 inputDigest');
   index.scope=service.team?.scope;
+  const selected=helper&&index.rows.find(row=>row.id===helper);
+  if(!selected&&impactDigest!==undefined)throw Error('REUSE_CHANGED · 方法已变化，请重新检查');
+  const detail=selected&&helperImpact(index,selected,options);
+  const historyByKey=history(service,options,index.root,detail);
   const words=terms(query);
   const ranked=[];
   for(const row of index.rows){
@@ -925,7 +1551,12 @@ export function lookup(service,options={}) {
   // Prioritize the requested helper and related files. Keep the MCP reply
   // bounded even when a suite has hundreds of intentionally fixed fixtures.
   const related=new Set(matches.flatMap(m=>[m.helper.split('#')[0],...m.affected.map(c=>c.file)]));
-  const unchecked=checkContracts(index,hints);
+  const unchecked=checkContracts(contracts,(_,hint)=>{
+    if(!hints.has(hint.file))hints.set(hint.file,[]);
+    const rows=hints.get(hint.file);
+    rows.unshift(hint);
+    if(rows.length>13)rows.length=13;
+  });
   const files=[...hints.keys()].filter(file=>index.files.has(file)||file==='testlab.flows.json');
   const priority=new Map(files.map(file=>[file,helper?.startsWith(file+'#')?3:
     related.has(file)?2:score(words,file)?1:0]));
@@ -942,7 +1573,8 @@ export function lookup(service,options={}) {
     items.sort((a,b)=>rank.get(a)-rank.get(b));
   }
   const review={items:items.slice(0,12),truncated:unchecked||items.length>12||index.truncated||!!index.skipped.length};
-  return {methods:index.rows.length,total:ranked.length,matches,review,...(next<ranked.length&&{next}),
+  return {methods:index.rows.length,total:ranked.length,matches,review,
+    ...(detail&&matches.length&&{impact:detail.page()}),...(next<ranked.length&&{next}),
     incomplete:index.truncated||!!index.skipped.length,skipped:index.skipped.slice(0,5)};
 }
 

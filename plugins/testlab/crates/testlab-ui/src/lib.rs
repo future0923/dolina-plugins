@@ -1333,7 +1333,7 @@ impl Dashboard {
         let generation = open.generation;
         let target = open.target.clone();
         if section == Section::Devices {
-            if state.creating_simulator() {
+            if state.device_busy {
                 return;
             }
             state.fleet_request += 1;
@@ -1342,8 +1342,12 @@ impl Dashboard {
             state.experience_loading = true;
         }
         let ticket = state.fleet_request;
+        let watch = section == Section::Devices && state.tab == 2;
         cx.spawn_in(window, async move |ws, cx| {
             let mut args = json!({"section":section,"refresh":refresh});
+            if watch {
+                args["watch"] = json!(true);
+            }
             let mut polls = 0;
             let result = loop {
                 let Some(reply) = target
@@ -1356,6 +1360,28 @@ impl Dashboard {
                     || !matches!(&reply, Ok(Loaded::Runs(data)) if data.pending)
                 {
                     break reply;
+                }
+                if let Ok(Loaded::Runs(data)) = reply
+                    && data.partial
+                {
+                    let _ = ws.update_in(cx, |ws, _, cx| {
+                        if let Some(page) = ws
+                            .plugin_surface
+                            .open
+                            .as_mut()
+                            .filter(|o| o.generation == generation)
+                            .and_then(|o| o.reports.as_mut())
+                            .filter(|p| {
+                                p.fleet_request == ticket
+                                    && p.error.is_none()
+                                    && p.pending_simulator.is_none()
+                            })
+                        {
+                            Arc::make_mut(&mut page.overview)
+                                .merge(section, Arc::unwrap_or_clone(data));
+                            cx.notify();
+                        }
+                    });
                 }
                 polls += 1;
                 if polls > 60 {
@@ -1381,6 +1407,9 @@ impl Dashboard {
                     return;
                 }
                 args = json!({"section":"deviceStatus"});
+                if watch {
+                    args["watch"] = json!(true);
+                }
             };
             let _ = ws.update_in(cx, |ws, window, cx| {
                 ws.recheck_plugin_page(cx);
@@ -1408,8 +1437,12 @@ impl Dashboard {
                 } else if section == Section::Experience {
                     state.experience_loading = false;
                 }
-                cx.notify();
+                let unchanged = matches!(&result,Ok(Loaded::Runs(data)) if data.unchanged);
+                if !unchanged {
+                    cx.notify();
+                }
                 match result {
+                    Ok(Loaded::Runs(data)) if data.unchanged => {}
                     Ok(Loaded::Runs(data)) => {
                         Arc::make_mut(&mut state.overview)
                             .merge(section, Arc::unwrap_or_clone(data));
@@ -1435,10 +1468,10 @@ impl Dashboard {
                 let active = devices
                     .iter()
                     .any(|d| matches!(d.state.as_str(), "booting" | "busy"));
-                if active || (state.tab == 2 && !devices.is_empty()) {
+                if active || state.tab == 2 {
                     cx.spawn_in(window, async move |ws, cx| {
                         cx.background_executor()
-                            .timer(Duration::from_secs(if active { 2 } else { 12 }))
+                            .timer(Duration::from_millis(if active { 2000 } else { 850 }))
                             .await;
                         let _ = ws.update_in(cx, |ws, w, cx| {
                             let current = ws
@@ -1454,7 +1487,7 @@ impl Dashboard {
                                         && p.error.is_none()
                                 });
                             if current {
-                                ws.refresh_fleet(w, cx);
+                                ws.load_section(Section::Devices, active, w, cx);
                             }
                         });
                     })
@@ -1549,7 +1582,7 @@ impl Dashboard {
                         reload_team = state.loaded
                             && state.overview.catalog_fingerprint() != runs.catalog_fingerprint();
                         state.loaded = true;
-                        state.overview = runs;
+                        state.install_overview(runs);
                         split = state.overview.split;
                         if !split {
                             state.reconcile_simulator();
@@ -1842,7 +1875,12 @@ impl Dashboard {
                 let target = &page.target;
                 target.navigate(Navigation::Conversation(id), window, cx);
             }
-            Select::Devices => self.fleet_menu(window, cx),
+            Select::Devices => {
+                if !state.device_busy && !state.fleet_loading {
+                    self.refresh_fleet(window, cx);
+                }
+                self.fleet_menu(window, cx);
+            }
             Select::DeviceAction(action, platform, id) => {
                 self.fleet_select(action, platform, id, window, cx)
             }

@@ -1,5 +1,6 @@
 // Assemble an installable local service for the build machine. The source
 // manifest stays usable on machines that have not handed off a database.
+import './record-kit-baseline.mjs';
 import {chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';

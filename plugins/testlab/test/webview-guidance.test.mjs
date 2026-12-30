@@ -150,7 +150,7 @@ test('iOS advice separates host, phone setting, simulator and instance capabilit
   assert.doesNotMatch(sim.next,/手机开关/);
 });
 
-async function exploration(t,platform='ios'){
+async function exploration(t,platform='ios',preview=false){
   const {root,service,rpc}=fixture(t);
   const device={id:'00000000-1234567890ABCDEF',platform,kind:'device',state:'device',name:'QA'};
   service.inventory=async()=>({devices:[device],issues:[]});
@@ -180,19 +180,30 @@ async function exploration(t,platform='ios'){
     return JSON.parse(r.content[0].text);
   };
   const {state}=await import(pathToFileURL(entry));
+  state.allow=preview;
   if(platform==='android'){
     state.tree.nodes[0].type='android.widget.Button';
     state.wakes=0;
     service.ensureAndroidScreen=async()=>{state.wakes++;};
+    service.androidState={androidForeground:async()=>true,androidNetwork:async()=>undefined};
   }
   const start=await call('explore_start',{platform,device:device.id,app:'org.example.demo'});
   return {start,call,rpc,state,service,session:exploring(service,platform,device.id)};
 }
 
+test('explore receipts reserve the captured aspect ratio without embedding the frame',async t=>{
+  const {start,call}=await exploration(t,'ios',true);
+  try{
+    assert.deepEqual(start.screenSize,[1,1]);
+    assert.equal(start.image,undefined);
+  }finally{await call('explore_control',{sessionId:start.sessionId,action:'end'});}
+});
+
 test('exploration supplies live advice only for a current WebView, rechecking uses the same lease',async t=>{
   const {start,call,state}=await exploration(t);
   const {sessionId,snapshotId}=start;
   try{
+    assert.equal(start.screenSize,null);
     assert.equal(start.webView.reason,'inspector-unverified');
     const args={action:'snapshot',sessionId,snapshotId};
     await assert.rejects(call('explore_act',args,'another'),/其他对话/);

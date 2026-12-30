@@ -1,4 +1,5 @@
 import type {TripRecovery, TestDataPlan, Precondition, selectCandidate, compareMembership} from './index.js';
+import type {CandidatePage} from './pages.mjs';
 
 type Phase = 'business'|'cleanup';
 type Action = 'add'|'remove';
@@ -32,12 +33,18 @@ export interface RoundTripGroup {
   excludeIds?:readonly string[];
   /** added/removed must observe the normal return path before diagnostic recovery. */
   read(stage:Stage,target?:string):Promise<RoundTripSnapshot>;
-  candidates():Promise<{group:string,rows:readonly {id:string,eligible:boolean}[],complete:boolean}>;
+  /** Identify the page before reading its content. Return page even when it shows no list.
+   * Settle transient loading within the adapter's bounded read before returning the batch. */
+  candidates():Promise<{group:string,rows:readonly {id:string,eligible:boolean}[],complete:boolean,page?:CandidatePage}>;
   /** Find the exact object on a new frame. Never toggle in this callback. */
   locate(action:Action,target:string,phase:Phase):Promise<{id:string,selected:boolean,actionable:boolean}>;
   /** Dispatch exactly once. Unknown receipts must not trigger a retry in the adapter. */
   act(action:Action,target:string,phase:Phase):Promise<void|'unconfirmed'>;
   openFromList(target:string):Promise<{id:string,group:string,fromList:boolean}>;
+  /** Opt in only if owns() can precede openFromList(). Read a new frame on
+   * the opened detail and bind the exact selected target for act(). Never
+   * navigate, mutate, or return a cached frame. Cleanup still uses locate. */
+  locateOpened?(target:string):Promise<{group:string,id:string,fresh:boolean,selected:boolean,actionable:boolean}>;
   /** Fresh independent ownership proof, not just a membership difference. */
   owns(target:string):Promise<boolean>;
 }
@@ -59,7 +66,7 @@ export type RoundTripEvent = {group:string} & (
 
 type VerifyIdentity = ()=>Promise<void>;
 export interface RoundTripRuntime {
-  withTestData:(plan:TestDataPlan<ReadonlyMap<string,readonly string[]>>,work:(verifyIdentity?:VerifyIdentity)=>Promise<void>)=>Promise<void>;
+  withTestData:(plan:TestDataPlan<ReadonlyMap<string,readonly string[]>>,work:(verifyIdentity?:VerifyIdentity,verifiedAtBegin?:boolean)=>Promise<void>)=>Promise<void>;
   check:(check:{label:string,expected:string,actual:string})=>Promise<void>;
   precondition:(condition:Precondition)=>Promise<void>;
   selectCandidate:typeof selectCandidate;
@@ -67,6 +74,10 @@ export interface RoundTripRuntime {
   /** Handle privately. Do not log raw identifiers or issue an action before this resolves. */
   record:(event:RoundTripEvent)=>Promise<void>;
   verifyIdentity?:VerifyIdentity;
+  /** Read-only check. Polling cannot extend the service's progress window. */
+  canAdd?:()=>Promise<boolean>;
+  /** Older services may still send a fixed cutoff. */
+  addDeadlineAt?:()=>number|undefined;
   signal?:AbortSignal;
   exclude?:(group:string,id:string)=>boolean;
 }

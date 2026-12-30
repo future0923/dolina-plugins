@@ -1,4 +1,4 @@
-//! Only the three read probes used by the synthetic Android fixture.
+//! Only the read probes used by the synthetic Android fixture.
 //! No device, subprocess or network access.
 use std::{env, fs::OpenOptions, io::Write, process::ExitCode};
 
@@ -15,9 +15,13 @@ fn main() -> ExitCode {
             println!("topResumedActivity=ActivityRecord{{1 u0 {app}/.Main t1}}")
         }
         ["dumpsys", "connectivity"] => println!("Active default network: 101"),
-        ["ps", "-A", "-o", "PID,UID,STIME,NAME"] => {
-            println!("PID UID STIME NAME\n42 10000 11:00 {app}")
+        ["ps", "-A", "-o", "PID,UID,NAME"] => {
+            println!("PID UID NAME\n42 10000 {app}")
         }
+        ["cat", "/proc/42/stat"] if env::var_os("TESTLAB_QA_NO_STAT").is_some() => {
+            return ExitCode::FAILURE;
+        }
+        ["cat", "/proc/42/stat"] => println!("42 (fixture) S {}65000 99", "0 ".repeat(18)),
         _ => return ExitCode::FAILURE,
     }
     if !log.is_empty() {

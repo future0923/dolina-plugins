@@ -4,21 +4,21 @@ Test Lab 用 [agent-device](https://github.com/callstack/agent-device) 的 Node 
 
 ## 驱动与网页检查的边界
 
-日常真机操作使用 agent-device。Test Lab 不启动 Appium Server，也不需要用 Appium 创建整机自动化会话。随包的 [agent-device 官方 Skill](../packages/plugin/skills/testlab/references/agent-device/SKILL.md) 与当前锁定版本一致，通过 Test Lab 的设备任务按需读取。
+随包的 [agent-device 官方 Skill](../packages/plugin/skills/testlab/references/agent-device/SKILL.md) 与当前锁定版本一致，通过 Test Lab 的设备任务按需读取。
 
 | 目标 | 当前实现 |
 |---|---|
 | 打开应用、查看原生树、操作可访问按钮与输入框 | agent-device 的 Node SDK。网页内容如果已暴露为唯一可用的原生节点，直接走这条路径 |
 | 检查 Android 应用内网页的 DOM | 在已开放调试的构建上使用 ADB 和 Chromium 调试协议 |
-| 检查 iPhone 应用内 WKWebView 的 DOM | 单独使用 Web Inspector。可选的 `appium-ios-remotexpc` 库提供配对设备的 USB 通信，Test Lab 负责核对应用、页面和结果。这是 Appium 项目维护的库，不启动 Appium 服务 |
+| 检查 iPhone 应用内 WKWebView 的 DOM | 单独使用 Web Inspector。可选的 `appium-ios-remotexpc` 库提供配对设备的 USB 通信，Test Lab 负责核对应用、页面和结果。该库独立使用，无需额外的自动化服务 |
 | 普通浏览器页面 | 使用已有浏览器上下文。agent-device 0.22.4 的 web 平台面向浏览器，不能由此推断已连接手机应用内的网页 |
 
-工程模板和设备安装锁均未默认添加 Appium 依赖。iPhone 工程未安装可选库时，原生操作可继续，依赖网页内部信息的检查需另行核实。具体条件见[混合页接入](TEST_LAB_WEBVIEW.md#统一定位与操作)。
+iPhone 工程未安装可选库时，原生操作可继续，依赖网页内部信息的检查需另行核实。具体条件见[混合页接入](TEST_LAB_WEBVIEW.md#统一定位与操作)。
 
 ## 首次使用
 
 1. 用 doctor 查看 device.state。未准备时调用空参数工具 agent_device_prepare，经宿主审批安装。返回 running 时等待 doctor 返回 ready。环境检查中的安装按钮也调用同一个安装器。
-2. 在本机准备好 Xcode 或 Android SDK。在当前项目登记设备，启动模拟器并安装被测 App。手动运行未指定目标时，可按平台使用唯一在线的已登记模拟器。多台在线时请只保留一台，或用 `TESTLAB_IOS_UDID` 和 `TESTLAB_ANDROID_SERIAL` 显式指定，显式设置优先。Android 虚拟设备按 AVD 名称登记，执行和加锁使用本次启动的 adb 序列号。真机和计划任务仍需显式指定目标。
+2. 在本机准备好 Xcode 或 Android SDK。连接并授权真机，或启动所需模拟器，再核对被测 App。设备清单在当前 Dolina 本机配置中共享，项目里的选择和历史独立。手动运行未指定目标时，可按平台使用唯一在线且由本项目明确登记的模拟器。多台在线时请只保留一台，或用 `TESTLAB_IOS_UDID` 和 `TESTLAB_ANDROID_SERIAL` 显式指定，显式设置优先。Android 虚拟设备按 AVD 名称登记，执行和加锁使用本次启动的 adb 序列号。真机和计划任务仍需显式指定目标。
 
    在「测试 → 设备」右键真机卡片或点「⋯ → 移除真机」并确认，可取消当前项目的登记。离线也能移除，手机数据、历史报告和其他项目的登记会保留。要重新登记，请连接手机后在设备页添加。
 3. 在空工程用 project_init 建立模板，按需运行 api、ios 和 android 项目。单独运行 Playwright 时在测试工程安装依赖。模板系统设置用例支持 iOS 的系统标识和英文 Android 的设置行。

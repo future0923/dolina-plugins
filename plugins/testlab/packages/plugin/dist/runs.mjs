@@ -1,9 +1,9 @@
-import {assessTrip,batchSummary,reviewDelivery,deliveryKey,deviceAudit,reserveRound,serviceDigest,tripPreflight,validateTrip,verifyTarget} from './unattended.mjs';
+import {tripProgress,assessTrip,batchSummary,reviewDelivery,deliveryKey,deviceAudit,reserveRound,serviceDigest,tripPreflight,validateTrip,verifyTarget} from './unattended.mjs';
 import {opened,policy,kept,archived} from './storage.mjs';
 import {preflight as networkPreflight,beginCapture,endCapture,correlate} from './network.mjs';
 import {savedCaseSteps,selectCase,usesTestData} from './catalog.mjs';
 import {isDeepStrictEqual} from 'node:util';
-import {baselines,assessRun,runTitle,workflow} from './workflow.mjs';
+import {baselines,assessRun,runTitle,workflow,diagnosisReview,pageSignalAdvice} from './workflow.mjs';
 import {lstatSync, mkdtempSync, renameSync, symlinkSync, openSync, readSync, fstatSync, closeSync, constants} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {rememberBuild,toolchain} from './build-history.mjs';
@@ -87,6 +87,21 @@ function suiteInputs(suite){
     files:new Map(suite.files.map(({path,content})=>[inputHash(path),inputHash(content)]))};
 }
 
+// Check only the snapshot the runner actually leased. An edited kit may
+// support the same API, but must not be advertised as the bundled one.
+function entryKit(inputs){
+  if(!inputs)return 'unknown';
+  try{
+    for(const name of ['index.ts','device.mjs','device.d.mts']){
+      const digest=inputs.files.get(inputHash('kit/'+name));
+      if(!digest)return 'incomplete';
+      if(digest!==inputHash(readFileSync(new URL('../templates/project/kit/'+name,import.meta.url))))
+        return 'review';
+    }
+    return 'template';
+  }catch{return 'unknown';}
+}
+
 function attemptCode(loaded,inputs){
   if(!loaded)return {state:'unknown'};
   const {modules,kit,spec,overflow,incomplete,indexChanged}=loaded;
@@ -141,6 +156,16 @@ function planCells({plannedSteps:count,plannedStepTitles:titles}) {
   return Array.from({length:count},(_,i)=>({title:titles?.[i]??'',state:'pending'}));
 }
 
+// One wrapper can contain many required assertions. Keep the finer-grained
+// saved checklist across discovery, case start and retries. Ties retain the
+// author's step plan. Only actual check evidence can settle a checklist cell.
+function displayPlan(saved,declared) {
+  if(!declared)return saved;
+  if(saved?.stepPlanKind==='checks'&&saved.plannedSteps>declared.plannedSteps&&planCells(saved))
+    return saved;
+  return declared;
+}
+
 // Freeze queue-time display data in the run itself. Never consult today's
 // catalog to fill in the blanks of an old run. A project's checks are not
 // individual case plans unless Playwright discovers exactly one case.
@@ -159,7 +184,7 @@ function projectPlans(plans,event) {
     for(const project of projects) {
       const count=event.plannedByProject?.[project];
       if(count!==1)plans.delete(project);
-      else if(Object.hasOwn(event.singlePlans??{},project))plans.set(project,event.singlePlans[project]);
+      else if(Object.hasOwn(event.singlePlans??{},project))plans.set(project,displayPlan(plans.get(project),event.singlePlans[project]));
       else if(plans.get(project)?.stepPlanKind!=='checks')plans.delete(project);
     }
   }
@@ -174,6 +199,58 @@ function pendingPlans(plans,cases) {
     stepPlanKindsByProject:Object.fromEntries(pending.filter(([,p])=>p.stepPlanKind).map(([key,p])=>[key,p.stepPlanKind]))};
 }
 
+// Observations are separate from formal coverage. The reporter streams the
+// attachment on step.end and repeats it when the case ends. Keep only the
+// verdict for each declared label, never the underlying values or screenshots.
+function observedChecks(params) {
+  const projects=new Map();
+  for(const project of params.projects??[]){
+    const labels=new Set([...(params.requiredChecks??[]),...(params.requiredChecksByProject?.[project]??[])]);
+    if(labels.size)projects.set(project,labels);
+  }
+  if(!projects.size)return;
+  const attempts=new Map();
+  const severity=['matched','incomplete','mismatched'];
+  function record(entry,data){
+    if(!projects.get(entry.project)?.has(data?.label))return;
+    const result=!Object.hasOwn(data,'expected')||!Object.hasOwn(data,'actual')?1:
+      isDeepStrictEqual(data.actual,data.expected)?0:2;
+    entry.verdicts.set(data.label,Math.max(result,entry.verdicts.get(data.label)??0));
+  }
+  return {
+    accept(e){
+      if(!e.caseId)return;
+      const attempt=e.attempt??0;
+      const entry=attempts.get(e.caseId);
+      if(e.kind==='case.begin'){
+        if(entry && entry.attempt>=attempt)return;
+        attempts.set(e.caseId,{attempt,project:e.project,verdicts:new Map()});
+        return;
+      }
+      if(!entry||entry.ended||entry.attempt!==attempt)return;
+      if(e.kind==='case.end')entry.ended=true;
+      if(e.kind==='check')record(entry,e.data);
+      if(e.kind==='step.end'&&!e.skipped)for(const item of e.evidence??[])
+        if(item?.kind==='check')record(entry,item.data);
+    },
+    summary(){
+      const states=new Map([...projects.keys()].map(project=>[project,new Map()]));
+      for(const {project,verdicts} of attempts.values()){
+        const group=states.get(project);
+        for(const [label,result] of verdicts)group.set(label,Math.max(group.get(label)??0,result));
+      }
+      const byProject={};
+      for(const [project,values] of states){
+        const required=projects.get(project).size;
+        const counts={required,matched:0,mismatched:0,incomplete:0,unobserved:required-values.size};
+        for(const result of values.values())counts[severity[result]]++;
+        byProject[project]=counts;
+      }
+      return {byProject};
+    }
+  };
+}
+
 // A plan is per case attempt. Project the exact same event stream for the
 // live card and stored report. Keep operation and screenshot ownership intact.
 function beginStepPlan(item, event, plans, counts) {
@@ -182,7 +259,7 @@ function beginStepPlan(item, event, plans, counts) {
   delete item.stepPlanKind;
   const {attempt=0,project}=event;
   const fallback=counts[project]===1&&plans.get(project);
-  const plan=event.plannedSteps!==undefined?event:fallback;
+  const plan=displayPlan(fallback,event.plannedSteps!==undefined?event:undefined);
   const cells=plan&&planCells(plan);
   if(!cells)return;
   item.plannedSteps=cells.length;
@@ -375,6 +452,68 @@ function overlapsWriteSelection(previous,file,grep) {
   return !a||!b||a===b;
 }
 
+// An ordinary series is a ceiling on *attempts*, never a grant or a pass
+// counter. Persist the plan from the first launch, before any worker starts.
+function dailyPlan(input,scope){
+  if(input===undefined)return;
+  const {limit,previousRunId,allowRepair=false}=input??{};
+  if(!scope||!Number.isInteger(limit)||limit<2||limit>100||
+     typeof allowRepair!=='boolean'||Object.keys(input).some(k=>!['limit','previousRunId','allowRepair'].includes(k))||
+     previousRunId!==undefined&&(typeof previousRunId!=='string'||
+       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(previousRunId)))
+    throw Error('WRITE_SERIES_SCOPE · 仅限已授权多次的本地单端日常正式用例，首轮前登记总尝试次数，后续引用上一次正式编号');
+  return {limit,...(previousRunId&&{previousRunId}),...(allowRepair&&{allowRepair}),scope};
+}
+
+// An explicitly repairable plan binds the project and its declarations,
+// configuration and data. Only test source can vary after a verified failure.
+// Each launch still requires the exact current catalog key and pinned copy.
+function repairScope(root,suite,entry){
+  if(!managedSuite(suite)||!suite.flows.some(flow=>flow.id===entry.id))
+    throw Error('WRITE_SERIES_SCOPE · 修复复验需要可固定代码的本地命名用例');
+  const fixed=suite.files.filter(({path})=>!(/^(?:tests?|kit|helpers|pages|flows|support)\/.*\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)||
+    /^[^/]+\.(?:spec|test)\.(?:[cm]?[jt]s|[jt]sx)$/.test(path)));
+  return inputHash(format(['daily-repair',realpathSync(root),fixed]));
+}
+
+// Called under the same BEGIN IMMEDIATE as insertion. A stopped, failed or
+// queued request consumes one position. Only a deduplicated request is free.
+function checkDailyChain(service,source,platform,key,file,grep,plan,grant,catalogKey,catalogId){
+  const rows=service.db.prepare(`SELECT r.id,r.params,r.ended,r.state FROM runs r JOIN run_origins o ON r.id=o.run
+    WHERE o.conversation=? AND json_extract(r.params,?)=?
+      AND (? OR json_type(r.params,'$.dailySeries') IS NOT NULL) ORDER BY r.rowid`)
+    .all(source,'$.writeTurns.'+platform,key,plan?1:0);
+  let previous,lastKey,lastState,count=0;
+  const versions=new Set();
+  for(const row of rows){
+    const params=JSON.parse(row.params);
+    if(!(catalogId&&params.catalogId===catalogId)&&!overlapsWriteSelection(params,file,grep))continue;
+    const old=params.dailySeries;
+    if(!plan||!old||old.limit!==plan.limit||old.scope!==plan.scope||old.allowRepair!==plan.allowRepair||
+       old.previousRunId!==previous||archived(service.db,row.id))
+      throw Error('WRITE_SERIES_CONFLICT · 已登记的尝试范围不匹配。保留修复和原失败，不得为续跑回退代码或补登记');
+    if(!row.ended||!['passed','failed','error'].includes(row.state))
+      throw Error('WRITE_SERIES_STOPPED · 请核对原运行 '+row.id+'，未结束或已取消时不得续跑');
+    previous=row.id;
+    lastKey=params.catalogKey;
+    lastState=row.state;
+    versions.add(lastKey);
+    count++;
+  }
+  if(!plan)return;
+  if(count>=plan.limit)throw Error('WRITE_SERIES_LIMIT · 本轮已用完登记次数，失败也计入尝试');
+  if(previous!==plan.previousRunId)throw Error('WRITE_SERIES_ORDER · 续跑必须引用同一范围最近一次正式编号');
+  if(!previous)return;
+  if(plan.allowRepair&&lastKey!==catalogKey&&
+     (!['failed','error'].includes(lastState)||versions.has(catalogKey)))
+    throw Error('WRITE_SERIES_REVISION · 仅允许失败后复验新修订，不得回退到先前版本或在通过后更换代码');
+  // Check the device/account ledger, never a worker-supplied event. Each link
+  // was admitted only after its predecessor was independently verified.
+  const proof=readRecoveryProof(service,previous,{platform,accountTag:grant.accountTags[platform],
+    dataTag:grant.dataTags[platform]},source);
+  if(proof.state!=='verified')throw Error('WRITE_SERIES_RECOVERY · 原运行 '+previous+' 未核实恢复，先按原编号核对');
+}
+
 export class Runs {
   #identities=new Map();
 
@@ -437,7 +576,7 @@ export class Runs {
         deviceIds.push(`${platform}:${serial}`);
       } else if (!planId) {
         const kind = platform === 'ios' ? 'simulator' : 'emulator';
-        const rows = this.db.prepare("SELECT key FROM devices WHERE json_extract(model,'$.kind')=? AND json_extract(model,'$.platform')=?").all(kind,platform);
+        const rows = this.db.prepare("SELECT key FROM devices WHERE json_extract(model,'$.kind')=? AND json_extract(model,'$.platform')=? AND coalesce(json_extract(model,'$.automatic'),0)=0").all(kind,platform);
         if (rows.length) pending.push({platform,key,kind,registered:new Set(rows.map(r=>r.key))});
       }
     }
@@ -739,6 +878,7 @@ export class Runs {
         return {...identity,outcome:run.outcome,summary,checks,byProject,
           ...(reviewWrite&&{reviewWrite:true}),...(run.codePinned===true&&{codePinned:true}),
           ...(ended?{fullRegression:acceptance.fullRegression,notRun:acceptance.notRun,missingChecks:acceptance.missingChecks.length}:{inProgress:true}),
+          ...(ended&&acceptance.unselectedProjects&&{selectedRegression:acceptance.selectedRegression,unselectedProjects:acceptance.unselectedProjects}),
           errors:errors.length,recovery:{verifiedEvents:confirmed,unresolved:acceptance.unresolved.length},
           code:run.codeSummary,...(p.repair&&{repair:{id:p.repair.id,originalRunId:p.repair.originalRunId}})};
       }catch{
@@ -790,6 +930,7 @@ export class Runs {
     const params=JSON.parse(row.params);
     if(params.team?.scope!==this.team?.scope)throw Error('RUN_NOT_FOUND');
     if(params.repair)throw Error('REPAIR_SCOPE · 副本复验请通过 case_repair 核对');
+    if(params.disposition)throw Error('WRITE_SCOPE_INVALID · 保留现状的授权不能重跑，请核实现状和本次授权');
     if(params.debugStep&&params.writeBinding)throw Error('WRITE_SCOPE_INVALID · 写入单步请先核对结果和恢复状态，再用本次 writeScope 重新启动');
     if(params.catalogKey&&params.writeBinding&&userGesture)throw Error('请从用例列表重新运行，并确认本次测试数据授权');
     if(params.apiBinding)throw Error('ACCOUNT_REQUIRED · 请用新的 run_start 重新绑定接口账号，避免切换到默认身份');
@@ -815,7 +956,7 @@ export class Runs {
     return Object.fromEntries(Object.entries(found.platforms).map(([platform, entry]) => [platform, entry.directory]));
   }
 
-  start({ requestId, unattended=false, stability, assistance=false, purpose='regression', requiredChecks=[], requiredChecksByProject, projects, environment, select = {}, repeat = 1, retries = 0, source, flow, catalogKey, catalogLaunch, allowTestData, iosDevice, androidDevice, appId, appIds, writeScope, apiAccount, independentDevices:explicitIsolation, skipCapture=false }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam,userGesture=false,repair,sourceTurn) {
+  start({ requestId, unattended=false, stability, dailySeries, assistance=false, purpose='regression', requiredChecks=[], requiredChecksByProject, projects, environment, select = {}, repeat = 1, retries = 0, source, flow, catalogKey, catalogLaunch, allowTestData, iosDevice, androidDevice, appId, appIds, writeScope, apiAccount, independentDevices:explicitIsolation, skipCapture=false }, previous, sourceConversation,host,project,planId,planTitle,approvedTeam,userGesture=false,repair,sourceTurn) {
     if (!Array.isArray(projects) || !projects.length || projects.length > 16 ||
         projects.some(p => typeof p !== 'string' || !/^[\w.-]{1,64}$/.test(p))) throw Error('Invalid projects');
     if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 160 ||
@@ -865,6 +1006,9 @@ export class Runs {
       throw Error('团队套件已变化，请重新确认计划');
     }
     let file=previous?.file,catalogId=saved?.catalogId,partialSelection=caseTag!==undefined,independentDevices=false, titles;
+    // The request carries only the selected projects. Retain the original
+    // catalog scope across edits, including its absence on legacy replays.
+    let catalogProjects=saved?.catalogProjects,catalogSpecial=saved?.catalogSpecial,repairKey;
     if (saved && saved.catalogKey!==catalogKey) throw Error(REQUEST_CONFLICT);
     if (catalogKey!==undefined) {
       if (typeof catalogKey!=='string') throw Error('catalogKey 必须是 workspace_snapshot 返回的字符串');
@@ -874,11 +1018,16 @@ export class Runs {
         requiredChecksByProject!==undefined && 'requiredChecksByProject',
       ].filter(Boolean);
       if (extra.length) throw Error(`用 catalogKey 运行时，筛选、验收和重试都取自用例条目。去掉 ${extra.join('、')} 后重试，只保留 catalogKey、requestId、environment、purpose、projects、设备和 appId/appIds`);
-      const entry=saved??selectCase(this,captured,catalogKey,projects,true);
+      const reviewSuite=!saved&&!captured&&dailySeries?.allowRepair===true?
+        readSuite(this.tests,{complete:true}):undefined;
+      const entry=saved??selectCase(this,reviewSuite?{suite:reviewSuite,ref:{digest:suiteDigest(reviewSuite)}}:captured,catalogKey,projects,true);
+      if(reviewSuite)repairKey=repairScope(this.tests,reviewSuite,entry);
       if (!saved) {
         titles=entry.steps;
         label=entry.title;
         catalogId=entry.id;
+        catalogProjects=entry.projects;
+        catalogSpecial=entry.special===true;
         if (binding&&!entry.file) binding.flow=entry.id;
       }
       file=entry.file;
@@ -913,6 +1062,11 @@ export class Runs {
     if(explicitIsolation!==undefined&&!planId&&!previous)independentDevices=explicitIsolation;
     let grant,aliases,writeBinding,api,apiBinding,identity,sequence;
     const identityId=writeScope?.identityRunId;
+    const disposition=writeScope?.disposition;
+    if(disposition!==undefined&&(disposition!=='keep-current'||userGesture||binding||this.team||repair||
+       unattended||stability||writeScope.recoverRunId!==undefined||writeScope.accountSequence!==undefined||
+       writeScope.accountPool!==undefined||writeScope.dataTags!==undefined||projects.length!==mobile.length))
+      throw Error('WRITE_KEEP_SCOPE · 保留现状仅适用于已明确授权的普通本地移动账号，不能用于专项往返、换号、清理或共享数据');
     if(catalogLaunch!==undefined||allowTestData!==undefined) {
       if(userGesture!==true||catalogLaunch!==true||!catalogKey||purpose!=='regression'||planId||plan||previous||
           writeScope!==undefined||apiAccount!==undefined||explicitIsolation!==undefined||
@@ -948,7 +1102,7 @@ export class Runs {
         identity=this.#identity(identityRunId,sourceConversation);
         if(!identity||userGesture||repair||projects.length!==1||projects[0]!==identity.platform||
             !Array.isArray(scope.projects)||scope.projects.length!==1||scope.projects[0]!==identity.platform||
-            Object.keys(scope).some(k=>!['projects','dataTags','verifyRunId','recoverRunId'].includes(k))||
+            Object.keys(scope).some(k=>!['projects','dataTags','verifyRunId','recoverRunId','disposition'].includes(k))||
             identity.target!==identityTarget(identity.platform,environment,options))throw identityError();
         const original=scope.recoverRunId??scope.verifyRunId;
         if(original!==undefined)this.#matchOriginal(original,sourceConversation,identity.platform,identity);
@@ -966,6 +1120,16 @@ export class Runs {
         grant=validateWriteScope(writeScope,projects);
         if(grant.projects.some(p=>!options[p+'Device']||!(appId||options.appIds?.[p])))
           throw Error('WRITE_SCOPE_INVALID · 请明确本次授权的设备和应用');
+        if(grant.original&&disposition){
+          // No desktop-origin exception or implicit links through earlier recovery
+          // attempts. The guard separately checks the pending account and app.
+          const row=this.db.prepare(`SELECT r.params FROM runs r JOIN run_origins o ON o.run=r.id
+            WHERE r.id=? AND r.ended IS NOT NULL AND o.conversation=?`).get(grant.original,sourceConversation);
+          const original=row&&JSON.parse(row.params);
+          if(!original||original.projects?.length!==1||original.team||original.unattended||original.stability||
+             original.accountContract||original.writeOriginal)
+            throw Error('WRITE_KEEP_SCOPE · 仅支持原会话已结束的普通单平台写入');
+        }
         if(grant.original&&!identity){
           const [platform]=grant.projects;
           this.#matchOriginal(grant.original,sourceConversation,platform,
@@ -1003,14 +1167,26 @@ export class Runs {
     }
     const receiptKey=saved?saved.receiptKey:unattended&&writeTurns?deliveryKey(sourceConversation,sourceTurn):undefined;
     const accountContract=saved?saved.accountContract:sequence?.contract;
-    const params = format({ ...(accountContract&&{accountContract}), ...(receiptKey&&{receiptKey}), ...recovery, ...(writeTurns&&{writeTurns}), ...(unattended&&{unattended,stability,tripService:saved?.tripService??serviceDigest()}), ...(repair&&{repair:repair.ref}), ...(assistance&&{assistance}), ...(debugStep&&{debugStep}), ...(caseTag&&{caseTag}), ...(apiBinding&&{apiBinding}), ...(writeBinding&&{writeBinding}), ...(explicitIsolation!==undefined&&{explicitIsolation}), ...workflow(purpose,requiredChecks,requiredChecksByProject,projects), ...options, ...(skipCapture===true&&{skipCapture:true}), ...(catalogKey && {catalogKey}), ...(catalogId && {catalogId}), ...(partialSelection && {partialSelection}), ...(file && {file}), ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}), ...(previous?.failedTests.length && {failedTests:previous.failedTests}) });
+    const daily=dailyPlan(dailySeries,saved?saved.dailySeries?.scope:
+      writeTurns&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(sourceTurn)&&
+      grant?.mode==='write'&&catalogKey&&catalogId&&!catalogSpecial&&purpose==='regression'&&
+      !binding&&!unattended&&!disposition&&!repair&&!previous&&!plan&&!planId&&!userGesture&&
+      projects.length===1&&mobile.length===1&&!retries&&repeat===1&&!aliases&&!this.team&&
+      inputHash(format([writeTurns[mobile[0]],grant.dataTags[mobile[0]],repairKey??catalogKey,catalogId,catalogProjects,
+        file,select.grep,requiredChecks,requiredChecksByProject,assistance,
+        ...(repairKey?[explicitIsolation,skipCapture]:[])])));
+    const params = format({ ...(daily&&{dailySeries:daily}), ...(disposition&&{disposition}), ...(accountContract&&{accountContract}), ...(receiptKey&&{receiptKey}), ...recovery, ...(writeTurns&&{writeTurns}), ...(unattended&&{unattended,stability,tripService:saved?.tripService??serviceDigest()}), ...(repair&&{repair:repair.ref}), ...(assistance&&{assistance}), ...(debugStep&&{debugStep}), ...(caseTag&&{caseTag}), ...(apiBinding&&{apiBinding}), ...(writeBinding&&{writeBinding}), ...(explicitIsolation!==undefined&&{explicitIsolation}), ...workflow(purpose,requiredChecks,requiredChecksByProject,projects), ...options, ...(skipCapture===true&&{skipCapture:true}), ...(catalogKey && {catalogKey}), ...(catalogId && {catalogId}), ...(catalogProjects && {catalogProjects}), ...(catalogSpecial&&{catalogSpecial}), ...(partialSelection && {partialSelection}), ...(file && {file}), ...(binding && {team:binding}), ...(label && {planTitle:label}), ...(plan && {source:plan}), projects: [...new Set(projects)].sort(), environment, grep: select.grep ?? null, repeat, retries, ...(previous && {previous:previous.runId}), ...(previous?.failedTests.length && {failedTests:previous.failedTests}) });
     const tripParams=unattended?JSON.parse(params):undefined;
     if(unattended)validateTrip(tripParams,sourceConversation);
     let priorTrip;
     const runId = randomUUID();
     const series=purpose==='debug'&&(select.grep||file)
       ? createHash('sha256').update(format([environment,file,select.grep,plan,binding?.scope])).digest('hex') : undefined;
-    const formalWatch=purpose==='regression' && !!sourceConversation && projects.length>1;
+    // A single device selected from a multi-platform catalog can notify
+    // without certifying the other platform or granting a repair replay.
+    const formalWatch=purpose==='regression' && !!sourceConversation && (projects.length>1||
+      assistance&&mobile.length===1&&!previous&&!retries&&repeat===1&&!caseTag&&
+      (!!catalogKey||!!flow||!select.grep));
     const incremental=!!sourceConversation && projects.length>1 &&
       independentDevices && !plan && !previous && !planId && !retries && repeat===1;
     const snapshotEligible=!binding&&sourceConversation&&projects.length===1&&!plan&&!previous&&!api&&!grant&&!apiBinding&&!writeBinding&&
@@ -1021,14 +1197,23 @@ export class Runs {
     const watchFailures=snapshotEligible&&assistance&&
       (!mobile.length||(options[mobile[0]+'Device']&&(options.appId||options.appIds)));
     const receipt=(id,state,duplicate)=>({
+      ...(daily&&{dailySeries:{limit:daily.limit,previousRunId:daily.previousRunId,...(daily.allowRepair&&{allowRepair:true}),
+        next:'先核实恢复及剩余授权，续跑用本次 runId 作为 previousRunId。失败计一次。'+
+          (daily.allowRepair?'失败后修复测试代码可用最新目录键，沿用 allowRepair 和上限，按新版本单独验收。':'按原版复验，保留修复，不为续跑回退代码。')}}),
       ...startReceipt(id,state,duplicate,purpose,series,
-        formalWatch || watchFailures || this.active.get(id)?.remainingProjects!==undefined || this.waiting.get(id)?.incremental),
-      ...(this.active.has(id)&&{codePinned:this.active.get(id).codePinned})
+        formalWatch || watchFailures || assistance&&mobile.length>0 || this.active.get(id)?.remainingProjects!==undefined || this.waiting.get(id)?.incremental),
+      ...(this.active.has(id)&&{codePinned:this.active.get(id).codePinned}),
+      ...(sourceConversation&&!userGesture&&!planId&&mobile.length&&{
+        execution:{mode:unattended?'unattended':assistance?'conversation':'script',
+          entryAdvice:assistance?'declared-only':'off',
+          ...(assistance&&{entryKit:this.active.get(id)?.entryKit??'unknown'}),
+          next:assistance?'仅处理用例声明的协助。entryKit 非 template 先查实际导出和入口声明。收到 changes 先查证，released 为 false 时不抢设备、不重启。是否实际求助和复核看 run_report。':
+            unattended?'严格独立运行，不向会话求助。':'本轮只执行脚本。后续需要原会话跟进时，先核实工程入口声明和协助范围，再用 assistance:true。不要为切换模式重发本轮。'}})
     });
     const prior = () => {
       const existing = this.db.prepare('SELECT * FROM runs WHERE request=?').get(requestId);
       if (!existing) return null;
-      if (existing.params !== params||(unattended||writeScope!==undefined)&&(userGesture||
+      if (existing.params !== params||(assistance||unattended||writeScope!==undefined)&&(userGesture||
           this.db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(existing.id)?.conversation!==sourceConversation))
         throw Error(REQUEST_CONFLICT);
       return receipt(existing.id,existing.state,true);
@@ -1043,6 +1228,8 @@ export class Runs {
       const [platform]=grant.projects;
       const proof=readRecoveryProof(this,grant.original,{platform,accountTag:grant.accountTags[platform],
         dataTag:grant.dataTags[platform]},sourceConversation);
+      if(proof.state==='kept')return {started:false,originalRunId:grant.original,recoveryProof:proof,
+        next:'原运行已按用户决定保留现状，不再核验或清理。没有恢复证明，不得计作通过。'};
       if(proof.state==='verified')return {started:false,originalRunId:grant.original,recoveryProof:proof,
         ...(projects.length>1&&{notStartedProjects:projects}),
         next:'原运行已核实恢复。本次只返回历史凭据，未启动新运行、未读取当前页面，不再发送核验或清理。'};
@@ -1109,6 +1296,11 @@ export class Runs {
         if(replay){this.db.exec('COMMIT');return replay;}
       }
       if(writeTurns)for(const [platform,key] of Object.entries(writeTurns)){
+        checkDailyChain(this,sourceConversation,platform,key,file,select.grep,daily,grant,catalogKey,catalogId);
+        // Only a fully matched predeclared chain has already checked *all*
+        // overlaps and the last recovery receipt. Unplanned runs retain the
+        // original replay guard, even after a successful recovery.
+        if(daily)continue;
         // A split run can still be active after a failed peer has released its
         // own resources. Only service receipts can establish that boundary or
         // prove cancellation before launch. An interrupted write always wins.
@@ -1171,6 +1363,10 @@ export class Runs {
         // Keep their existing working directory and reader lock.
         let suite;
         try{suite=readSuite(cwd,{complete:true});}catch{}
+        if(daily?.allowRepair){
+          if(!suite||!managedSuite(suite))throw Error('WRITE_SERIES_SCOPE · 无法固定修复版本，未启动');
+          selectCase(this,{suite,ref:{digest:suiteDigest(suite)}},catalogKey,projects);
+        }
         if(!suite&&unattended)throw Error('ROUNDTRIP_INPUT · 工程输入已变化，请重新检查 preflight.authoring.executionInputs');
         if(suite)inputs=suiteInputs(suite);
         if(suite&&!repair&&managedSuite(suite)){
@@ -1275,6 +1471,8 @@ export class Runs {
         }
       }
       delete runnerEnv.TESTLAB_DEVICE_SDK;
+      delete runnerEnv.TESTLAB_HANDOFF_SDK;
+      delete runnerEnv.TESTLAB_IOS_SESSION;
       delete runnerEnv.TESTLAB_ANDROID_PROBES;
       delete runnerEnv.TESTLAB_DEVICE_STATE_DIR;
 
@@ -1289,6 +1487,7 @@ export class Runs {
       const scopes=split?splitWriteScope(grant):null;
       const slot = { codePinned:!!codeTicket, formalWatch, watchFailures:!!(watchFailures&&inputs), child:null, children:new Set(), guards:new Set(), deviceIds, grant, assistance, host, timer: null, cancelling: false, sourceConversation, controller:new AbortController(),
         estimatedReleaseAt: estimatedMs === null ? null : Math.round(Date.now() + estimatedMs) };
+      if(assistance&&mobile.length)slot.entryKit=entryKit(inputs);
       if(split)slot.remainingProjects=new Set(projects);
       this.active.set(runId, slot);
       const watch = Number.isSafeInteger(host) && host>1 ? setInterval(()=>{
@@ -1305,8 +1504,11 @@ export class Runs {
         const failures=guard.failures();
         await guard.close();
         slot.guards.delete(guard);
+        for(const project of guard.retained())this.append(runId,{kind:'data.kept',project});
         for(const {platform,pending,error} of failures) {
-          const reason=error??(pending
+          const reason=error??(pending&&disposition
+            ? `WRITE_KEEP_UNCONFIRMED · 原运行 ${pending} 的现状未确认，保留待办。按原授权只读核实现状，不要自动清理或重放。`
+            : pending
             ? `RESTORE_UNVERIFIED · 测试数据恢复未确认。已授权清理时用 writeScope.recoverRunId=${pending} 和 lab.recoverTestData 清理并复核。按一次执行的目标，核实恢复后分别报告原业务结果和恢复结果，不换编号重跑。`
             : 'WRITE_NOT_STARTED · 本次授权未进入变更阶段，请核对账号、设备和初始状态。');
           this.append(runId,{kind:'runner.error',phase:'preflight',message:platform+' · '+reason,
@@ -1316,6 +1518,7 @@ export class Runs {
         return failures.length>0;
       };
       const finish = async (code, signal) => {
+        slot.progress?.close();
         clearInterval(watch);clearTimeout(slot.timer);
         endCapture(this,runId);
         slot.child = null;
@@ -1340,7 +1543,6 @@ export class Runs {
         suiteLease?.close();
         this.active.delete(runId);
         if(unattended){
-          clearTimeout(slot.deadline);
           this.recordEvent(runId,{kind:'trip.result',runId,audit,assisted:!!slot.assisted,build:slot.tripBuild,journal:slot.guard?.tripResult(),
             released:!slot.cancelling&&ended!=='blocked',durationMs:Date.now()-started});
         }
@@ -1354,15 +1556,18 @@ export class Runs {
         // A successful Playwright exit can still have skipped a whole platform
         // or swallowed a failed assertion. Keep the runner result and evidence,
         // but don't publish a green formal run when its contract wasn't met.
-        if (passed && !slot.cancelling && purpose==='regression' && !previous &&
-            (requiredChecks.length || Object.keys(requiredChecksByProject??{}).length)) {
+        if (passed && !slot.cancelling && (disposition||purpose==='regression' && !previous &&
+            (requiredChecks.length || Object.keys(requiredChecksByProject??{}).length))) {
           try {
             const {acceptance}=readReport(this.db,this.dir,runId,new Map(),undefined,true);
-            if(unattended&&!acceptance.roundTrip?.eligible){
+            if(disposition&&!acceptance.retention?.confirmed){
+              this.append(runId,{kind:'runner.error',phase:'verification',message:'WRITE_KEEP_UNCONFIRMED · 缺少本轮现状核实回执，不重放写入'});
+              passed=false;
+            }else if(unattended&&!acceptance.roundTrip?.eligible){
               this.append(runId,{kind:'runner.error',phase:'verification',
                 message:'ROUNDTRIP_UNVERIFIED · '+(acceptance.roundTrip?.reasons.join(', ')||'缺少运行证据')});
               passed=false;
-            }else if(!acceptance.allVerified) {
+            }else if(purpose==='regression'&&!acceptance.allVerified) {
               const missing=Object.entries(acceptance.byProject)
                 .filter(([,p])=>p.missingChecks.length||p.missing||!p.passed)
                 .map(([project,p])=>project+' · '+(p.missingChecks.join('、')||'缺少用例结果'));
@@ -1466,7 +1671,7 @@ export class Runs {
         lines.on('line', line => {
           try {
             const event = JSON.parse(line);
-            if(event.kind==='trip.result')return;
+            if(event.kind==='trip.result'||event.kind==='data.kept')return;
             if(event.kind==='run.begin'){
               event.inputDigest=inputs?.digest;
               event.codePinned=slot.codePinned;
@@ -1666,12 +1871,18 @@ export class Runs {
               if(grant.original)runnerEnv.TESTLAB_TRIP_RECOVERY='1';
               if(unattended){
                 runnerEnv.TESTLAB_TRIP_AUDIT=slot.inputDir;
-                slot.deadline=setTimeout(()=>{if(this.active.has(runId))this.cancel(runId);},Math.max(1,started+780000-Date.now()));
+                slot.progress=tripProgress(()=>{
+                  if(this.active.get(runId)!==slot||slot.cancelling)return;
+                  try{
+                    this.append(runId,{kind:'runner.error',phase:'execution',
+                      message:'ROUNDTRIP_DEADLINE · 无人值守运行持续无新业务或恢复记录，系统已发起停止。按原运行核对未执行项和数据状态。'});
+                  }finally{this.cancel(runId);}
+                });
               }
               const checks=purpose==='regression'&&projects.length===1?[...requiredChecks,...(requiredChecksByProject?.[projects[0]]??[])]:[];
               slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant,excluded,
                 registeredDevices:{android:resolved.androidDevice,ios:resolved.iosDevice},
-                tripOptions:{checks,batch:stability,strict:unattended,prior:priorTrip,started},sequence});
+                tripOptions:{checks,batch:stability,strict:unattended,prior:priorTrip,progress:slot.progress},sequence});
               slot.guards.add(slot.guard);
               for(const platform of slot.guard.unavailable)excluded.add(platform);
               runnerEnv.TESTLAB_WRITE_SOCKET=slot.guard.path;
@@ -1839,20 +2050,22 @@ export class Runs {
     return {runId,id,deleted:true};
   }
 
-  saveDiagnosis({runId, caseId, category, verified, inferred = [], missing = []}, sourceConversation) {
-    this.row(runId);
+  saveDiagnosis({runId, caseId, category, issueKey, verified, inferred = [], missing = []}, sourceConversation) {
+    if(JSON.parse(this.row(runId).params).team?.scope!==this.team?.scope)throw Error('RUN_NOT_FOUND');
     if (archived(this.db,runId)) throw Error("详细记录已清理");
     if (!['product','test','environment','data','flaky','unknown'].includes(category)) throw Error('无效的诊断分类');
+    if(issueKey!==undefined&&(typeof issueKey!=='string'||!/^[a-z][a-z0-9_-]{0,38}$/.test(issueKey)))
+      throw Error('issueKey 须以小写字母开头，最多 39 个小写字母、数字、下划线或连字符');
     const sections = [verified, inferred, missing];
     if (sections.some(items => !Array.isArray(items) || items.length > 12 ||
         items.some(text => typeof text !== 'string' || !text.trim() || text.length > 1000)) ||
         sections.every(items => !items.length)) throw Error('诊断需要有效的证据或说明');
     if (caseId !== undefined && !this.report(runId).cases.some(item => item.caseId === caseId)) throw Error('用例不属于这次运行');
     const id = randomUUID();
-    const body = {id, caseId, category, verified, inferred, missing, sourceConversation, at:new Date().toISOString()};
+    const body = {id, caseId, category, issueKey, verified, inferred, missing, sourceConversation, at:new Date().toISOString()};
     mutation(this.db, 'diagnose').run(id, runId, JSON.stringify(body));
     this.changes.emit('team-sync',runId);
-    return {id, runId};
+    return {id, runId, diagnosisReview:diagnosisReview(readDiagnoses(this.db,runId))};
   }
 
   artifact(runId, id) {
@@ -1863,6 +2076,21 @@ export class Runs {
        AND json_extract(body,'$.artifactId')=:id LIMIT 1),:id)`).get({run:runId,id});
     if (!row) throw Error('ARTIFACT_NOT_FOUND');
     return {contentType:row.mime, purged:row.bytes===null, body:row.bytes && Buffer.from(row.bytes).toString('base64')};
+  }
+
+  // An image block never falls back to sending raw base64 as model text.
+  artifactFrame(runId,id,source) {
+    if(typeof source!=='string'||!source||typeof runId!=='string'||typeof id!=='string'||
+      !this.db.prepare(`SELECT 1 FROM run_origins o JOIN runs r ON r.id=o.run
+        WHERE r.id=? AND o.conversation=? AND json_extract(r.params,'$.team.scope') IS ?`)
+        .get(runId,source,this.team?.scope??null))return;
+    let image;
+    try {image=this.artifact(runId,id);}
+    catch(error){if(error.message==='ARTIFACT_NOT_FOUND')return;throw error;}
+    if(!image.body||Buffer.byteLength(image.body,'base64')>2*1024*1024)return;
+    if(image.contentType==='image/png'?image.body.startsWith('iVBORw0KGgo'):
+      image.contentType==='image/jpeg'&&image.body.startsWith('/9j/'))
+      return {type:'image',mimeType:image.contentType,data:image.body};
   }
 
   append(id, event) {
@@ -1944,12 +2172,15 @@ export class Runs {
       this.progressCache.delete(runId);
       return {runId,state:row.state};
     }
+    const params=JSON.parse(row.params);
     const snapshot=this.progressCache.get(runId) ?? {
+      checks:observedChecks(params),
       cursor:0, cases:new Map(), active:new Map(), builds:new Map(), targets:{}, plans:new Map(), planned:0, plannedByProject:{}
     };
     for(const {seq,body} of this.db.prepare('SELECT seq,body FROM events WHERE run=? AND seq>? ORDER BY seq').iterate(runId,snapshot.cursor)){
       const e=JSON.parse(body);
       snapshot.cursor=seq;
+      snapshot.checks?.accept(e);
       projectPlans(snapshot.plans,e);
       if(e.kind==='device.target')recordTarget(snapshot.targets,e);
       if(e.kind==='project.result' && e.released)(snapshot.projectStates??={})[e.project]=e.state;
@@ -1971,18 +2202,81 @@ export class Runs {
     const cases=[...snapshot.cases.values()];
     const summary={total:cases.length,passed:0,failed:0};
     for(const item of cases) if(item.result==='passed'||item.result==='failed') summary[item.result]++;
-    const {projects,grep,environment,source,purpose='regression',planTitle}=JSON.parse(row.params);
+    const {projects,grep,environment,source,purpose='regression',planTitle}=params;
     const installed = source && {app:source.app,revision:source.revision,commit:source.commit,builds:[...snapshot.builds.values()]};
     const queuePosition=[...this.waiting.keys()].indexOf(runId)+1 || null;
-    return {runId,state:row.state,nextSeq:cursor,progress:{planned,plannedByProject,...pendingPlans(snapshot.plans,snapshot.cases),...(snapshot.projectStates&&{projectStates:snapshot.projectStates}),phaseTitle,queuePosition,summary,cases,
+    return {runId,state:row.state,nextSeq:cursor,progress:{planned,plannedByProject,...(snapshot.checks&&{checkProgress:snapshot.checks.summary()}),...pendingPlans(snapshot.plans,snapshot.cases),...(snapshot.projectStates&&{projectStates:snapshot.projectStates}),phaseTitle,queuePosition,summary,cases,
       run:{runId,state:row.state,projects,environment,startedAt:row.started,purpose,title:runTitle({projects,grep,planTitle,purpose}),
         ...(installed && {source:installed})}}};
+  }
+
+  // A case can wait twice in the same step. Only pair adjacent attachment
+  // siblings, ignoring concurrent cases, never a screenshot from an earlier wait.
+  waitArtifact(runId,event,parent,frame,cursor){
+    if(frame?.stepId!==parent||frame.name!==`等待现场.${frame.contentType==='image/png'?'png':'jpg'}`)return;
+    const previous=this.db.prepare(`SELECT body FROM events WHERE run=? AND seq<?
+      AND json_extract(body,'$.caseId')=? ORDER BY seq DESC LIMIT 4`)
+      .all(runId,cursor,event.caseId).map(({body})=>JSON.parse(body));
+    if(event.kind==='step.end'){
+      const [start,end,,imageStart]=previous;
+      if(start?.kind!=='step.begin'||start.stepId!==event.stepId||start.category!=='test.attach'||start.parentId!==parent||
+        end?.kind!=='step.end'||end.evidenceStepId!==parent||end.error||end.skipped||end.evidence||
+        imageStart?.kind!=='step.begin'||imageStart.stepId!==end.stepId||imageStart.category!=='test.attach'||imageStart.parentId!==parent||
+        previous.some(e=>(e.attempt??0)!==(event.attempt??0)))return;
+    }
+    const image=previous[event.kind==='step.end'?2:0];
+    if(image?.kind==='artifact'&&image.artifactId===frame.id&&(image.attempt??0)===(event.attempt??0))return frame.id;
+  }
+
+  // Playwright sends attachments on step.end and replays them as observe at
+  // case end. Accept only a live parent, never infer a gesture or an answer.
+  observeWait(runId,slot,event){
+    const {kind,caseId,attempt=0,stepId}=event;
+    const facts=kind==='step.end'&&Array.isArray(event.evidence)?event.evidence:
+      kind==='observe'?[event]:[];
+    const signal=facts.find(f=>f?.kind==='observe'&&pageSignalAdvice(f.data,'sampling'))?.data;
+    const decision=signal??facts.find(f=>f?.kind==='observe'&&f.data?.kind==='pageDecision')?.data;
+    // Separate budgets: a status hint cannot consume the paired image review.
+    for(const reviews of [slot.waitReviews,slot.signalReviews]){
+      if(!reviews?.size)continue;
+      for(const [project,item] of reviews){
+        if(!item)continue;
+        const ended=kind==='run.end'||kind==='runner.error'||kind==='project.result'&&project===event.project;
+        const advanced=caseId===item.caseId&&(kind==='case.begin'||attempt===item.attempt&&(
+          ['case.end','user.wait','assist.wait','check'].includes(kind)||
+          kind==='step.begin'&&event.category==='test.step'||
+          kind==='step.end'&&(stepId===item.stepId||event.error||event.attention)||
+          facts.some(f=>f?.kind==='check'||['pageWait','pageSignal'].includes(f?.data?.kind)&&f.data.phase==='timeout')));
+        if(ended||advanced||item.expires<=Date.now())reviews.set(project,null);
+      }
+    }
+    const key=signal?'signalReviews':'waitReviews';
+    if(!decision||(!signal&&(decision.intent!=='wait'||decision.reason!=='undeclared'||decision.route!=='viewport'||
+       decision.candidates!==0))||event.error||event.skipped||event.attention||slot.inputs?.size||
+       slot[key]?.has(event.project)||slot[key]?.size===2||
+       !Number.isSafeInteger(decision.frames)||decision.frames<4||decision.frames>1000000||
+       !Number.isSafeInteger(decision.remainingMs)||decision.remainingMs<5000||decision.remainingMs>(signal?120000:300000))return;
+    this.progress(runId);
+    const snapshot=this.progressCache.get(runId),live=snapshot?.active.get(caseId);
+    if(!live||live.attempt!==attempt)return;
+    const parent=kind==='step.end'?event.evidenceStepId:stepId??(live.steps.size===1?live.steps.keys().next().value:undefined);
+    if(!parent||!live.steps.has(parent))return;
+    const current=snapshot.cases.get(caseId),project=current?.project;
+    if(!['android','ios'].includes(project)||event.project!==undefined&&event.project!==project||
+       slot[key]?.has(project)||snapshot.projectStates?.[project])return;
+    const {frames,remainingMs}=decision;
+    const detail=signal?{page:signal.value,route:signal.route,advice:pageSignalAdvice(signal,'sampling')}:
+      {artifactId:this.waitArtifact(runId,event,parent,current.frames?.at(-1),snapshot.cursor)};
+    (slot[key]??=new Map()).set(project,{caseId,attempt,stepId:parent,seq:snapshot.cursor,frames,remainingMs,
+      ...detail,expires:Date.now()+Math.min(15000,remainingMs-1000)});
+    this.changes.emit('project:'+runId);
   }
 
   // Runner notifications are transient, scoped to one run and never part of a report.
   inputEvent(runId,event) {
     const slot=this.active.get(runId);
     if (!slot?.sourceConversation || slot.cancelling) return;
+    if(slot.assistance===true)this.observeWait(runId,slot,event);
     const {caseId,attempt=0,stepId,kind}=event;
     if(slot.assistanceChecks?.size)this.observeAssistance(runId,slot,event);
     if(kind==='assist.wait'){
@@ -2014,6 +2308,13 @@ export class Runs {
       const project=snapshot.cases.get(caseId)?.project;
       const assistance={request:randomUUID(),caseId,attempt,stepId,project,deadlineAt,label,rule,observed,options};
       const item={caseId,attempt,stepId,deadlineAt,assistance};
+      // Pin only this invocation's paired attachment. A screenshot at step
+      // end, an earlier retry or the latest frame on another phone is unrelated.
+      if(id&&event.data.entryFrame===true&&action===undefined&&['android','ios'].includes(project)){
+        const frame=snapshot.cases.get(caseId).frames?.at(-1);
+        if(frame?.stepId===stepId&&frame.name===`entry-${id}.${frame.contentType==='image/png'?'png':'jpg'}`)
+          item.frameId=frame.id;
+      }
       if(action!==undefined){
         if(action!=='scroll'||!id||attempt!==0||!this.navigationLive(slot,item)||
           !options.every(o=>['up','down','left','right'].includes(o)))return;
@@ -2071,7 +2372,8 @@ export class Runs {
   recordAssistance(runId,item,state){
     const {request,caseId,attempt,stepId,project,deadlineAt,action}=item.assistance;
     const key=createHash('sha256').update(request).digest('hex');
-    const body={kind:'assist.receipt',key,state,scope:{caseId,attempt,stepId,project,deadlineAt,action},option:item.option};
+    const body={kind:'assist.receipt',key,state,scope:{caseId,attempt,stepId,project,deadlineAt,action},option:item.option,
+      ...(item.frameOffered&&{frameOffered:true})};
     mutation(this.db,'event').run(runId,new Date().toISOString(),format(body),runId);
     item.receipt=state;
   }
@@ -2106,6 +2408,26 @@ export class Runs {
       }else continue;
       slot.assistanceChecks.delete(fact.id);
     }
+  }
+
+  // Resolve on the live single-run response only. No bytes or frame lookup
+  // keys in durable receipts, multi-run notifications or resumed background reads.
+  assistanceFrame(runId,request,source,offer=false){
+    const slot=this.active.get(runId);
+    if(!source||slot?.sourceConversation!==source||!slot.assistance||slot.cancelling||typeof request!=='string')return;
+    const item=[...(slot.inputs?.values()??[])].find(i=>i.assistance?.request===request);
+    if(!item?.frameId||item.delivered||item.receipt!=='pending'||item.deadlineAt<=Date.now())return;
+    const run=this.row(runId);
+    if(terminal.has(run.state))return;
+    const frame=this.artifactFrame(runId,item.frameId,source);
+    if(!frame||item.deadlineAt<=Date.now())return;
+    // This only proves that MCP assembled an image response. A model may
+    // still disconnect or receive text only. Keep the reply state pending.
+    if(offer&&!item.frameOffered){
+      item.frameOffered=true;
+      this.recordAssistance(runId,item,'pending');
+    }
+    return frame;
   }
 
   assistanceReceipt(runId,request,source){
@@ -2229,7 +2551,7 @@ export class Runs {
 
   // Use a single ordered cursor for observations and release receipts. A reconnect
   // may arrive after the active slot was removed, including on the last project.
-  completionChanges(runId,afterSeq,source) {
+  completionChanges(runId,afterSeq,source,reviewMode='take') {
     const slot=this.active.get(runId);
     if(slot?.cancelling)return;
     const owner=this.db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(runId)?.conversation;
@@ -2241,7 +2563,32 @@ export class Runs {
     const records=this.db.prepare(`SELECT seq,at,body FROM events WHERE run=? AND seq>? AND
       (json_extract(body,'$.kind')='project.result' OR json_extract(body,'$.attention') IS NOT NULL)
       ORDER BY seq LIMIT 33`).all(runId,afterSeq);
-    if(!records.length)return;
+    if(!records.length){
+      // Prefer durable failures and releases, plus real interactive requests.
+      // A resumed/probe read must never consume this one-shot notification.
+      if(reviewMode==='off'||source!==owner||slot?.sourceConversation!==owner||slot.assistance!==true||
+        params.assistance!==true||params.unattended||!Array.isArray(params.projects)||
+        row.state!=='running'||slot.inputs?.size)return;
+      // A later notification must not move the cursor past an earlier one.
+      const hints=[];
+      for(const reviews of [slot.waitReviews,slot.signalReviews])
+        for(const [project,item] of reviews??[])if(item)hints.push({reviews,project,item});
+      for(const {reviews,project,item} of hints.sort((a,b)=>a.item.seq-b.item.seq)){
+        if(!item||item.seq<=afterSeq||item.expires<=Date.now()||!params.projects.includes(project)||
+          slot.remainingProjects&&!slot.remainingProjects.has(project))continue;
+        if(reviewMode==='take')reviews.set(project,null);
+        const {seq,frames,remainingMs,artifactId}=item;
+        if(item.page)return {waitReview:{project,seq,frames,remainingMs,route:item.route,reason:'page-state',page:item.page,
+          next:'原运行继续等待。'+item.advice+'可只读核对 network_list 和同环境已配置的 http_request health=true。此提醒不授权操作，不接管设备，不判失败。按 nextForResult 续等。'},
+          nextForResult:{name:'run_status',arguments:{runId,waitFor:'completion',afterSeq:seq}}};
+        const evidence=artifactId?'可用 artifact_get 传本次 runId、id=artifactId、asImage=true 查看等待现场，':'可核对已有证据，';
+        return {waitReview:{project,seq,frames,remainingMs,route:'viewport',reason:'undeclared',
+          ...(artifactId&&{artifactId}),
+          next:'原运行继续等待。'+evidence+'检查可见范围并准备定位修复。此提醒不授权操作，不接管设备，不判失败。按 nextForResult 续等。'},
+          nextForResult:{name:'run_status',arguments:{runId,waitFor:'completion',afterSeq:seq}}};
+      }
+      return;
+    }
     const more=records.length>32;
     if(more)records.pop();
     const changes=[],caseFailures=[],latest=new Map();
@@ -2269,7 +2616,8 @@ export class Runs {
       ...(latest.size&&{projectResults:[...latest.values()],remainingProjects:[...(slot?.remainingProjects??[])]})};
   }
 
-  async waitAny({runs,waitMs=30000},source,signal) {
+  async waitAny({runs,waitMs=30000,reviewMode='take'},source,signal) {
+    signal?.throwIfAborted();
     if(!source||typeof source!=='string')throw Error('RUN_NOT_FOUND');
     if(!Array.isArray(runs)||!runs.length||runs.length>16||!Number.isInteger(waitMs)||waitMs<0||waitMs>30000)
       throw Error('INVALID_WAIT · runs 提供 1 到 16 条运行，waitMs 最大 30000');
@@ -2290,7 +2638,7 @@ export class Runs {
           unavailable.push(runId);
           continue;
         }
-        const update=this.completionChanges(runId,afterSeq,source);
+        const update=this.completionChanges(runId,afterSeq,source,reviewMode);
         const slot=this.active.get(runId);
         // Don't answer, advance or deliver interactive requests here. Hand them
         // back to the existing owner-only single-run protocol.
@@ -2328,9 +2676,10 @@ export class Runs {
     return read();
   }
 
-  async status({ runId, afterSeq, waitFor = 'events', waitMs = waitFor === 'completion' ? 30000 : 0 }, question,source,connection) {
+  async status({ runId, afterSeq, waitFor = 'events', waitMs = waitFor === 'completion' ? 30000 : 0,reviewMode='take' }, question,source,connection) {
     connection?.throwIfAborted();
-    const watch=waitFor==='completion' && afterSeq!==undefined;
+    const incremental=afterSeq!==undefined;
+    const watch=waitFor==='completion'&&(incremental||source&&this.active.get(runId)?.assistance===true);
     if(afterSeq===undefined)afterSeq=0;
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw Error('Invalid cursor or wait');
     if (!['events','completion'].includes(waitFor)) throw Error('Invalid wait mode');
@@ -2346,7 +2695,13 @@ export class Runs {
       });
     const row = this.row(runId);
     const completion = waitFor === 'completion';
-    const updates=()=>watch?this.completionChanges(runId,afterSeq,source):undefined;
+    const updates=(mode=reviewMode==='off'?'off':'peek')=>{
+      if(!watch)return;
+      const update=this.completionChanges(runId,afterSeq,source,mode);
+      // Older assisted receipts omit the cursor. Do not replay historical
+      // failure pages to those callers on every completion wait.
+      if(incremental||update?.waitReview)return update;
+    };
     if (waitMs && !terminal.has(row.state) && (completion || !read().length) && !question?.() && !updates()) {
       const channel = completion ? 'complete:' + runId : runId;
       await new Promise((resolve,reject) => {
@@ -2370,7 +2725,7 @@ export class Runs {
       });
       connection?.throwIfAborted();
     }
-    if (completion) return {runId, state:this.row(runId).state,...updates()};
+    if (completion) return {runId, state:this.row(runId).state,...updates(reviewMode)};
     const events = read();
     return { state: this.row(runId).state, events, nextSeq: events.at(-1)?.seq ?? afterSeq };
   }
@@ -2411,6 +2766,7 @@ export class Runs {
     if (!slot) throw Error('RUN_OWNED_BY_ANOTHER_RELAY');
     if (!slot.cancelling) {
       slot.cancelling = true;
+      slot.progress?.close();
       if(slot.permit)try{rmSync(slot.permit,{force:true});}catch{} // The guard and process group are also revoked.
       if(slot.apiPermit)try{rmSync(slot.apiPermit,{force:true});}catch{} // Continue terminating the process group.
       for(const item of slot.inputs?.values()??[])if(item.permit){
@@ -2435,6 +2791,10 @@ export class Runs {
 
 const screenshotReasons=new Set(['disabled','unavailable','limit','sensitive','oversize']);
 
+export function readDiagnoses(db,runId){
+  return db.prepare('SELECT body FROM diagnoses WHERE run=? ORDER BY rowid').all(runId).map(row=>JSON.parse(row.body));
+}
+
 // Pure reader shared with the offline sync command. It cannot become a writer,
 // expire attachments, or mark another process's run as interrupted.
 export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,checkingCompletion=false,includeBatch=true) {
@@ -2447,16 +2807,20 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
       title:runTitle(params),purpose:params.purpose??'regression',outcome:result.outcome,archived:true},
       summary:result.summary,counts:result.counts,cases:[],verification:[],errors:[],acceptance:{fullRegression:false,detailsExpired:true}};
   }
+  const params=JSON.parse(row.params);
+  const checks=observedChecks(params);
   let inputDigest,codePinned,trip,tripCount=0,assisted=false;
   const purged = new Map(db.prepare('SELECT id,expires FROM artifacts WHERE run=? AND bytes IS NULL').all(runId).map(row=>[row.id,row.expires]));
   const changes = ruleChanges(db,runId);
   const mark = check => changes.has(check?.rule) ? {...check,ruleChange:changes.get(check.rule)} : check;
   const cases = new Map(), activeAttempts=new Map(), plans=new Map(), errors = [], networkEvents=[];
-  const builds=[],diagnostics=[],targets={},projectStates={};
+  const builds=[],diagnostics=[],targets={},projectStates={},retained=[];
   const screenshots={total:0,steps:0,cases:0,available:0,purged:0,reasons:{}};
   let planned=0, plannedByProject={}, phaseTitle=null, buildLog="";
   for (const event of db.prepare('SELECT body FROM events WHERE run=? ORDER BY seq').iterate(runId)) {
     const e = JSON.parse(event.body);
+    checks?.accept(e);
+    if(e.kind==='data.kept'){retained.push(e.project);continue;}
     if(e.kind==='trip.result'){
       trip=++tripCount===1&&(e.runId===undefined||e.runId===runId)?e:undefined;
       continue;
@@ -2524,12 +2888,15 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
   for (const item of cases.values()) summary[item.result ?? 'notRun']++;
   const html = join(dir, row.id, 'html', 'index.html');
   const htmlReport = terminal.has(row.state) && existsSync(html) ? { path: html, uri: pathToFileURL(html).href } : null;
-  const params = JSON.parse(row.params);
   const network=correlate(cases,networkEvents);
-  const {verification,acceptance}=assessRun(cases,checkingCompletion?{state:'passed'}:row,planned,errors,params,plannedByProject);
+  const {verification,acceptance}=assessRun(cases,checkingCompletion?{state:'passed'}:row,planned,errors,params,plannedByProject,retained);
   const targetInfo=targetReport(params,targets,builds);
   targetInfo.baselines=baselines(cases,params.projects,targetInfo.targets);
-  if(Object.values(targetInfo.baselines).some(b=>b.state==='conflict'))acceptance.fullRegression=false;
+  const invalidateRegression=()=>{
+    acceptance.fullRegression=false;
+    if(acceptance.selectedRegression)acceptance.selectedRegression=false;
+  };
+  if(Object.values(targetInfo.baselines).some(b=>b.state==='conflict'))invalidateRegression();
   if(inputDigest)targetInfo.inputDigest=inputDigest;
   if(codePinned!==undefined)targetInfo.codePinned=codePinned;
   const codeSummary={matched:0,changed:0,unknown:0};
@@ -2537,10 +2904,15 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
     if(attempt.status)codeSummary[attempt.code?.state??'unknown']++;
   }
   if(codeSummary.matched+codeSummary.changed+codeSummary.unknown)targetInfo.codeSummary=codeSummary;
-  const unverified=Object.entries(targetInfo.targets??{}).filter(([,t])=>t.requestedRevision&&!t.revisionVerified);
+  // A missing target receipt cannot waive a requested source build. Also
+  // preserve the original requirements recorded by earlier service versions.
+  const requested=new Set(Object.keys(params.source?.platforms??{}));
+  for(const [project,target] of Object.entries(targetInfo.targets??{}))
+    if(target.requestedRevision)requested.add(project);
+  const unverified=[...requested].filter(project=>targetInfo.targets?.[project]?.revisionVerified!==true);
   if(unverified.length) {
-    acceptance.unverifiedRevisions=unverified.map(([project])=>project);
-    acceptance.fullRegression=false;
+    acceptance.unverifiedRevisions=unverified;
+    invalidateRegression();
   }
   if(params.unattended&&(checkingCompletion||terminal.has(row.state))){
     acceptance.roundTrip=assessTrip({params,acceptance,cases:[...cases.values()],targets:targetInfo.targets,inputs:inputDigest,
@@ -2549,7 +2921,7 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
   }
   const queueIndex = [...waiting.keys()].indexOf(runId);
   if (queueIndex>=0) phaseTitle=queueReason(runId) ?? phaseTitle;
-  const diagnoses = db.prepare('SELECT body FROM diagnoses WHERE run=? ORDER BY rowid').all(runId).map(row=>JSON.parse(row.body));
+  const diagnoses = readDiagnoses(db,runId);
   const origin = db.prepare('SELECT conversation FROM run_origins WHERE run=?').get(runId);
   if(includeBatch&&!checkingCompletion&&terminal.has(row.state)&&params.unattended&&params.stability&&origin?.conversation)
     acceptance.stability=batchSummary(db,params,origin.conversation,
@@ -2560,5 +2932,5 @@ export function readReport(db,dir,runId,waiting=new Map(),queueReason=()=>null,c
   const sourcePlan=db.prepare('SELECT plan FROM plan_origins WHERE run=?').get(runId)?.plan;
   const team=params.team && {version:params.team.version,digest:params.team.digest,flow:params.team.flow};
   return { ...(Object.keys(projectStates).length&&{projectStates}), ...(network&&{network}), ...(team && {team}), diagnoses, sourcePlan, sourceConversation:origin?.conversation, htmlReport, buildLog, planned, plannedByProject, phaseTitle, queuePosition:queueIndex < 0 ? null : queueIndex+1, run: { ...(params.repair&&{repair:params.repair}), ...(kept(db,runId)&&{kept:true}), outcome:outcome(db,runId,row.state), ...(source && {source}), ...targetInfo, sourcePlan, planTitle:params.planTitle, purpose:params.purpose??'regression',requiredChecks:params.requiredChecks??[],requiredChecksByProject:params.requiredChecksByProject,title:runTitle(params), projects:params.projects, runId, state: row.state, startedAt: row.started, endedAt: row.ended, environment: JSON.parse(row.params).environment },
-    ...pendingPlans(plans,cases),summary, screenshots, verification, acceptance, cases: [...cases.values()], errors };
+    ...pendingPlans(plans,cases),...(checks&&{checkProgress:checks.summary()}),summary, screenshots, verification, acceptance, cases: [...cases.values()], errors };
 }

@@ -76,7 +76,15 @@ function pendingWrites(s) {
     return null;
   }
 }
-function rows(s,now,days,scan) {
+// SQLite can sort the original BLOBs for GROUP BY before evaluating length().
+// Materialize just the run key and byte count. NULL means purged, not zero bytes.
+function artifactSizes(db) {
+  const rows=db.prepare(`WITH sizes AS MATERIALIZED (
+    SELECT run,length(bytes) AS size FROM artifacts
+  ) SELECT run,coalesce(sum(size),0) n,count(size)<count(*) purged FROM sizes GROUP BY run`).all();
+  return new Map(rows.map(row=>[row.run,row]));
+}
+function rows(s,now,days,scan,artifacts) {
   const db=s.db;
   const queue=s.team?.reportQueue?.(s);
   const items=db.prepare(`SELECT r.id,r.params,r.ended,r.state,coalesce(k.value,0) AS keep
@@ -84,8 +92,6 @@ function rows(s,now,days,scan) {
     WHERE json_valid(params) AND json_extract(params,'$.team.scope') IS ?
     AND NOT EXISTS (SELECT 1 FROM runtime_options WHERE name='archived:'||r.id)
     ORDER BY r.rowid DESC`).all(s.team?.scope??null);
-  const blobs=db.prepare('SELECT run,coalesce(sum(length(bytes)),0) n,max(bytes IS NULL) purged FROM artifacts GROUP BY run');
-  const bytes=new Map(blobs.all().map(r=>[r.run,r]));
   const sizes=db.prepare(`SELECT
     coalesce(sum(CASE WHEN json_extract(body,'$.kind')='build.log' THEN length(CAST(body AS BLOB)) ELSE 0 END),0) logs,
     coalesce(sum(CASE WHEN json_extract(body,'$.kind')!='build.log' THEN length(CAST(body AS BLOB)) ELSE 0 END),0)
@@ -114,21 +120,21 @@ function rows(s,now,days,scan) {
     const due=!pending&&!busy&&!r.keep&&(expired||age>=days.files);
     if(!scan&&!due)return [];
     const {logs,details}=sizes.get({id:r.id});
-    const files=(bytes.get(r.id)?.n||0)+logs+outputs(s,r.id);
-    const purged=!!bytes.get(r.id)?.purged;
+    const stored=artifacts(r.id);
+    const files=(stored?.n||0)+logs+outputs(s,r.id);
+    const purged=!!stored?.purged;
     return [{id:r.id,name:runTitle(params),type,busy,pending,...(recoveryPending&&{recoveryPending}),purged,age,keep:!!r.keep,expired,details,files,
       release:(expired?details:0)+(due?files:0),purge:due&&files>0}];
   });
 }
 // Explorations store their last preview inline. Never send the image or actions
 // to the storage dialog. Bind newly recorded traces to the team at start time.
-function traces(s,now,days,scan) {
+function traces(s,now,days,scan,artifacts) {
   return s.db.prepare(`SELECT e.id,coalesce(k.value,0) AS keep,
       json_extract(body,'$.ended') AS ended,json_extract(body,'$.state') AS state,
       coalesce(json_extract(body,'$.appName'),json_extract(body,'$.app')) AS app,
       json_extract(body,'$.purged') AS purged,
-      coalesce(length(json_extract(body,'$.image')),0)+coalesce((
-        SELECT sum(length(bytes)) FROM artifacts WHERE run='explore:'||e.id),0) AS files,
+      coalesce(length(json_extract(body,'$.image')),0) AS preview,
       length(CAST(json_remove(body,'$.image') AS BLOB)) AS details
     FROM explorations e LEFT JOIN runtime_options k ON k.name='keep:'||e.id
     WHERE json_valid(body) AND json_extract(body,'$.scope') IS ?
@@ -137,16 +143,22 @@ function traces(s,now,days,scan) {
       const busy=t.state!=='ended'||!Number.isFinite(t.ended);
       const age=busy?0:Math.max(0,Math.floor((now-t.ended)/DAY));
       const expired=!busy&&!t.keep&&age>=days.debug;
-      const purge=!busy&&!t.keep&&t.files>0&&(expired||age>=days.files);
+      const due=!busy&&!t.keep&&(expired||age>=days.files);
+      if(!scan&&!due)return [];
+      const files=t.preview+(artifacts('explore:'+t.id)?.n||0);
+      const purge=due&&files>0;
       if(!scan&&!expired&&!purge)return [];
       return [{id:t.id,name:'探索 · '+(t.app||t.id),type:'debug',exploration:true,busy,age,purged:!!t.purged,
-        keep:!!t.keep,expired,purge,details:t.details,files:t.files,
-        release:(expired?t.details:0)+(purge?t.files:0)}];
+        keep:!!t.keep,expired,purge,details:t.details,files,
+        release:(expired?t.details:0)+(purge?files:0)}];
     });
 }
 function snapshot(s,now,scan=true) {
   const days=policy(s);
-  const items=rows(s,now,days,scan).concat(traces(s,now,days,scan));
+  // A daily check with no candidates must not scan the screenshot history.
+  let sizes;
+  const artifacts=id=>(sizes??=artifactSizes(s.db)).get(id);
+  const items=rows(s,now,days,scan,artifacts).concat(traces(s,now,days,scan,artifacts));
   const due=items.filter(r=>r.expired||r.purge);
   const token=createHash('sha256').update(JSON.stringify([scoped(s),days,due])).digest('hex');
   return {days,items,token};

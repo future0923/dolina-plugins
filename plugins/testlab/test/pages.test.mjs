@@ -10,6 +10,38 @@ test('the kit exports collectPages for authors',()=>{
   assert.equal(typeof kit.collectPages,'function');
 });
 
+test('arrival is independent of the list, and visible emptiness is not inferred from missing rows',()=>{
+  const classify=(page,rows=[],complete=false)=>kit.classifyCandidatePage({
+    page:{fresh:true,arrived:true,...page},rows,complete});
+  const unknown={status:'unknown',action:'inspect'};
+  assert.deepEqual(classify({empty:true}),{status:'empty',action:'block'});
+  assert.deepEqual(classify({}),unknown);
+  assert.deepEqual(classify({},[],true),unknown);
+  assert.deepEqual(classify({empty:true},[{id:'a'}],true),unknown);
+  assert.deepEqual(classify({arrived:false,empty:true}),{status:'not-arrived',action:'check-navigation'});
+  for(const page of [{arrived:'unknown'},{fresh:false},{loading:'yes'},{loadFailed:true,loading:true}])
+    assert.deepEqual(classify({...page,empty:true}),unknown);
+  assert.deepEqual(classify({loading:true,empty:true}),{status:'loading',action:'wait'});
+  assert.deepEqual(classify({loadFailed:true,empty:true}),{status:'load-failed',action:'diagnose'});
+  assert.deepEqual(classify({loading:true},[{id:'stale'}],true),{status:'loading',action:'wait'});
+});
+
+test('only a verified selection from the same complete batch proceeds to detail verification',()=>{
+  const batch={page:{fresh:true,arrived:true},rows:[{id:'private'}],complete:true};
+  const select=(b,exclude=[])=>kit.selectCandidate({...b,exclude,key:r=>r.id,eligible:()=>true});
+  const decide=kit.classifyCandidatePage;
+  const unknown={status:'unknown',action:'inspect'};
+  assert.deepEqual(decide(batch),{status:'candidates',action:'select'});
+  assert.deepEqual(decide(batch,select(batch)),{status:'ready',action:'verify'});
+  assert.deepEqual(decide(batch,select(batch,['private'])),{status:'no-candidate',action:'block'});
+  assert.deepEqual(decide(batch,select({...batch,rows:[{id:'private'}]})),unknown);
+  for(const change of [{complete:false},{rows:[{}]},{rows:[...batch.rows,...batch.rows]},
+    {page:{...batch.page,fresh:false}},{page:{...batch.page,empty:true}}]){
+    const changed={...batch,...change};
+    assert.deepEqual(decide(changed,select(changed)),unknown);
+  }
+});
+
 test('pages join on a repeated tail, count overlap once and stop only on a confirmed end',async()=>{
   const calls=readOf([
     {rows:[{id:'a'},{id:'b'},{id:'c'}],complete:true},

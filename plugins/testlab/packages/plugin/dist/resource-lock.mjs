@@ -55,7 +55,7 @@ function verify(root,pending){
   if(pending===null)return;
   try {
     const changes=JSON.parse(pending);
-    if(!Array.isArray(changes)||(changes.length!==1&&changes.length<3)||changes.length>17)throw Error();
+    if(!Array.isArray(changes)||changes.length<1||changes.length>64)throw Error();
     let before=true,after=true;
     for(const change of changes){
       const path=join(root,change.file),rel=relative(root,path);

@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {readReport} from './runs.mjs';
+import {readReport,readDiagnoses} from './runs.mjs';
+import {currentDiagnoses} from './workflow.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {join} from 'node:path';
 import {outcome} from './outcomes.mjs';
@@ -10,6 +11,9 @@ import {readSuite,suiteDigest} from './team-files.mjs';
 const require=createRequire(import.meta.url);
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const file=service=>join(service.dir,'lessons-'+hash(service.team?.scope??null)+'.json');
+const notesFile=service=>file(service)+'.findings';
+const dismissedFile=service=>file(service)+'.dismissed';
+const replay=(old,item)=>old&&hash({...old,at:undefined})===hash({...item,at:undefined});
 const scope=p=>hash([p.projects,p.environment,p.team?.flow,p.source?.app,p.appIds??p.appId]);
 const context=p=>hash([scope(p),p.file??p.grep]);
 export const categories=['dialog','locator','navigation','device','environment','data','recovery','other'];
@@ -123,14 +127,15 @@ function currentInputs(service) {
 // Keep references only. A diagnosis with a verified fact can still be a
 // product failure. A later diagnosis or withdrawal invalidates the binding.
 function diagnosisIds(service,id,required){
-  const all=service.db.prepare('SELECT body FROM diagnoses WHERE run=? ORDER BY rowid').all(id).map(r=>JSON.parse(r.body));
+  const all=currentDiagnoses(readDiagnoses(service.db,id));
   const ids=new Set();
   for(const {caseId} of required){
     const related=all.filter(d=>!d.caseId||d.caseId===caseId);
-    const last=related.at(-1);
-    if(related.some(d=>d.category==='product')||!last?.verified?.length||last.missing?.length||
-      !['test','data','environment'].includes(last.category)||!last.caseId&&required.length>1)return;
-    ids.add(last.id);
+    if(!related.length||required.length>1&&!related.some(d=>d.caseId===caseId))return;
+    for(const d of related){
+      if(!d.verified?.length||d.missing?.length||!['test','data','environment'].includes(d.category))return;
+      ids.add(d.id);
+    }
   }
   return [...ids];
 }
@@ -140,6 +145,34 @@ function declared(item,params){
     params.requiredChecksByProject?.[item.project]?.includes(c.label));
 }
 
+// Use the runner's final verdict, after any invalidation for build or
+// baseline drift. A catalog subset may prove only the single platform run.
+export function lessonRegression(report,projects=report.run.projects){
+  if(report.acceptance?.fullRegression===true)return true;
+  return report.acceptance?.selectedRegression===true&&projects?.length===1&&
+    isDeepStrictEqual(report.run.projects,projects)&&report.cases.every(c=>c.project===projects[0]);
+}
+
+// A failure on this platform in a wider run can contradict a single-platform
+// practice. A wider success can never supply its proof or clear a failure.
+function includesSelectedPlatform(params,selected){
+  if(!selected.partialSelection||!selected.catalogProjects||selected.projects?.length!==1)return false;
+  const [project]=selected.projects;
+  return params.projects?.includes(project)&&params.environment===selected.environment&&
+    params.team?.flow===selected.team?.flow&&params.source?.app===selected.source?.app&&
+    (params.appIds?.[project]??params.appId)===(selected.appIds?.[project]??selected.appId);
+}
+
+// Check only terminal events. Loading the complete report for every mixed
+// run here would decode unrelated platforms' steps and attachments as well.
+function caseOccurrence(service){
+  return service.db.prepare(`SELECT 1 FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end'
+    AND json_extract(body,'$.caseId')=? AND (?='passed' OR json_extract(body,'$.result') IN ('failed','timedOut')
+      OR json_extract(body,'$.outcome')='unexpected' OR json_extract(body,'$.groupAssertionFailed')=1)
+    AND (? IS NULL OR json_extract(body,'$.project') IS ?)
+    LIMIT 1`);
+}
+
 export function baseline(report) {
   const items=report.run.baselines??{};
   if(Object.values(items).some(b=>b.state==='conflict')||
@@ -147,14 +180,122 @@ export function baseline(report) {
   return hash(items);
 }
 
-export function saveLesson(service,{failedRunId,runId,caseId,problem,solution,category='other',issueKey,helper,target,avoidWhen}) {
+// Saving a first-pass practice must respect failures outside the recent
+// history window, even under a different filter. For proactive hints also
+// suppress repeat passes so ordinary green runs don't keep asking to save.
+function priorCase(service,after,caseId,reviewRun){
+  const earlier=service.db.prepare(`SELECT r.id,r.params,r.state FROM runs r WHERE
+    (r.state IN ('error','failed') OR (? IS NOT NULL AND r.state='passed' AND r.id<>?
+      AND json_extract(r.params,'$.purpose') IS NOT 'debug'))
+    AND json_extract(r.params,'$.repair') IS NULL AND json_extract(r.params,'$.team.scope') IS ? AND r.rowid>?
+    ORDER BY r.rowid DESC`);
+  const occurred=caseOccurrence(service);
+  const key=scope(after.params);
+  let inspected=0;
+  for(const row of earlier.iterate(reviewRun??null,reviewRun??null,service.team?.scope??null,watermark(service))){
+    const params=JSON.parse(row.params);
+    const exact=scope(params)===key;
+    if(!exact&&!includesSelectedPlatform(params,after.params))continue;
+    // Bound event reads for hints. Missing history cannot establish a first
+    // pass. The explicit save path still checks all matching failed cases.
+    if(reviewRun&&++inspected>60)return true;
+    const root=recordedRoot(service,row.id);
+    if(root&&root!==after.inputRoot)continue;
+    if(reviewRun&&!root&&context(params)===after.key)return true;
+    const platform=exact?null:after.params.projects[0];
+    if(occurred.get(row.id,caseId,row.state,platform,platform))return true;
+  }
+  return false;
+}
+
+// An observation is a prompt to check the current page. Keep it separate
+// from proven practices and never pass a raw diagnostic to another session.
+function findings(service){
+  let items;
+  try{items=JSON.parse(readFileSync(notesFile(service),'utf8'));}
+  catch(error){if(error.code==='ENOENT')return [];throw error;}
+  const cutoff=watermark(service);
+  const origin=service.db.prepare(`SELECT r.rowid FROM runs r JOIN run_origins o ON r.id=o.run
+    WHERE r.id=? AND r.rowid>? AND json_extract(r.params,'$.team.scope') IS ? AND o.conversation=?`);
+  return items.filter(n=>Date.now()-n.at<stale&&origin.get(n.runId,cutoff,service.team?.scope??null,n.owner)&&
+    recordedRoot(service,n.runId)===n.inputRoot&&
+    currentDiagnoses(readDiagnoses(service.db,n.runId)).some(d=>d.id===n.diagnosisId&&d.sourceConversation===n.owner));
+}
+// Keep a digest only. A user deletion must survive a reconnect without
+// retaining the deleted text or blocking unrelated future evidence.
+function dismissed(service){
+  try{return JSON.parse(readFileSync(dismissedFile(service),'utf8')).filter(d=>Date.now()-d.at<stale);}
+  catch(error){if(error.code==='ENOENT')return [];throw error;}
+}
+const reviewKey=n=>hash([n.inputRoot,n.failedRunId??n.runId,n.diagnosisId??null,n.failedRunId?n.issueKey:null]);
+function findingSource(service,runId,owner){
+  const {params,row,inputRoot}=evidence(service,runId);
+  const pos=service.db.prepare('SELECT r.rowid AS n,o.conversation FROM runs r JOIN run_origins o ON o.run=r.id WHERE r.id=?').get(runId);
+  if(!inputRoot||!row.ended||pos?.conversation!==owner||pos.n<=watermark(service)||Date.now()-Date.parse(row.ended)>stale)
+    throw Error('需在原对话使用近期已结束且未清除的运行');
+  return {params,inputRoot,pos};
+}
+const eligible=d=>d?.verified?.length&&!d.missing?.length&&['test','environment','data'].includes(d.category);
+export function findingReviews(service,report,source){
+  if(!source||source!==report.sourceConversation||report.run.repair||!report.diagnoses?.length)return;
+  const {runId}=report.run;
+  let inputRoot,handled,removed;
+  try{
+    ({inputRoot}=findingSource(service,runId,source));
+    handled=new Set(findings(service).map(n=>n.diagnosisId));
+    removed=new Set(dismissed(service).map(d=>d.key));
+  }catch{return;}
+  const items=currentDiagnoses(readDiagnoses(service.db,runId))
+    .filter(d=>d.sourceConversation===source&&eligible(d)&&!handled.has(d.id)&&
+      !removed.has(reviewKey({inputRoot,runId,diagnosisId:d.id})))
+    .slice(0,5).map(d=>({diagnosisId:d.id,category:d.category,issueKey:d.issueKey}));
+  if(items.length)return {runId,items,next:'逐项核对尚未整理的诊断。仅可复用的项目事实用 project_lesson_save 保存为排查发现，写适用条件和独立复核信号。不为整理经验重跑业务。'};
+}
+function saveFinding(service,args,owner){
+  const {runId,diagnosisId,problem,solution,issueKey,category='other'}=args;
+  if(!owner||!issueKey||Object.keys(args).some(k=>!['runId','diagnosisId','problem','solution','category','issueKey'].includes(k)))
+    throw Error('排查发现只需原会话、运行、诊断、稳定标识、分类、核实事实和复核条件');
+  const {params,inputRoot,pos}=findingSource(service,runId,owner);
+  const d=currentDiagnoses(readDiagnoses(service.db,runId)).find(item=>item.id===diagnosisId&&item.sourceConversation===owner);
+  if(!eligible(d))
+    throw Error('只记录当前诊断中已核实、没有证据缺口的排查事实');
+  const identity=hash(['finding',inputRoot,scope(params),category,issueKey]);
+  const note={identity,inputRoot,owner,runId,diagnosisId,caseId:d.caseId,issueKey,category,projects:params.projects,
+    environment:params.environment,app:params.appId??params.source?.app,revisions:revisions(params),
+    problem:clean(problem),verifyNext:clean(solution),at:Date.now()};
+  const old=findings(service);
+  const previous=old.find(n=>n.identity===identity);
+  if(previous&&service.db.prepare('SELECT rowid AS n FROM runs WHERE id=?').get(previous.runId)?.n>pos.n)
+    throw Error('已有更新的排查记录');
+  const duplicate=replay(previous,note);
+  if(!duplicate)writeLessons(service,[note,...old.filter(n=>n.identity!==identity)],notesFile(service));
+  return {saved:true,...(duplicate&&{duplicate}),kind:'finding',recheck:true,runId,diagnosisId,
+    next:'排查发现已保存。仅供定位和复核，不计作正式通过。'};
+}
+export function saveLesson(service,args,owner) {
+  const {failedRunId,runId,caseId,problem,solution,category='other',issueKey,helper,target,avoidWhen}=args;
   if (!categories.includes(category)) throw Error('未知的经验分类');
   if(issueKey!==undefined && (typeof issueKey!=='string'||!/^[a-z][a-z0-9_-]{0,38}$/.test(issueKey)||clean(issueKey)!==issueKey))throw Error('请使用简短的问题标识');
+  if(args.diagnosisId!==undefined)return saveFinding(service,args,owner);
   const after=evidence(service,runId);
   let evidenceCases,failedBaseline;
   if(failedRunId!==undefined) {
     const prior=evidence(service,failedRunId);
-    if(outcome(service.db,failedRunId,prior.row.state)==='blocked')throw Error('环境阻塞不能作为用例失败证据');
+    if(outcome(service.db,failedRunId,prior.row.state)==='blocked'){
+      // The write guard records its final decision as a preflight error too.
+      // This describes the original run, not today's data or a device fault.
+      const interrupted=service.db.prepare(`SELECT 1 FROM events WHERE run=?
+        AND json_extract(body,'$.kind')='runner.error'
+        AND json_extract(body,'$.pendingWriteRunId')=run
+        AND json_extract(body,'$.interruptedWrite') IS NOT NULL LIMIT 1`).get(failedRunId);
+      const reason=interrupted?'原运行结束时数据处置未确认，后续恢复凭据另计':'原运行有阻塞，不能单凭运行失败确认用例缺陷';
+      let next='';
+      if(owner&&after.row.state==='passed'&&after.row.ended&&prior.row.ended&&after.row.started>=prior.row.ended&&
+          context(prior.params)===context(after.params)&&
+          service.db.prepare('SELECT 1 FROM run_origins WHERE run=? AND conversation=?').get(runId,owner))
+        next='。如本次通过的运行独立核实了可复用的项目事实，用本次 runId 调用 diagnosis_save，再按 findingReview 保存待复核的排查发现。不要为记录经验重跑';
+      throw Error(reason+'，不能登记为已验证修复'+next);
+    }
     if(!['error','failed'].includes(prior.row.state)||after.row.state!=='passed'||
         after.row.started<prior.row.ended||context(prior.params)!==context(after.params))
       throw Error('需要同一环境、项目和筛选条件下先失败后通过的两次运行');
@@ -169,20 +310,13 @@ export function saveLesson(service,{failedRunId,runId,caseId,problem,solution,ca
     // A first-pass practice needs a declared regression and a specific checked case.
     // Never downgrade a fix to this path to bypass the original assertion comparison.
     const item=passed.get(caseId);
-    if(!issueKey||!report.acceptance.fullRegression||!declared(item,after.params))
+    if(!issueKey||!lessonRegression(report,after.params.projects)||!declared(item,after.params))
       throw Error('首次通过需提供稳定标识、具体用例和正式回归的命名断言');
-    const earlier=service.db.prepare(`SELECT r.id,r.params FROM runs r WHERE r.state IN ('error','failed')
-      AND json_extract(r.params,'$.repair') IS NULL AND json_extract(r.params,'$.team.scope') IS ? AND r.rowid>?
-      AND EXISTS(SELECT 1 FROM events WHERE run=r.id AND json_extract(body,'$.kind')='case.end'
-        AND json_extract(body,'$.caseId')=? AND json_extract(body,'$.result')='failed')`);
-    for(const row of earlier.iterate(service.team?.scope??null,watermark(service),caseId)){
-      if(scope(JSON.parse(row.params))!==scope(after.params))continue;
-      const root=recordedRoot(service,row.id);
-      if(!root||root===after.inputRoot)throw Error('已有失败记录，修复后请提供 failedRunId 核对原断言');
-    }
+    if(priorCase(service,after,caseId))throw Error('已有失败记录，修复后请提供 failedRunId 核对原断言');
     evidenceCases=[item];
   }
-  if(!evidenceCases.length||evidenceCases.some(c=>!passed.has(c.caseId)))throw Error('未验证原先失败的用例');
+  if(!evidenceCases.length||evidenceCases.some(c=>!passed.has(c.caseId)||c.project!==passed.get(c.caseId).project))
+    throw Error('未验证原先失败的用例');
   if (report.acceptance.unresolved?.length) throw Error('未确认数据恢复，不能保存成功经验');
   const original=evidenceCases.map(proof).sort((a,b)=>a.caseId.localeCompare(b.caseId));
   const required=original.map(p=>proof(passed.get(p.caseId)));
@@ -225,24 +359,27 @@ export function saveLesson(service,{failedRunId,runId,caseId,problem,solution,ca
   const result=checkLesson(service,lesson,history(service),{},inputs);
   // A new, unproven suggestion must never overwrite a saved solution.
   const saved=!result.recheck||!current.some(same);
-  if(saved)writeLessons(service,[lesson,...current.filter(n=>!same(n))]);
-  return {saved,runId,failedRunId,diagnosisIds:lesson.diagnosisIds,...result};
+  const duplicate=replay(current.find(same),lesson);
+  if(saved&&!duplicate)writeLessons(service,[lesson,...current.filter(n=>!same(n))]);
+  return {saved,...(duplicate&&{duplicate}),runId,failedRunId,diagnosisIds:lesson.diagnosisIds,...result};
 }
 
 // A report can point to a repair worth reviewing, but never writes a
 // solution on behalf of a reader. Use the same proof as a saved lesson.
 export function lessonReview(service,report,source){
   const {runId,state}=report.run;
-  if(!source||source!==report.sourceConversation||state!=='passed'||!report.acceptance?.fullRegression||
+  if(!source||source!==report.sourceConversation||state!=='passed'||!lessonRegression(report)||
      !report.run.inputDigest||report.run.repair)return;
   const runs=history(service),after=runs.find(r=>r.id===runId);
   if(!after?.inputRoot||after.params.previous||after.params.purpose==='debug')return;
   const related=runs.filter(r=>r.key===after.key&&r.params.purpose!=='debug');
   if(related[0]!==after)return;
-  const prior=related[1];
+  const prior=related.slice(1).find(r=>r.state!=='passed'||r.params.previous);
   if(!prior||prior.state!=='failed'||prior.result==='blocked'||prior.inputRoot!==after.inputRoot||
      service.row(prior.id).ended>report.run.startedAt)return;
-  if(read(service).some(n=>n.runId===runId&&n.failedRunId===prior.id))return;
+  const removed=new Set(dismissed(service).map(d=>d.key));
+  const removedIssue=issueKey=>removed.has(reviewKey({inputRoot:after.inputRoot,failedRunId:prior.id,issueKey}));
+  const saved=read(service).filter(n=>n.failedRunId===prior.id);
   const failed=readReport(service.db,service.dir,prior.id);
   const cases=failed.cases.filter(c=>c.result==='failed');
   if(cases.length!==1||failed.acceptance.unresolved?.length||!failed.run.inputDigest||
@@ -251,6 +388,9 @@ export function lessonReview(service,report,source){
   const required=[proof(report.cases.find(c=>c.caseId===caseId))];
   const ids=diagnosisIds(service,prior.id,required);
   if(!ids)return;
+  const pending=currentDiagnoses(readDiagnoses(service.db,prior.id)).filter(d=>ids.includes(d.id)&&!removedIssue(d.issueKey)&&!(ids.length===1&&removedIssue())&&
+    !saved.some(n=>n.diagnosisIds?.includes(d.id)&&(ids.length===1||d.issueKey&&n.issueKey===d.issueKey)));
+  if(!pending.length)return;
   const hits=service.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end' AND json_extract(body,'$.caseId')=?");
   const helpers=id=>{
     const ends=hits.all(id,caseId).map(r=>JSON.parse(r.body));
@@ -258,38 +398,145 @@ export function lessonReview(service,report,source){
       ?new Map(ends[0].helpers??[]):new Map();
   };
   const before=helpers(prior.id),afterHits=helpers(runId);
-  const changed=[...afterHits].filter(([key,sig])=>before.has(key)&&before.get(key)!==sig);
+  if(!before.size)return;
+  const changed=[...afterHits].filter(([key,sig])=>before.get(key)!==sig);
   if(!changed.length)return;
   const inputs=currentInputs(service);
   const candidate={runId,failedRunId:prior.id,inputRoot:after.inputRoot,scope:after.scope,key:after.key,
     required,diagnosisIds:ids,revisions:revisions(after.params),projects:after.params.projects,
     baseline:baseline(report),failedBaseline:baseline(failed)};
   after.report=report;
-  const methods=[];
+  const methods=[],newHits=[];
   for(const [key,digest] of changed){
     const helper=inputs.name(key);
     if(!helper||!inputs.helper(helper))continue;
-    if(!checkLesson(service,{...candidate,helper,digest},runs,{},inputs).recheck)methods.push(helper);
+    if(!checkLesson(service,{...candidate,helper,digest},runs,{},inputs).recheck){
+      methods.push(helper);
+      if(!before.has(key))newHits.push(helper);
+    }
     if(methods.length===5)break;
   }
   if(methods.length)return {failedRunId:prior.id,runId,caseId,methods,
-    next:'核对实际修复和适用条件。可复用的项目规则用 project_lesson_save 保存，helper 选本次修复的公共入口，说明何时用、何时不用和如何核验。'};
+    ...(newHits.length&&{newHits}),issues:pending.slice(0,5).map(d=>({diagnosisId:d.id,issueKey:d.issueKey})),
+    next:'新命中不代表新增或修复。按原因分别核对实际修复和适用条件。可复用的项目规则用 project_lesson_save 保存，helper 选本次修复的公共入口，说明何时用、何时不用和如何核验。'};
 }
 
-function writeLessons(service,list) {
-  const path=file(service),temp=path+'.'+randomUUID();
+// A fresh, single-case regression may reveal a project practice. Never turn
+// a failed repair into a first pass, or expose unverified helpers as advice.
+export function firstPassReview(service,report,source){
+  const {runId,state}=report.run;
+  if(!source||source!==report.sourceConversation||state!=='passed'||report.run.repair||
+     !lessonRegression(report)||report.acceptance.unresolved?.length||
+     report.cases.length!==1||report.diagnoses?.length)return;
+  const [item]=report.cases;
+  if(item.result!=='passed'||item.attempts.length!==1)return;
+  const {caseId,project}=item;
+  const ends=service.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end' LIMIT 2").all(runId);
+  if(ends.length!==1)return;
+  const hit=JSON.parse(ends[0].body);
+  if(hit.caseId!==caseId||hit.project!==project||hit.result!=='passed'||hit.attempt||
+     hit.proven!==true||!hit.helpers?.length)return;
+  const runs=history(service),after=runs.find(r=>r.id===runId);
+  if(!after?.inputRoot||after.state!=='passed'||after.params.previous||after.params.purpose==='debug'||
+     runs.find(r=>r.key===after.key&&r.params.purpose!=='debug')!==after||
+     !declared(item,after.params)||!verified(report,[proof(item)])||
+     dismissed(service).some(d=>d.key===reviewKey({inputRoot:after.inputRoot,runId}))||
+     read(service).some(n=>n.runId===runId)||priorCase(service,after,caseId,runId))return;
+  const inputs=currentInputs(service);
+  const candidate={runId,inputRoot:after.inputRoot,scope:after.scope,key:after.key,
+    required:[proof(item)],revisions:revisions(after.params),projects:after.params.projects,baseline:baseline(report)};
+  after.report=report;
+  after.hits=[hit];
+  const missing=reason=>({runId,caseId,reason,
+    next:'首次运行的项目经验证据不足。仅按原报告保留结果，不保存做法或自动重跑。'});
+  const status=checkLesson(service,candidate,runs,{},inputs);
+  if(status.recheck)return missing(status.reason);
+  const methods=[];
+  for(const [key,digest] of new Map(hit.helpers)){
+    const helper=inputs.name(key);
+    if(!helper||!inputs.helper(helper)?.exportAs)continue;
+    const result=checkLesson(service,{...candidate,helper,digest},runs,{},inputs);
+    if(result.recheck)return missing(result.reason);
+    methods.push(helper);
+    if(methods.length===3)break;
+  }
+  if(methods.length)return {runId,caseId,methods,
+    next:'仅在发现可复用的项目特有做法时，用 project_lesson_save 传 runId、caseId、issueKey 和实际命中的 helper，写清适用条件、例外和核验方式。常规通过不用记。'};
+}
+
+function writeLessons(service,list,path=file(service)) {
+  const temp=path+'.'+randomUUID();
   try {
     writeFileSync(temp,JSON.stringify(list.slice(0,32)),{mode:0o600,flag:'wx'});
     renameSync(temp,path);
   } finally {rmSync(temp,{force:true});}
 }
 
+// Cache only the evidence needed for one lookup. A later failure at a
+// different entry can challenge a helper without proving it was the cause.
+// Keep caller identities local, including when the lookup names one case.
+function methodHits(service,row){
+  if(!row.hits){
+    row.hits=[];
+    for(const {body} of service.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end' ORDER BY seq").iterate(row.id)){
+      const {caseId,project,result,attempt,proven,helpers,code,groupAssertionFailed}=JSON.parse(body);
+      if(Array.isArray(helpers)&&helpers.length)
+        row.hits.push({caseId,project,result,attempt,proven,helpers,matched:code?.state==='matched',groupAssertionFailed});
+    }
+  }
+  return row.hits;
+}
+
+function helperContested(service,lesson,helper,runs,source,inputs){
+  const failed=new Map();
+  const selected=runs[source].params;
+  for(let i=source-1;i>=0;i--){
+    const row=runs[i];
+    if(row.inputRoot!==lesson.inputRoot)continue;
+    const exact=row.scope===lesson.scope;
+    if(!exact&&(row.state==='passed'||!includesSelectedPlatform(row.params,selected)))continue;
+    if(row.state==='passed'&&!failed.size)continue;
+    const actual=revisions(row.params);
+    if(exact){
+      if(!isDeepStrictEqual(actual,lesson.revisions))continue;
+    }else if(actual[selected.projects[0]]!==lesson.revisions[selected.projects[0]])continue;
+    for(const hit of methodHits(service,row)){
+      if(!exact&&hit.project!==selected.projects[0])continue;
+      if(!hit.matched||lesson.required.some(p=>p.caseId===hit.caseId)||
+         !hit.helpers.some(pair=>pair?.[0]===helper.key&&pair[1]===helper.signature))continue;
+      const key=JSON.stringify([hit.project,hit.caseId]);
+      if(hit.result==='failed'||hit.result==='timedOut'||hit.groupAssertionFailed){
+        if(!failed.has(key))failed.set(key,new Set());
+        failed.get(key).add(row);
+        continue;
+      }
+      const prior=failed.get(key);
+      if(!prior||row.state!=='passed'||row.params.purpose==='debug'||row.params.previous||
+         hit.result!=='passed'||hit.attempt||hit.proven!==true)continue;
+      // Another caller's green check or a debug attempt cannot clear this
+      // counterexample. Require that caller's original checks on current code.
+      row.report??=readReport(service.db,service.dir,row.id);
+      if(!lessonRegression(row.report,lesson.projects)||row.report.run.inputDigest!==inputs.digest()||
+         !lesson.baseline||baseline(row.report)!==lesson.baseline)continue;
+      for(const attempt of prior){
+        attempt.report??=readReport(service.db,service.dir,attempt.id);
+        const original=attempt.report.cases.find(c=>c.caseId===hit.caseId&&c.project===hit.project);
+        if(original&&verified(row.report,[proof(original)]))prior.delete(attempt);
+      }
+      if(!prior.size)failed.delete(key);
+    }
+  }
+  return failed.size>0;
+}
+
 function checkLesson(service,lesson,runs,filter,inputs) {
+  runs=runs.forLesson(lesson);
   const pending=reason=>({recheck:true,reason});
   if(!lesson.required?.length)return pending('recheck');
   if(!lesson.inputRoot)return pending('code_unknown');
   const source=runs.findIndex(row=>row.id===lesson.runId);
   if(source<0)return pending('source_missing');
+  const selected=runs[source].params;
   if(lesson.failedRunId){
     const prior=runs.find(row=>row.id===lesson.failedRunId);
     if(!prior||prior.inputRoot!==lesson.inputRoot||prior.scope!==lesson.scope)return pending('source_missing');
@@ -300,11 +547,20 @@ function checkLesson(service,lesson,runs,filter,inputs) {
   }
   const helper=lesson.helper&&inputs.helper(lesson.helper);
   if(lesson.helper && (!helper||helper.signature!==lesson.digest))return pending('helper_changed');
-  const selected=filter.platform?lesson.revisions?.[filter.platform]:lesson.revision;
-  if(filter.revision && filter.revision!==selected)return pending('revision_changed');
+  const selectedRevision=filter.platform?lesson.revisions?.[filter.platform]:lesson.revision;
+  if(filter.revision && filter.revision!==selectedRevision)return pending('revision_changed');
+  if(helper&&helperContested(service,lesson,helper,runs,source,inputs))return pending('helper_recheck');
   // Never fall back to an older green run if the saved one was archived.
+  let occurred;
   for(const row of runs.slice(0,source+1)) {
-    if(row.scope!==lesson.scope)continue;
+    if(row.scope!==lesson.scope){
+      if(row.state!=='passed'&&includesSelectedPlatform(row.params,selected)){
+        const [platform]=selected.projects;
+        occurred??=caseOccurrence(service);
+        if(lesson.required.some(p=>occurred.get(row.id,p.caseId,row.state,platform,platform)))return pending('recheck');
+      }
+      continue;
+    }
     if(!isDeepStrictEqual(revisions(row.params),lesson.revisions))return pending('revision_changed');
     if(row.result==='blocked'||row.result==='not_run') {
       if(row.key===lesson.key)return pending('blocked');
@@ -323,13 +579,12 @@ function checkLesson(service,lesson,runs,filter,inputs) {
     if(!lesson.baseline||lesson.baseline!==baseline(report)||lesson.failedRunId&&lesson.baseline!==lesson.failedBaseline)
       return pending('baseline_changed');
     const cases=lesson.required.map(p=>report.cases.find(c=>c.caseId===p.caseId));
-    if(!report.acceptance.fullRegression||!cases.every(item=>declared(item,row.params)))return pending('incomplete_regression');
+    if(!lessonRegression(report,lesson.projects)||!cases.every(item=>declared(item,row.params)))return pending('incomplete_regression');
     if(row.inputRoot!==lesson.inputRoot||!report.run.inputDigest||cases.some(item=>item.attempts.at(-1).code?.state!=='matched'))return pending('code_unknown');
     if(report.run.inputDigest!==inputs.digest())return pending('code_changed');
     if(helper){
-      row.hits??=service.db.prepare("SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')='case.end'")
-        .all(row.id).map(r=>JSON.parse(r.body));
-      if(!cases.every(item=>row.hits.some(e=>e.caseId===item.caseId&&e.project===item.project&&e.result==='passed'&&
+      const hits=methodHits(service,row);
+      if(!cases.every(item=>hits.some(e=>e.caseId===item.caseId&&e.project===item.project&&e.result==='passed'&&
           e.proven===true&&!e.attempt&&e.helpers?.some(([key,sig])=>key===helper.key&&sig===helper.signature))))
         return pending('helper_unverified');
     }
@@ -372,24 +627,61 @@ function relevant(candidates,query) {
 }
 
 function history(service) {
-  const runs=service.db.prepare(`SELECT id,state,params,ended,
-      (SELECT json_extract(body,'$.inputRoot') FROM events
-        WHERE run=runs.id AND json_extract(body,'$.kind')='run.begin' ORDER BY seq LIMIT 1) AS inputRoot
-    FROM runs WHERE state IN ('passed','failed','error') AND json_extract(params,'$.repair') IS NULL AND json_extract(params,'$.team.scope') IS ?
-    AND rowid>? ORDER BY rowid DESC LIMIT 60`).all(service.team?.scope??null,watermark(service));
-  const history=[],root=suiteRoot(service);
-  for(const row of runs) {
-    if(!row.ended||Date.now()-Date.parse(row.ended)>stale)continue;
-    const {inputRoot}=row;
+  const select=`SELECT rowid AS seq,id,state,params,ended FROM runs
+    WHERE state IN ('passed','failed','error') AND json_extract(params,'$.repair') IS NULL
+      AND json_extract(params,'$.team.scope') IS ? AND rowid>?`;
+  const bounds=[service.team?.scope??null,watermark(service)];
+  const runs=service.db.prepare(select+' ORDER BY rowid DESC LIMIT 60').all(...bounds);
+  const root=suiteRoot(service),since=Date.now()-stale,cache=new Map();
+  const begin=service.db.prepare(`SELECT json_extract(body,'$.inputRoot') AS root FROM events
+    WHERE run=? AND json_extract(body,'$.kind')='run.begin' ORDER BY seq LIMIT 1`);
+  function receipt(row,wanted,selected){
+    if(!row||!(Date.parse(row.ended)>=since))return;
+    if(cache.has(row.id))return cache.get(row.id);
+    const params=JSON.parse(row.params),group=scope(params);
+    if(wanted&&group!==wanted&&(!selected||row.state==='passed'||!includesSelectedPlatform(params,selected)))return;
+    const inputRoot=begin.get(row.id)?.root;
     // Keep legacy failures as counterexamples. A missing origin cannot
     // establish a successful verification or answer a targeted lookup.
-    if(inputRoot&&inputRoot!==root)continue;
-    const params=JSON.parse(row.params),key=context(params);
+    if(inputRoot&&inputRoot!==root)return;
     // A successful report only needs a few related runs. Avoid parsing
     // every historical step just to decide whether a review applies.
-    history.push({id:row.id,inputRoot,state:row.state,key,scope:scope(params),params,
-      get result(){return outcome(service.db,row.id,row.state);}});
+    const entry={id:row.id,inputRoot,state:row.state,key:context(params),scope:group,params,
+      get result(){return outcome(service.db,row.id,row.state);}};
+    cache.set(row.id,entry);
+    return entry;
   }
+  const history=runs.map(row=>receipt(row)).filter(Boolean);
+  // Recent suggestions stay limited to 60 runs. For a saved practice, extend
+  // only to its proof, in order, so no intervening failure is bypassed.
+  const floor=runs.at(-1)?.seq;
+  const older=service.db.prepare(select+' AND rowid<? AND id=?');
+  const between=service.db.prepare(select+' AND rowid<? AND rowid>? ORDER BY rowid DESC');
+  history.origin=lesson=>{
+    const row=cache.get(lesson.runId)??(runs.length===60&&receipt(older.get(...bounds,floor,lesson.runId),lesson.scope));
+    if(row&&row.scope===lesson.scope&&row.inputRoot===lesson.inputRoot)return row.params;
+  };
+  history.forLesson=lesson=>{
+    if(runs.length<60)return history;
+    const extra=[];
+    if(!history.some(row=>row.id===lesson.runId)){
+      const source=older.get(...bounds,floor,lesson.runId);
+      const proof=receipt(source,lesson.scope);
+      if(!proof||proof.scope!==lesson.scope)return history;
+      for(const row of between.iterate(...bounds,floor,source.seq)){
+        const entry=receipt(row,lesson.scope,proof.params);
+        if(entry)extra.push(entry);
+      }
+      extra.push(proof);
+    }
+    // The original failure predates the successful proof. Only the failure
+    // itself is needed for diagnosis checks, not all earlier reports.
+    if(lesson.failedRunId&&!history.some(row=>row.id===lesson.failedRunId)){
+      const failed=receipt(older.get(...bounds,floor,lesson.failedRunId),lesson.scope);
+      if(failed?.scope===lesson.scope)extra.push(failed);
+    }
+    return extra.length?history.concat(extra):history;
+  };
   return history;
 }
 
@@ -426,20 +718,36 @@ export function projectLessons(service,filter={},{targeted=false,browse=false,me
     return [...query].some(word=>words.has(word));
   }).slice(0,8).map(({stop,...item})=>item);
   const root=suiteRoot(service);
-  const candidates=read(service).filter(item=>root&&item.inputRoot===root&&matches(item,filter)&&
+  const practices=read(service).filter(item=>root&&item.inputRoot===root);
+  const candidates=practices.filter(item=>matches(item,filter)&&
     (!filter.caseId||item.required?.some(p=>p.caseId===filter.caseId)))
     .map(item=>rank(item,query,runs[0]));
   const literal=query.size||filter.caseId||!targeted?relevant(candidates,query):[];
   const selected=new Set(literal.map(e=>e.item));
   const related=candidates.filter(e=>e.item.helper&&linked.has(e.item.helper));
-  const lessons=[...new Set([...literal,...related])]
-    .map(entry=>({...entry,linked:related.includes(entry),...checkLesson(service,entry.item,runs,filter,inputs)}))
-    // A failed or stale proof must never introduce a new practice by association.
-    .filter(entry=>!entry.recheck||selected.has(entry.item))
-    .filter(({reason})=>!browse || !reason || reason==='revision_unknown')
-    .sort((a,b)=>Number(!!a.reason)-Number(!!b.reason)||Number(b.linked)-Number(a.linked)||b.score-a.score)
+  // A changed helper no longer has a passed signature in the code index.
+  // Match the actual catalog entry or declared check from the proof even
+  // when the saved prose uses different words. Never return the raw labels.
+  const task=targeted&&query.size?filter.query.trim().toLowerCase():undefined;
+  const direct=task?candidates.filter(({item})=>{
+    const params=runs.origin(item);
+    if(!params)return false;
+    const labels=[params.catalogId,params.planTitle,...(params.requiredChecks??[]),
+      ...Object.values(params.requiredChecksByProject??{}).flat()];
+    return labels.some(label=>typeof label==='string'&&label.trim().toLowerCase()===task);
+  }):[];
+  const lessons=[...new Set([...literal,...direct,...related])]
+    .map(entry=>({...entry,direct:direct.includes(entry),linked:related.includes(entry),...checkLesson(service,entry.item,runs,filter,inputs)}))
+    // Direct lookups may show a change warning. An indirect text match on
+    // a related method cannot revive a stale practice by association.
+    .filter(entry=>!entry.recheck||selected.has(entry.item)||
+      entry.reason==='helper_changed'&&(entry.direct||!query.size&&entry.linked))
+    .filter(({reason})=>!browse || !reason || ['revision_unknown','code_changed','helper_changed'].includes(reason))
+    .sort((a,b)=>Number(!!a.reason)-Number(!!b.reason)||Number(b.direct)-Number(a.direct)||Number(b.linked)-Number(a.linked)||b.score-a.score)
     .slice(0,browse?32:8).map(({item,reason,verificationRunId,linked})=>{
       const {key,scope,identity,inputRoot,digest,required,baseline,failedBaseline,...lesson}=item;
+      if(browse&&['code_changed','helper_changed'].includes(reason))return {id:identity,category:item.category,projects:item.projects,
+        problem:item.problem,solution:(reason==='helper_changed'?'公共方法':'工程')+'已变化，需复核适用条件。',reason};
       if(browse)return {id:identity,category:item.category,projects:item.projects,
         problem:item.problem,solution:item.solution,reason};
       // An unverified device build needs an on-device check. A known
@@ -448,9 +756,32 @@ export function projectLessons(service,filter={},{targeted=false,browse=false,me
         delete lesson.helper;
         delete lesson.solution;
       }
-      return {...lesson,...(linked&&!reason&&{viaHelper:true}),caseIds:required?.map(p=>p.caseId),recheck:!!reason,reason,verificationRunId};
+      const {problem,target,avoidWhen,solution,helper,...evidence}=lesson;
+      return {recheck:!!reason,reason,problem,target,avoidWhen,solution,helper,...evidence,
+        ...(linked&&!reason&&{viaHelper:true}),caseIds:required?.map(p=>p.caseId),verificationRunId};
     });
-  return {recent,lessons};
+  if(!browse&&!query.size&&!filter.caseId)return {lessons,recent};
+  const notes=findings(service).filter(n=>root&&n.inputRoot===root&&matches(n,filter)&&
+    (!filter.caseId||n.caseId===filter.caseId)&&(!filter.revision||n.revisions?.[filter.platform]===filter.revision));
+  if(browse){
+    for(const n of notes)lessons.push({id:n.identity,category:n.category,projects:n.projects,
+      problem:'排查发现 · '+n.problem,solution:'使用前复核 · '+n.verifyNext,reason:'finding'});
+    return {recent,lessons};
+  }
+  // An older observation must not bypass a revoked or changed practice,
+  // even when the task wording only matches the observation.
+  const applicable=notes.filter(n=>{
+    const params=JSON.parse(service.row(n.runId).params),group=scope(params);
+    const latest=runs.find(r=>r.scope===group);
+    if(latest&&!isDeepStrictEqual(revisions(latest.params),n.revisions))return false;
+    return !practices.some(p=>p.scope===group&&p.category===n.category&&p.issueKey===n.issueKey&&
+      checkLesson(service,p,runs,filter,inputs).recheck);
+  });
+  const matchesTask=relevant(applicable.map(n=>rank(n,query,runs[0])),query)
+    .sort((a,b)=>b.score-a.score).slice(0,5).map(({item:n})=>({
+      issueKey:n.issueKey,category:n.category,projects:n.projects,environment:n.environment,
+      problem:n.problem,verifyNext:n.verifyNext,recheck:true}));
+  return {lessons,...(matchesTask.length&&{findings:matchesTask}),recent};
 }
 
 const marker=service=>file(service)+'.cleared';
@@ -487,7 +818,13 @@ export function clearExperience(service,token,gesture,id) {
   if(view.token!==token)throw Error('项目或经验已变化，请刷新后重新确认');
   if(id!==undefined) {
     if(typeof id!=='string'||!id||!view.rows.some(row=>row.id===id))throw Error('这条经验已变化，请刷新后重新确认');
-    writeLessons(service,read(service).filter(item=>item.identity!==id));
+    const note=view.rows.some(row=>row.id===id&&row.reason==='finding');
+    const list=note?findings(service):read(service);
+    const item=list.find(entry=>entry.identity===id);
+    if(!item)throw Error('这条经验已变化，请刷新后重新确认');
+    const key=reviewKey(item);
+    writeLessons(service,[{key,at:Date.now()},...dismissed(service).filter(d=>d.key!==key)],dismissedFile(service));
+    writeLessons(service,list.filter(item=>item.identity!==id),note?notesFile(service):file(service));
     return {removed:true};
   }
   const max=service.db.prepare('SELECT coalesce(max(rowid),0) AS n FROM runs').get().n;
@@ -498,5 +835,7 @@ export function clearExperience(service,token,gesture,id) {
   }finally{rmSync(tmp,{force:true});}
   for(const entry of buildFiles(service))rmSync(entry.path,{force:true});
   rmSync(file(service),{force:true});
+  rmSync(notesFile(service),{force:true});
+  rmSync(dismissedFile(service),{force:true});
   return {cleared:true};
 }

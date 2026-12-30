@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {cpSync,symlinkSync,mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const pkg=resolve(process.env.TESTLAB_STAGED_PLUGIN || 'packages/plugin');
-const {gettingStarted,authoring,authoringPolicy}=await import(pathToFileURL(join(pkg,'dist/workflow.mjs')));
+const {gettingStarted,authoring,authoringPolicy,probePlan}=await import(pathToFileURL(join(pkg,'dist/workflow.mjs')));
 const {initProject}=await import(pathToFileURL(join(pkg,'dist/init.mjs')));
 
 test('the packaged skill and slash command honor the same scope as project preflight',()=>{
   const manifest=JSON.parse(readFileSync(join(pkg,'dolina-plugin.json'),'utf8'));
+  assert.ok(!manifest.files.some(file=>/^dist\/(appium[.-]|wda-)|^skills\/testlab\/references\/appium\//.test(file)));
   const slash=manifest.contributes.slashCommands.find(command=>command.name==='test');
   const rule=slash.session.testWorkspace;
   assert.equal(rule.fromInspection,true);
@@ -36,6 +38,11 @@ test('the packaged skill and slash command honor the same scope as project prefl
   for(const text of [skill,docs])assert.match(text,/caseFailures/);
   for(const text of [skill,docs,authoringPolicy,slash.prompt]){
     assert.match(text,/业务约束与现场样本/);
+    assert.match(text,/preflight\.quality/);
+    assert.match(text,/probeHelper/);
+    assert.match(text,/preflight\.probes/);
+    assert.match(text,/planRecovery/);
+    assert.match(text,/finally/);
     assert.match(text,/preflight\.reuse\.review/);
     assert.match(text,/compareRunId/);
     assert.match(text,/recheck/);
@@ -56,6 +63,61 @@ test('the packaged skill and slash command honor the same scope as project prefl
     assert.match(text,/用户要求先审/);
     assert.doesNotMatch(text,/也先确认本次方案|方案同意后编写|环境变量缺失或必须本人操作/);
   }
+});
+
+test('the packaged routing example reads before selecting one local path on each platform',t=>{
+  const read=name=>readFileSync(join(pkg,'skills/testlab',name),'utf8');
+  const guide=read('references/authoring.md');
+  const skill=read('SKILL.md');
+  const data=read('references/data.md');
+  for(const text of [skill,guide]){
+    assert.match(text,/双端共享业务目标/);
+    assert.match(text,/lab\.route/);
+    assert.match(text,/三账号/);
+  }
+  for(const text of [skill,guide,data]){
+    assert.match(text,/keep-current/);
+    assert.match(text,/verifyCurrent/);
+  }
+  assert.match(data,/writeScope.*disposition.*lab\.withTestData/);
+  assert.match(data,/state:'unconfirmed'/);
+  assert.match(data,/kept.*待办/);
+  assert.match(data,/acceptance\.retention\.confirmed/);
+  assert.match(data,/verifyRunId.*keep-current.*lab\.verifyTestData.*verifyCurrent/);
+  const example=guide.match(/```ts\n(const record = await lab\.route\([\s\S]*?)\n```/)[1];
+  const root=mkdtempSync(join(tmpdir(),'testlab route docs-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  cpSync(join(pkg,'templates/project/kit'),join(root,'kit'),{recursive:true});
+  symlinkSync(resolve('node_modules'),join(root,'node_modules'),'junction');
+  writeFileSync(join(root,'package.json'),'{"type":"module"}');
+  writeFileSync(join(root,'playwright.config.ts'),"export default {workers:1,projects:[{name:'ios'},{name:'android'}]}");
+  writeFileSync(join(root,'route.spec.ts'),`
+    import {test,expect} from './kit/index'
+    for(const key of ['detail','list','home'])test(key,async({lab},info)=>{
+      const target={id:'sample-'+info.project.name}
+      const calls=[]
+      const run=async (name,signal)=>{signal.throwIfAborted();calls.push(name);return {id:'sample-'+info.project.name}}
+      let reads=0
+      const ui={
+        classify:async (item,signal,suggestion)=>{
+          signal.throwIfAborted()
+          expect(item).toEqual(target)
+          expect(suggestion).toBeUndefined()
+          return ++reads===1 ? {state:'unknown'} : {state:'ready',key}
+        },
+        readDetail:signal=>run('detail',signal),
+        openFromList:(item,signal)=>run('list',signal),
+        findAndOpen:(item,signal)=>run('home',signal),
+      }
+      ${example}
+      expect(reads).toBe(2)
+      expect(calls).toEqual([key])
+    })
+  `);
+  const output=execFileSync(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--reporter=json'],{
+    cwd:root,encoding:'utf8',timeout:45000,
+  });
+  assert.equal(JSON.parse(output).stats.expected,6);
 });
 
 test('authoring hints are bounded and never interpret a business assertion as a precondition',async t=>{
@@ -205,6 +267,8 @@ test('the offline agent-device skill and license match the installed SDK and ups
   assert.equal(version,'0.22.4');
   assert.equal(json('templates/project/package.json').devDependencies['agent-device'],version);
   const folder='skills/testlab/references/agent-device';
+  assert.deepEqual(manifest.files.filter(path=>path.startsWith('skills/testlab/references/')&&path.endsWith('/SKILL.md')),
+    [folder+'/SKILL.md']);
   // Raw upstream files at https://github.com/callstack/agent-device/tree/v0.22.4
   for(const [name,digest] of Object.entries({
     'SKILL.md':'4a3b326eb2be683a2a694761b9d8f4877d63b73261eca0884eaf1cd91a92184e',
@@ -316,4 +380,35 @@ test('sample @audit',async({lab})=>{
     await lab.checkGroup([{label:'private hidden'},{label:'private fixed'},{label:'private loop'},{label:'private missing'}])
   })`);
   assert.deepEqual(lookup({tests}).review,{items:[],truncated:false});
+});
+
+test('offline examples run from support with both linked and installed copies of the kit',t=>{
+  const root=mkdtempSync(join(tmpdir(),'testlab probe docs-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  cpSync(join(pkg,'templates/project'),root,{recursive:true});
+  const plan=probePlan(authoring(root));
+  const guide=readFileSync(join(pkg,'skills/testlab/references/authoring.md'),'utf8');
+  const script=guide.match(/```js\n(import \{probeHelper,[\s\S]*?)\n```/)[1];
+  const support=join(root,'support');
+  mkdirSync(support,{recursive:true});
+  const modules=join(root,'node_modules');
+  mkdirSync(join(modules,'@dolina'),{recursive:true});
+  symlinkSync(resolve('node_modules/@playwright'),join(modules,'@playwright'),'junction');
+  const installed=join(modules,'@dolina/testlab');
+  function run(code){
+    writeFileSync(join(support,'probe.mjs'),code);
+    return execFileSync(process.execPath,['support/probe.mjs'],{cwd:root,encoding:'utf8',timeout:15000});
+  }
+  cpSync(join(root,'kit'),installed,{recursive:true});
+  for(const layout of ['copy','link']){
+    if(layout==='link'){
+      rmSync(installed,{recursive:true});
+      symlinkSync(join(root,'kit'),installed,'junction');
+    }
+    assert.match(run(plan.membershipExample),/membership.*checked: 10/);
+    const result=run(script);
+    assert.match(result,/candidate.*checked: 10/);
+    assert.match(result,/membership.*checked: 10/);
+    assert.match(result,/recovery.*checked: 12/);
+  }
 });

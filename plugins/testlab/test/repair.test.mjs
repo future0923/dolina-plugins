@@ -362,6 +362,25 @@ test('repair review and cancellation do not write or run anything, concurrent ed
   assert.equal((await call({action:'status',id})).diff.after,'"correct"');
 });
 
+test('repair binds a specific current test finding without replaying a superseded diagnosis',async t=>{
+  const {call,diagnose,args,service}=await fixture(t);
+  const first=diagnose();
+  const add=(category,extra)=>service.saveDiagnosis({runId:args.runId,caseId:args.caseId,
+    category,issueKey:'candidate',verified:['候选状态判断失效'],...extra},'owner');
+  const other=add('test');
+  const data=add('data',{missing:['服务响应']});
+  await assert.rejects(call(args),/diagnosisId/);
+  await assert.rejects(call({...args,diagnosisId:data.id}),/REPAIR_DIAGNOSIS/);
+  const draft=await call({...args,diagnosisId:first.id});
+  await assert.rejects(call({...args,diagnosisId:other.id}),/已有候选/);
+  const second=await call({...args,to:'other',diagnosisId:other.id});
+  assert.equal(second.diagnosis,other.id);
+  add('test',{missing:['定位依据']});
+  await assert.rejects(call({action:'verify',id:second.id}),/REPAIR_DIAGNOSIS/);
+  assert.equal((await call({action:'status',id:draft.id})).state,'prepared');
+  assert.equal(service.list().length,1);
+});
+
 test('repair cannot override failed business assertions with a new test diagnosis',async t=>{
   const initial=before.replace('expired','broken');
   const {call,diagnose,args,file}=await fixture(t,initial);

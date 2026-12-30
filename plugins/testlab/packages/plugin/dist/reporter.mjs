@@ -214,6 +214,18 @@ export default class Reporter {
         if (!attachment.body || attachment.body.length>(assist?16384:2048))continue;
         let data;
         try { data=JSON.parse(attachment.body); } catch { continue; }
+        if(assist&&data?.entryFrame===true){
+          // TestInfo.attach creates one child step per attachment. The image
+          // must be the immediately preceding sibling under this same owner.
+          const siblings=step.parent?.steps;
+          const previous=siblings?.at(-2);
+          const image=previous?.attachments?.[0];
+          if(typeof data.id!=='string'||siblings?.at(-1)!==step||previous?.category!=='test.attach'||previous.error||
+            previous.attachments?.length!==1||!this.captured.has(image)||!image.body||
+            !['image/png','image/jpeg'].includes(image.contentType)||
+            image.name!==`entry-${data.id}.${image.contentType==='image/png'?'png':'jpg'}`)
+            delete data.entryFrame;
+        }
         if (Number.isFinite(data?.testTimeout) && data.testTimeout>0) {
           data.deadlineAt=Math.min(data.deadlineAt,result.startTime.getTime()+data.testTimeout);
         }

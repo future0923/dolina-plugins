@@ -42,6 +42,10 @@ impl Choice {
 struct Options {
     #[serde(default)]
     checking: bool,
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    unchanged: bool,
     environment: String,
     targets: Vec<Choice>,
     #[serde(default, rename = "testData")]
@@ -52,6 +56,11 @@ struct Row {
     platform: String,
     label: String,
     enabled: bool,
+    checking: bool,
+    request: u64,
+    menu_open: Rc<Cell<bool>>,
+    preferred: Option<(String, String)>,
+    failed: Option<String>,
     choices: Vec<Choice>,
     selected: Option<usize>,
     focus: FocusHandle,
@@ -62,6 +71,35 @@ struct Row {
 }
 
 impl Row {
+    // Keep the exact app and device across unplug/replug. A missing pair
+    // must not switch to the default for a different phone.
+    fn replace(&mut self, options: &Options) -> bool {
+        let before = self.choice().map(|c| (c.device.clone(), c.app_id.clone()));
+        let cursor = self.cursor.get().and_then(|i| self.choices.get(i)).cloned();
+        self.choices = options
+            .targets
+            .iter()
+            .filter(|c| c.platform == self.platform)
+            .cloned()
+            .collect();
+        self.cursor.set(cursor.and_then(|p| {
+            self.choices
+                .iter()
+                .position(|c| c.valid() && c.device == p.device && c.app_id == p.app_id)
+        }));
+        if self.preferred.is_none() {
+            let mut marked = self.choices.iter().filter(|c| c.selected && c.valid());
+            if let Some(c) = marked.next().filter(|_| marked.next().is_none()) {
+                self.preferred = Some((c.device.clone(), c.app_id.clone()));
+            }
+        }
+        self.selected = self.preferred.as_ref().and_then(|(device, app)| {
+            self.choices
+                .iter()
+                .position(|c| c.valid() && c.device == *device && c.app_id == *app)
+        });
+        before != self.choice().map(|c| (c.device.clone(), c.app_id.clone()))
+    }
     fn choice(&self) -> Option<&Choice> {
         self.choices.get(self.selected?)
     }
@@ -74,6 +112,7 @@ struct Launch {
     rows: Vec<Row>,
     environment: Option<String>,
     checking: bool,
+    split: bool,
     error: Option<String>,
     test_data: bool,
     consent: bool,
@@ -115,6 +154,11 @@ pub(crate) fn open(
                         .catalog_selection
                         .get(key)
                         .is_none_or(|prev| prev.contains(id)),
+                checking: false,
+                request: 0,
+                menu_open: Rc::new(Cell::new(false)),
+                preferred: None,
+                failed: None,
                 choices: vec![],
                 selected: None,
                 focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -131,6 +175,7 @@ pub(crate) fn open(
             rows,
             environment: None,
             checking: false,
+            split: false,
             error: None,
             test_data: false,
             consent: false,
@@ -196,11 +241,17 @@ impl Launch {
         let key = self.item.catalog_key.clone();
         self.error = None;
         self.checking = true;
+        self.split = false;
+        for row in &mut self.rows {
+            row.request += 1;
+            row.checking = false;
+            row.failed = None;
+        }
         cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
             for refresh in [false, true] {
                 let target = target.clone();
-                let args = json!({"section":"launchOptions","catalogKey":key,"refresh":refresh});
+                let args = json!({"section":"launchOptions","catalogKey":key,"refresh":refresh,"platform":"all"});
                 let result = cx
                     .background_spawn(async move {
                         let value = target.read_tool(&target.source.list, &args)?;
@@ -208,7 +259,7 @@ impl Launch {
                             .map_err(|e| format!("无法读取设备与应用，{e}"))
                     })
                     .await;
-                let again = weak.update(cx, |panel, cx| {
+                let again = weak.update_in(cx, |panel, w, cx| {
                     match result {
                         Ok(options) if refresh && options.checking => {
                             panel.error = Some("设备检查未完成，请重试".into());
@@ -219,36 +270,18 @@ impl Launch {
                             {
                                 panel.consent = false;
                             }
-                            panel.checking = options.checking;
-                            panel.environment = Some(options.environment);
+                            panel.split = options.split;
+                            panel.checking = options.checking && !options.split;
                             panel.test_data = options.test_data;
                             for row in &mut panel.rows {
-                                let prior = row.choice().cloned();
-                                row.choices = options
-                                    .targets
-                                    .iter()
-                                    .filter(|c| c.platform == row.platform)
-                                    .cloned()
-                                    .collect();
-                                row.selected = if let Some(prior) = &prior {
-                                    row.choices.iter().position(|c| {
-                                        c.valid()
-                                            && c.device == prior.device
-                                            && c.app_id == prior.app_id
-                                    })
-                                } else {
-                                    let mut marked = row
-                                        .choices
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, c)| c.selected && c.valid());
-                                    marked
-                                        .next()
-                                        .map(|(i, _)| i)
-                                        .filter(|_| marked.next().is_none())
-                                };
-                                if prior.is_some() != row.selected.is_some() {
+                                if row.replace(&options) && row.enabled {
                                     panel.consent = false;
+                                }
+                            }
+                            panel.environment = Some(options.environment);
+                            if panel.split {
+                                for slot in 0..panel.rows.len() {
+                                    panel.refresh_row(slot, w, cx);
                                 }
                             }
                         }
@@ -260,6 +293,117 @@ impl Launch {
                 if !again.unwrap_or(false) {
                     break;
                 }
+            }
+        })
+        .detach();
+    }
+
+    // The service starts a separate job per OS. A poll only collects its
+    // result, so one slow platform cannot occupy the shared read channel.
+    fn refresh_row(&mut self, slot: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.split || self.error.is_some() {
+            return;
+        }
+        let row = &mut self.rows[slot];
+        if row.checking {
+            return;
+        }
+        row.request += 1;
+        row.checking = true;
+        row.failed = None;
+        let ticket = row.request;
+        let menu_open = row.menu_open.clone();
+        let platform = row.platform.clone();
+        let target = self.target.clone();
+        let key = self.item.catalog_key.clone();
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let mut refresh = true;
+            let mut watch = false;
+            let mut polls = 0;
+            loop {
+                if watch || polls > 0 {
+                    let delay = if watch {
+                        800
+                    } else if polls < 6 {
+                        100
+                    } else {
+                        350
+                    };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                }
+                if watch && !menu_open.get() {
+                    return;
+                }
+                let current = weak.read_with(cx, |panel, _| {
+                    panel.rows[slot].request == ticket && panel.error.is_none()
+                });
+                if !current.unwrap_or(false) {
+                    return;
+                }
+                let args = json!({
+                    "section": "launchOptions", "platform": platform, "catalogKey": key,
+                    "refresh": refresh, "watch": watch || (refresh && menu_open.get())
+                });
+                let target = target.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let value = target.read_tool(&target.source.list, &args)?;
+                        serde_json::from_value::<Options>(value)
+                            .map_err(|e| format!("无法读取设备与应用，{e}"))
+                    })
+                    .await;
+                refresh = false;
+                if watch && matches!(&result, Ok(options) if options.unchanged) {
+                    continue;
+                }
+                if polls < 90 && matches!(&result, Ok(options) if options.checking) {
+                    watch = false;
+                    polls += 1;
+                    continue;
+                }
+                let success = weak.update(cx, |panel, cx| {
+                    let row = &mut panel.rows[slot];
+                    if row.request != ticket {
+                        return false;
+                    }
+                    row.checking = false;
+                    match result {
+                        Ok(options) if options.checking => {
+                            row.failed = Some("设备检查超时，请重新打开选择列表".into());
+                        }
+                        Ok(options)
+                            if panel.environment.as_ref() != Some(&options.environment)
+                                || panel.test_data != options.test_data =>
+                        {
+                            panel.error = Some("运行环境已变化，请重试".into());
+                            panel.consent = false;
+                        }
+                        Ok(options) => {
+                            if row.replace(&options) && row.enabled {
+                                panel.consent = false;
+                            }
+                        }
+                        Err(error) => row.failed = Some(error),
+                    }
+                    if row.failed.is_some() {
+                        row.selected = None;
+                        row.choices.clear();
+                        row.cursor.set(None);
+                        if row.enabled {
+                            panel.consent = false;
+                        }
+                    }
+                    cx.notify();
+                    row.failed.is_none() && panel.error.is_none()
+                });
+                if !success.unwrap_or(false) || !menu_open.get() {
+                    break;
+                }
+                watch = true;
+                polls = 0;
             }
         })
         .detach();
@@ -291,6 +435,9 @@ impl Launch {
             args["allowTestData"] = json!(true);
         }
         for row in self.rows.iter().filter(|r| r.enabled) {
+            if row.checking || row.failed.is_some() {
+                return None;
+            }
             let choice = row.choice().filter(|c| c.valid())?;
             args[format!("{}Device", row.platform)] = json!(choice.device);
             args["appIds"][&row.platform] = json!(choice.app_id);
@@ -358,6 +505,7 @@ impl Launch {
                     self.consent = false;
                 }
                 row.selected = Some(index);
+                row.preferred = Some((choice.device.clone(), choice.app_id.clone()));
                 row.focus.focus(w, cx);
                 cx.notify();
             }
@@ -377,7 +525,12 @@ impl Launch {
                 .map_or("选择设备与应用", |c| &c.name)
                 .to_owned()
         };
-        let detail = if self.environment.is_some() && self.checking && self.error.is_none() {
+        let detail = if let Some(error) = &row.failed {
+            Some(error.clone())
+        } else if self.environment.is_some()
+            && (self.checking || row.checking)
+            && self.error.is_none()
+        {
             Some("正在检查设备与应用…".to_owned())
         } else {
             row.choice().map(Choice::description)
@@ -424,7 +577,15 @@ impl Launch {
             .cursor_pointer()
             .focus_visible(|s| s.border_1().border_color(color(theme::ACCENT)));
         let menu_focus = row.menu.clone();
-        let options = row.choices.clone();
+        let mut options = row.choices.clone();
+        let checking = self.split && row.checking;
+        if checking {
+            for c in &mut options {
+                c.unavailable = Some("正在检查…".into());
+            }
+        }
+        let refresh = cx.weak_entity();
+        let menu_open = row.menu_open.clone();
         let title = format!("{} 设备与应用", row.label);
         let selected = row.selected;
         let owner = cx.weak_entity();
@@ -438,7 +599,13 @@ impl Launch {
             .anchor(gpui_kit::Anchor::TopRight)
             .offset(px(6.))
             .track_focus(&menu_focus)
-            .on_open_change(move |_, _, _| reset.set(None))
+            .on_open_change(move |open, w, cx| {
+                reset.set(None);
+                menu_open.set(*open);
+                if *open {
+                    let _ = refresh.update(cx, |panel, cx| panel.refresh_row(slot, w, cx));
+                }
+            })
             .trigger_with(move |_, _, _| trigger.into_any_element())
             .content(move |_, w, cx| {
                 let popover = cx.entity();
@@ -456,7 +623,7 @@ impl Launch {
                     .enumerate()
                     .filter_map(|(i, c)| c.valid().then_some(i))
                     .collect::<Vec<_>>();
-                let manage = available.is_empty();
+                let manage = available.is_empty() && !checking;
                 if manage {
                     available.push(options.len())
                 }
@@ -485,7 +652,11 @@ impl Launch {
                             .p(px(8.))
                             .text_size(px(12.))
                             .text_color(color(theme::MUTED))
-                            .child(title.clone()),
+                            .child(if checking && options.is_empty() {
+                                "正在读取设备与应用…".to_owned()
+                            } else {
+                                title.clone()
+                            }),
                     )
                     .on_key_down(move |event: &KeyDownEvent, w, cx| {
                         let back = match event.keystroke.key.as_str() {
@@ -504,6 +675,9 @@ impl Launch {
                         cx.stop_propagation();
                         let at = available.iter().position(|i| Some(*i) == cursor.get());
                         let count = available.len();
+                        if count == 0 {
+                            return;
+                        }
                         let next = if back {
                             (at.unwrap_or(0) + count - 1) % count
                         } else {

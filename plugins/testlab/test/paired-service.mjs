@@ -7,6 +7,8 @@ import {stageDeviceStub} from './device-stub.mjs';
 function installDevices(service, devices, apps, mutation) {
   for(const d of devices)
     mutation(service.db,'register').run(d.platform+':'+d.id,JSON.stringify(d),0);
+  service.usbPhoneHints=async()=>[];
+  service.studioAvdHome=null;
   service.inventory=async()=>({devices,issues:[]});
   service.onlineSimulators=async()=>devices;
   service.ensureAndroidScreen=async()=>{};
@@ -82,6 +84,10 @@ function observe(trace,append,hash,scope) {
       const source=digest(meta['dolina/sourceConversation']);
       const projects=Array.isArray(args.projects)?args.projects.filter(p=>['ios','android','api'].includes(p)):undefined;
       const entry={tool,source,...(tool==='project_lesson_save'&&{linked:!!args.helper}),runId:runId(args.runId),projects,afterSeq:Number.isSafeInteger(args.afterSeq)?args.afterSeq:undefined};
+      if(tool==='project_inspect'){
+        entry.targeted=!!(args.lessons?.caseId||args.lessons?.query||args.reuse?.query);
+        entry.exactHelper=!!args.reuse?.helper;
+      }
       pending.set(id,entry);
       write({phase:'request',...entry});
     },
@@ -109,7 +115,11 @@ function observe(trace,append,hash,scope) {
           state:['running','queued','building','passed','failed','cancelled','canceled'].includes(state)?state:undefined,
           ...(entry.tool==='run_report'&&{fullRegression:result?.acceptance?.fullRegression===true,review:!!result?.lessonReview}),
           ...(scope&&result?.recoveryProof&&{proof:result.recoveryProof.state==='verified',verification:runId(result.recoveryProof.verificationRunId)}),
+          ...(entry.tool==='project_inspect' && result?.preflight?.quality&&{quality:true}),
+          ...(entry.tool==='run_report' && result?.efficiencyReview&&{efficiency:true}),
           ...(entry.tool==='project_inspect' && {
+            changedHit:result?.preflight?.lessons?.some(l=>l.reason==='helper_changed')===true,
+            unfiltered:result?.preflight?.lessons?.some(l=>l.recheck&&(l.solution||l.helper))===true,
             local:result?.preflight?.stepEvidence?.some(e=>e.local?.kind==='groupCheck')===true,
             changed:result?.preflight?.lessons?.some(l=>l.reason==='helper_changed'&&l.recheck&&!l.solution&&!l.helper)===true,
             recommended:result?.preflight?.lessons?.some(l=>!!l.solution)===true
@@ -155,8 +165,8 @@ export function stagePairedService(sourcePkg,targetPkg,dataRoot,recoveryAccount,
     [runs,`${runs}
       (${installDevices})(runs,${JSON.stringify(devices)},${JSON.stringify(targets.appIds)},mutation);`]
   ]);
-  const list='export async function deviceList({simulatorPlatforms,includeTransport=false,stage} = {}) {';
-  patch('devices',[[list,`${list}\n  return {devices:${JSON.stringify(devices)},issues:[]};`]]);
+  const list='export async function deviceList({platforms,physicalOnly=false,simulatorPlatforms,includeTransport=false,stage} = {}) {';
+  patch('devices',[[list,`${list}\n  return {devices:${JSON.stringify(devices)}.filter(d=>!platforms||platforms.includes(d.platform)),issues:[]};`]]);
   const serve='export function serveClient(socket, service, admission) {';
   const send="const send = body => socket.write(JSON.stringify({jsonrpc: '2.0', ...body}) + '\\n');";
   const args='const args = params.arguments ?? {};';

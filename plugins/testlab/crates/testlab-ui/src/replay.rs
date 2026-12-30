@@ -260,7 +260,10 @@ pub(super) fn trace<T: 'static>(
                 )
             }
         }
-        body = body.child(list);
+        body = body.child(
+            gpui_kit::base::ScrollBounce::new("tl-trace-scroll", &state.scroll, list)
+                .enabled(false),
+        );
     }
     body.into_any_element()
 }

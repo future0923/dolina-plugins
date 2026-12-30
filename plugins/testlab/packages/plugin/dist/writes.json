@@ -29,7 +29,7 @@
   "finish": "UPDATE runs SET state=?,ended=? WHERE id=? AND ended IS NULL",
   "cancel": "UPDATE runs SET state='cancelling' WHERE id=?",
   "preview": "UPDATE devices SET preview=?,captured=? WHERE key=?",
-  "register": "INSERT INTO devices(key,model,managed) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+  "register": "INSERT INTO devices(key,model,managed) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET model=excluded.model,managed=excluded.managed WHERE devices.managed=0 AND json_extract(devices.model,'$.automatic')=1 AND coalesce(json_extract(excluded.model,'$.automatic'),0)=0 AND json_extract(devices.model,'$.kind')=json_extract(excluded.model,'$.kind')",
   "unregisterPhone": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.kind')='device' AND json_extract(model,'$.platform')=? AND json_extract(model,'$.id')=?",
   "rememberSimulatorOwner": "INSERT OR IGNORE INTO runtime_options(name,value) SELECT 'simulatorOwner:'||key,1 FROM devices WHERE key=? AND managed=1 AND json_extract(model,'$.kind') IN ('simulator','emulator')",
   "unregisterSimulator": "DELETE FROM devices WHERE key=? AND json_extract(model,'$.platform')=? AND json_extract(model,'$.id')=? AND json_extract(model,'$.kind')=? AND json_extract(model,'$.kind') IN ('simulator','emulator')",

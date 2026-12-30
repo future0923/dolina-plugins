@@ -33,6 +33,11 @@ struct TeamCases {
 pub(super) struct Overview {
     pub(super) split: bool,
     pub(super) pending: bool,
+    pub(super) partial: bool,
+    platforms: Vec<String>,
+    #[serde(rename = "fleetScope")]
+    fleet_scope: Option<String>,
+    pub(super) unchanged: bool,
     pub(super) cached: bool,
     pub(super) mysql: bool,
     #[serde(rename = "hasDevices")]
@@ -168,6 +173,8 @@ pub(super) struct Device {
     can_delete: bool,
     #[serde(default)]
     managed: bool,
+    #[serde(default, rename = "canStart")]
+    can_start: Option<bool>,
     #[serde(default, deserialize_with = "preview_image")]
     preview: Option<Arc<gpui_kit::Image>>,
     #[serde(default)]
@@ -179,6 +186,8 @@ pub(super) struct Device {
 }
 #[derive(Clone, Deserialize)]
 struct Issue {
+    #[serde(default)]
+    platform: String,
     message: String,
 }
 fn muted(s: impl Into<SharedString>) -> gpui_kit::Div {
@@ -565,7 +574,7 @@ fn tabs(page: &Page, provider: &str, window: &Window, cx: &mut Context<Dashboard
             0 => "仅显示正式运行".to_owned(),
             1 => "期望值只写在规则文件里".to_owned(),
             3 => "同项目的新对话会按需使用，操作权限不变".to_owned(),
-            _ => format!("{provider} 创建的模拟器和登记的真机"),
+            _ => format!("{provider} 自动发现本机设备"),
         })))
         .into_any_element()
 }
@@ -1947,6 +1956,30 @@ impl Dashboard {
 }
 
 impl Page {
+    // A split overview may have no inventory, or an older one than the device
+    // tab. Only the first overview for this checkout seeds the device cards.
+    pub(super) fn install_overview(&mut self, mut next: Arc<Overview>) {
+        if next.split && self.overview.split {
+            if next.fleet_scope.is_some() && next.fleet_scope == self.overview.fleet_scope {
+                if self.overview.has_devices {
+                    let current = Arc::make_mut(&mut self.overview);
+                    let next = Arc::make_mut(&mut next);
+                    next.devices = std::mem::take(&mut current.devices);
+                    next.candidates = std::mem::take(&mut current.candidates);
+                    next.issues = std::mem::take(&mut current.issues);
+                    next.reset = std::mem::take(&mut current.reset);
+                    next.has_devices = true;
+                }
+            } else if next.fleet_scope != self.overview.fleet_scope {
+                self.shots = Default::default();
+                if self.tab == 2 {
+                    self.shots.request_on_entry();
+                }
+            }
+        }
+        self.overview = next;
+    }
+
     fn waiting_for(&self, tab: usize) -> bool {
         (!self.loaded && self.loading) || (self.overview.split && match tab {
             2 => !self.overview.has_devices && self.fleet_loading,
@@ -1964,10 +1997,39 @@ impl Overview {
             .map(|i| (i.catalog_key.clone(), i.state.clone()))
             .collect()
     }
-    pub(super) fn merge(&mut self, section: Section, data: Self) {
+    pub(super) fn merge(&mut self, section: Section, mut data: Self) {
         match section {
             Section::Devices => {
+                // Keep rows in place as independent platform scans arrive.
+                // New hardware is appended instead of shifting existing cards.
+                let positions: std::collections::HashMap<_, _> = self
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| ((d.platform.clone(), d.id.clone()), i))
+                    .collect();
+                if data.partial {
+                    // Other platforms may be absent or include stale cached
+                    // rows. Only replace the ones this scan has completed.
+                    // Older services cannot tell us this, so wait for final.
+                    if data.platforms.is_empty() {
+                        return;
+                    }
+                    let completed = |platform: &String| data.platforms.contains(platform);
+                    data.devices.retain(|d| completed(&d.platform));
+                    data.candidates.retain(|d| completed(&d.platform));
+                    data.issues.retain(|i| completed(&i.platform));
+                    data.devices.extend(self.devices.drain(..).filter(|d| !completed(&d.platform)));
+                    data.candidates.extend(self.candidates.drain(..).filter(|d| !completed(&d.platform)));
+                    data.issues.extend(self.issues.drain(..).filter(|i| !completed(&i.platform)));
+                }
                 self.devices = data.devices;
+                self.devices.sort_by_key(|d| {
+                    positions
+                        .get(&(d.platform.clone(), d.id.clone()))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
                 self.candidates = data.candidates;
                 self.issues = data.issues;
                 self.reset = data.reset;
@@ -1984,7 +2046,53 @@ impl Overview {
 
 #[cfg(test)]
 mod tests {
-    use super::run_start_error;
+    use super::*;
+
+    #[test]
+    fn device_updates_are_scoped_to_the_completed_platform_and_checkout() {
+        let mut page = Page::default();
+        let phone = json!({"id":"phone", "name":"Phone", "platform":"android", "state":"idle"});
+        let sim = json!({"id":"sim", "name":"Sim", "platform":"ios", "state":"idle"});
+        let old = json!({"id":"old", "name":"Old", "platform":"ios", "state":"offline"});
+        let overview = |value| Arc::new(serde_json::from_value(value).unwrap());
+        page.install_overview(overview(json!({
+            "fleetScope":"one", "split":true, "hasDevices":true, "devices":[sim,phone],
+            "candidates":[sim], "issues":[{"platform":"ios", "message":"slow"}]
+        })));
+        for data in [
+            json!({"split":true,"fleetScope":"one"}),
+            json!({"split":true,"fleetScope":"one","hasDevices":true,"devices":[old]}),
+        ] {
+            page.install_overview(overview(data));
+            assert!(page.overview.has_devices);
+            assert_eq!(page.overview.devices.len(), 2);
+        }
+        let data = Arc::make_mut(&mut page.overview);
+        for partial in [
+            json!({"partial":true, "devices":[phone]}),
+            json!({"partial":true, "platforms":["android"], "devices":[phone,old],
+                   "candidates":[old], "issues":[{"platform":"ios", "message":"stale"}]}),
+            json!({"partial":true, "platforms":["android"], "devices":[phone]}),
+        ] {
+            data.merge(Section::Devices, serde_json::from_value(partial).unwrap());
+            assert_eq!(data.devices.len(), 2);
+            assert_eq!(data.devices[0].id, "sim");
+            assert_eq!(data.devices[1].id, "phone");
+            assert_eq!(data.candidates.len(), 1);
+            assert_eq!(data.candidates[0].id, "sim");
+            assert_eq!(data.issues[0].message, "slow");
+        }
+        data.merge(Section::Devices, serde_json::from_value(json!({
+            "partial":true, "platforms":["ios"], "devices":[]
+        })).unwrap());
+        assert_eq!(data.devices.len(), 1);
+        assert_eq!(data.devices[0].id, "phone");
+        assert!(data.candidates.is_empty());
+        assert!(data.issues.is_empty());
+        page.install_overview(overview(json!({"fleetScope":"two","split":true})));
+        assert!(page.overview.devices.is_empty());
+        assert!(!page.overview.has_devices);
+    }
 
     #[test]
     fn setup_required_explains_the_next_step() {

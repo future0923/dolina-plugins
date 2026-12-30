@@ -82,18 +82,9 @@ export async function androidNetwork(serial,run=exec){
 export async function androidProcess(serial,app,run=exec){
   if(typeof serial!=='string'||!/^(?!-)[a-zA-Z0-9_.:\[\]-]{1,255}$/.test(serial)||
     typeof app!=='string'||!/^[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+$/.test(app))return;
-  try{
-    const {stdout}=await run(executable(),['-s',serial,'shell','ps','-A','-o','PID,UID,STIME,NAME'],
-      {windowsHide:true,timeout:3000,maxBuffer:1024*1024});
-    const [heading,...lines]=stdout.trim().split(/\r?\n/);
-    if(!/^PID\s+UID\s+STIME\s+NAME$/.test(heading.trim()))throw failure('ps-format');
-    const candidates=lines.map(row=>row.trim().split(/\s+/)).filter(row=>row.at(-1)===app);
-    if(candidates.length!==1)return;
-    const [pid,uid,...start]=candidates[0];
-    start.pop();
-    if(/^[1-9]\d*$/.test(pid)&&/^\d+$/.test(uid)&&start.length&&start.some(v=>/\d/.test(v)))
-      return [pid,uid,...start].join(' ');
-  }catch{/* Some Android ps builds lack STIME. Try a kernel start tick. */}
+  // Android ps can reconstruct STIME from rounded uptime. The same
+  // process may differ by a second between probes, and a reused PID can
+  // share that display time. Compare only kernel start ticks (stat field 22).
   // Do not use a PID alone. Bracket the stat read with matching, unique
   // package bindings. A restricted /proc or a racing process stays unknown.
   try{

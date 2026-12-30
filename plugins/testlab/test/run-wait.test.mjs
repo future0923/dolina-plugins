@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
@@ -21,11 +22,11 @@ function fixture(t) {
   const [client,socket]=duplexPair();
   serveClient(socket,service);
   let id=0;
-  async function rpc(method,params){
+  async function rpc(method,params,expectedError){
     const message=once(client,'data');
     client.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');
     const {result}=JSON.parse((await message)[0]);
-    assert.equal(result.isError,undefined,result.content?.[0]?.text);
+    assert.equal(result.isError,expectedError,result.content?.[0]?.text);
     return result;
   }
   t.after(async()=>{
@@ -153,6 +154,310 @@ test('20 pending MCP waits each wake on a durable change before the peer finishe
   elapsed.sort((a,b)=>a-b);
   t.diagnostic(JSON.stringify({samples:elapsed.length,medianMs:elapsed[9],p95Ms:elapsed[18],maxMs:elapsed[19]}));
   assert.ok(elapsed[18]<2000);
+});
+
+function watching(service,runId,projects=['android']){
+  const slot=service.active.get(runId);
+  slot.assistance=true;
+  const args={runId,waitFor:'completion',afterSeq:0};
+  const configure=extra=>service.db.prepare('UPDATE runs SET params=? WHERE id=?').run(JSON.stringify({
+    projects,environment:'fixture',assistance:true,...extra}),runId);
+  configure();
+  const emit=(kind,project=projects[0],details={})=>service.append(runId,{kind,project,attempt:0,
+    caseId:'private-case-'+project,stepId:'private-step-'+project,...details});
+  for(const project of projects){
+    emit('case.begin',project,{title:'private-case-title'});
+    emit('step.begin',project,{category:'test.step',title:'private-target'});
+  }
+  const decision={kind:'pageDecision',intent:'wait',reason:'undeclared',route:'viewport',frames:4,
+    candidates:0,remainingMs:57545,label:'private-data',options:['private-action']};
+  const attach=(project=projects[0],patch={},event={})=>{
+    emit('step.begin',project,{stepId:'attach',category:'test.attach',parentId:'private-step-'+project});
+    emit('step.end',project,{stepId:'attach',evidenceStepId:'private-step-'+project,
+      evidence:[{kind:'observe',data:{...decision,...patch}}],...event});
+  };
+  const image=(project=projects[0],patch={},end={})=>{
+    const parent='private-step-'+project;
+    emit('step.begin',project,{stepId:'image',category:'test.attach',parentId:parent});
+    emit('artifact',project,{name:'等待现场.png',contentType:'image/png',body:png,...patch});
+    emit('step.end',project,{stepId:'image',evidenceStepId:parent,...end});
+  };
+  const read=(source='owner',extra={})=>service.status({...args,waitMs:0,...extra},undefined,source);
+  return {slot,args,emit,attach,image,decision,configure,read};
+}
+
+const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+test('early page hints are owner-only, bounded, independent of the paired image, and expire with the wait',async t=>{
+  const {service,first,slow,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const signal={kind:'pageSignal',phase:'sampling',value:'placeholder',route:'native'};
+  const {read,attach,image,configure,args}=watching(service,first);
+  for(const patch of [{phase:'timeout'},{value:'private-name'},{route:'private-name'},{frames:2},
+    {remainingMs:4999},{remainingMs:120001}])attach(undefined,{...signal,...patch});
+  assert.equal((await read()).waitReview,undefined);
+  attach(undefined,signal);
+  assert.equal((await read('other')).waitReview,undefined);
+  configure({unattended:true});
+  assert.equal((await read()).waitReview,undefined);
+  configure();
+  image();
+  attach();
+  const reply=await rpc('tools/call',{name:'run_status',arguments:args,_meta:{
+    'dolina/sourceConversation':'owner','dolina/completionWaitMs':50}});
+  const {waitReview:hint,nextForResult}=JSON.parse(reply.content[0].text);
+  assert.equal(hint.page,'placeholder');
+  assert.equal(hint.reason,'page-state');
+  assert.match(hint.next,/只读/);
+  assert.doesNotMatch(JSON.stringify(reply),/private-|artifactId|options|image\/png/);
+  const paired=await read('owner',nextForResult.arguments);
+  assert.ok(paired.waitReview.artifactId);
+  assert.ok(paired.waitReview.seq>hint.seq);
+  attach(undefined,signal);
+  assert.equal((await read()).waitReview,undefined);
+  const ios=watching(service,slow,['ios']);
+  ios.attach('ios',signal);
+  assert.ok(ios.slot.signalReviews.get('ios'));
+  ios.attach('ios',{...signal,phase:'timeout'});
+  assert.equal((await ios.read()).waitReview,undefined);
+  assert.equal(service.row(first).state,'running');
+});
+
+test('an owner can explicitly view only the paired wait frame without base64 text or changing desktop history',async t=>{
+  const {service,first:runId,slow,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const {attach,image,emit}=watching(service,runId,['android','ios']);
+  const call=(args,meta={},err)=>rpc('tools/call',{name:'artifact_get',arguments:args,
+    _meta:{'dolina/sourceConversation':'owner',...meta}},err);
+  // Same bytes with another logical owner must not change the returned id.
+  emit('artifact','android',{name:'ordinary.png',contentType:'image/png',body:png});
+  image();
+  const jpeg='/9j/2Q==';
+  image('ios',{name:'等待现场.jpg',contentType:'image/jpeg',body:jpeg});
+  attach();
+  attach('ios');
+  const reply=await rpc('tools/call',{name:'run_status',arguments:{runId,waitFor:'completion',waitMs:0},
+    _meta:{'dolina/sourceConversation':'owner'}});
+  const {waitReview,nextForResult}=JSON.parse(reply.content[0].text);
+  assert.equal(reply.content.length,1);
+  assert.match(waitReview.next,/asImage=true/);
+  assert.ok(!JSON.stringify(reply).includes(png));
+  const id=waitReview.artifactId;
+  const events=(await service.status({runId})).events.filter(e=>e.kind==='artifact');
+  assert.equal(id,events[1].artifactId);
+  assert.notEqual(id,events[0].artifactId);
+  const args={runId,id,asImage:true};
+  assert.deepEqual((await call(args)).content,[{type:'image',mimeType:'image/png',data:png}]);
+  const second=await service.waitAny({runs:[{runId,afterSeq:nextForResult.arguments.afterSeq}],waitMs:0},'owner');
+  const other=second.results[0].waitReview.artifactId;
+  assert.equal(other,events[2].artifactId);
+  assert.deepEqual((await call({...args,id:other})).content,[{type:'image',mimeType:'image/jpeg',data:jpeg}]);
+  for(const meta of [{'dolina/sourceConversation':'foreign'},{'dolina/sourceConversation':undefined},
+    {'dolina/managedRead':true},{'dolina/userGesture':true},{'dolina/userInput':{probe:true}}]){
+    const denied=await call(args,meta,true);
+    assert.equal(denied.content[0].text,'ARTIFACT_IMAGE_UNAVAILABLE');
+  }
+  for(const patch of [{runId:slow},{runId:'explore:'+runId},{id:randomUUID()},{asImage:'true'}]){
+    assert.ok(!JSON.stringify(await call({...args,...patch},{},true)).includes(png));
+  }
+  for(const input of [{runId,id},{runId,id,asImage:false}]){
+    const history=await call(input,{'dolina/managedRead':true});
+    assert.deepEqual(JSON.parse(history.content[0].text),{contentType:'image/png',purged:false,body:png});
+  }
+  service.team={scope:'another'};
+  assert.equal(service.artifactFrame(runId,id,'owner'),undefined);
+  service.team=undefined;
+  const change=service.db.prepare('UPDATE artifacts SET bytes=?,mime=? WHERE id=?');
+  for(const [bytes,mime] of [[null,'image/png'],[Buffer.from('invalid'),'image/png'],[Buffer.from(png,'base64'),'text/plain'],
+    [Buffer.from(png,'base64'),'image/jpeg'],[Buffer.concat([Buffer.from(png,'base64'),Buffer.alloc(2097152)]),'image/png']]){
+    change.run(bytes,mime,events[0].artifactId);
+    assert.equal((await call(args,{},true)).content[0].text,'ARTIFACT_IMAGE_UNAVAILABLE');
+  }
+});
+
+test('a wait review never borrows an unrelated, stale, failed or absent picture',async t=>{
+  for(const [patch,end,between] of [[{attempt:1}],[{stepId:'other'}],[{caseId:'another'}],[{name:'等待现场.jpg'}],
+    [{name:'ordinary.png'}],[{body:''}],[{},{error:'broken'}],[{},{},true]]){
+    const {service,first}=fixture(t);
+    const {attach,read,image}=watching(service,first);
+    image(undefined,patch,end);
+    if(between)attach(undefined,{route:'native'});
+    attach();
+    const {waitReview}=await read();
+    assert.ok(waitReview);
+    assert.ok(!Object.hasOwn(waitReview,'artifactId'));
+    assert.doesNotMatch(waitReview.next,/artifact_get/);
+  }
+});
+
+test('live undeclared viewport waits notify only their owner once without sharing fields, frames or action authority',async t=>{
+  const {service,first:runId,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const {args,attach,slot,read}=watching(service,runId);
+  const status=(extra={},request=args)=>rpc('tools/call',{name:'run_status',arguments:request,_meta:{
+    'dolina/sourceConversation':'owner','dolina/completionWaitMs':20,...extra}});
+  const pending=status({'dolina/completionWaitMs':3000});
+  await t.waitFor(()=>assert.ok(service.changes.listenerCount('project:'+runId)));
+  attach();
+  const reply=await pending;
+  assert.equal(reply._meta,undefined);
+  assert.equal(reply.content.length,1);
+  const value=JSON.parse(reply.content[0].text);
+  const {waitReview,nextForResult}=value;
+  assert.equal(value.state,'running');
+  assert.deepEqual(Object.keys(value).sort(),['nextForResult','runId','state','waitReview']);
+  assert.deepEqual(waitReview,{project:'android',seq:nextForResult.arguments.afterSeq,reason:'undeclared',
+    route:'viewport',frames:4,remainingMs:57545,next:waitReview.next});
+  assert.match(waitReview.next,/不授权操作/);
+  assert.doesNotMatch(JSON.stringify(reply),/private-|assistance|request|options/);
+  assert.ok(waitReview.seq>0);
+  assert.equal(slot.assisted,undefined);
+  assert.throws(()=>service.replyAssistance({runId,request:'x',option:0},'owner'),/UNAVAILABLE|EXPIRED/);
+  attach();
+  assert.equal((await read()).waitReview,undefined);
+  assert.equal((await status({},nextForResult.arguments))._meta['dolina/pending'],true);
+  assert.equal(service.row(runId).state,'running');
+});
+
+test('wait review ignores malformed facts, invalid subscriptions and stale parents and does not consume on resume',async t=>{
+  const {service,first:runId,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const {slot,attach,read,configure,args}=watching(service,runId);
+  for(const patch of [{route:'native'},{intent:'entry'},{frames:3},{frames:4.5},{frames:1e9},{candidates:1},
+    {reason:'assist'},{remainingMs:2},{remainingMs:1e10},{remainingMs:'60000'}])attach(undefined,patch);
+  for(const detail of [{attempt:1},{evidenceStepId:'unknown'},{error:'private-error'}])
+    attach(undefined,{},detail);
+  assert.equal((await read()).waitReview,undefined);
+  slot.assistance=false;
+  attach();
+  slot.assistance=true;
+  assert.equal((await read()).waitReview,undefined);
+  attach();
+  assert.equal((await read('other')).waitReview,undefined);
+  assert.equal((await read('owner',{afterSeq:1e6})).waitReview,undefined);
+  for(const patch of [{projects:['ios']},{team:{scope:'other'}},{assistance:false},{unattended:true}]){
+    configure(patch);
+    assert.equal((await read()).waitReview,undefined);
+  }
+  configure();
+  const status=meta=>rpc('tools/call',{name:'run_status',arguments:meta['dolina/resumeWait']?args:{...args,waitMs:0},
+    _meta:{'dolina/sourceConversation':'owner','dolina/completionWaitMs':5,...meta}});
+  for(const meta of [{'dolina/userGesture':true},{'dolina/managedRead':true},{'dolina/userInput':{probe:true}}]){
+    const reply=await status(meta);
+    assert.doesNotMatch(reply.content[0].text,/waitReview/);
+  }
+  const resumed=await status({'dolina/resumeWait':true});
+  assert.equal(resumed.content[0].text,'{"state":"changed"}');
+  assert.equal((await read()).waitReview.project,'android');
+});
+
+test('multi-run waits keep cursors independent and give live questions and failures priority over wait hints',async t=>{
+  const {service,first,slow,rpc,notify}=fixture(t);
+  await rpc('initialize',{});
+  const a=watching(service,first,['android','ios']),b=watching(service,slow,['ios']);
+  const runs=[{runId:first},{runId:slow}];
+  const wait=(args,extra={})=>rpc('tools/call',{name:'run_wait_any',arguments:args,_meta:{
+    'dolina/sourceConversation':'owner','dolina/completionWaitMs':3000,...extra}});
+  const pending=wait({runs});
+  await t.waitFor(()=>assert.ok(service.changes.listenerCount('project:'+first)));
+  a.attach('ios');
+  const reply=await pending;
+  assert.equal(reply._meta,undefined);
+  const one=JSON.parse(reply.content[0].text);
+  assert.equal(one.results.length,1);
+  assert.equal(one.results[0].waitReview.project,'ios');
+  assert.deepEqual(one.nextForResult.arguments.runs,[{runId:first,afterSeq:one.results[0].waitReview.seq},
+    {runId:slow,afterSeq:0}]);
+  a.attach('android');
+  b.attach();
+  b.emit('user.wait','ios',{data:{token:randomUUID(),question:'private-question',deadlineAt:Date.now()+30000}});
+  const resumed=await wait(one.nextForResult.arguments,{'dolina/resumeWait':true});
+  assert.equal(resumed.content[0].text,'{"state":"changed"}');
+  const many=JSON.parse((await wait(one.nextForResult.arguments)).content[0].text);
+  assert.equal(many.results[0].waitReview.project,'android');
+  assert.ok(many.results[1].needsInput);
+  assert.equal(many.results[1].waitReview,undefined);
+  assert.doesNotMatch(JSON.stringify(many),/private-/);
+  b.emit('step.end');
+  notify(1);
+  const failure=await wait(many.nextForResult.arguments);
+  assert.equal(failure._meta['dolina/work'],'failure');
+  const last=JSON.parse(failure.content[0].text);
+  assert.equal(last.results.length,1);
+  assert.equal(last.results[0].changes[0].result,'failed');
+  assert.deepEqual((await service.waitAny({runs:last.nextForResult.arguments.runs,waitMs:0},'owner')).results,[]);
+});
+
+test('ended attempts, expired budgets, errors and cancellation retire wait reviews without replay',async t=>{
+  for(const end of ['step.end','case.end','retry','run.end','released','error','expired','cancel']){
+    const {service,first}=fixture(t);
+    const {emit,decision,read,slot}=watching(service,first);
+    emit('observe','android',{data:decision,stepId:undefined});
+    assert.ok(slot.waitReviews?.get('android'),end);
+    if(end==='retry')emit('case.begin','android',{attempt:1});
+    else if(end==='error')emit('runner.error','android',{message:'private-error'});
+    else if(end==='expired')slot.waitReviews.get('android').expires=Date.now()-1;
+    else if(end==='cancel')service.cancel(first);
+    else if(end==='released')emit('project.result','android',{state:'failed',released:true});
+    else emit(end);
+    assert.equal((await read()).waitReview,undefined,end);
+    if(end==='cancel'){
+      await service.status({runId:first,waitFor:'completion'});
+      assert.equal((await read()).waitReview,undefined);
+    }
+  }
+});
+
+test('exploration only exposes the device session and rejects obsolete arguments before launch',async t=>{
+  const {rpc}=fixture(t);
+  await rpc('initialize',{});
+  const tools=(await rpc('tools/list',{})).tools;
+  const start=tools.find(t=>t.name==='explore_start');
+  const status=tools.find(t=>t.name==='explore_status');
+  assert.equal(start.annotations.dolina.category,'device');
+  assert.deepEqual(Object.keys(start.inputSchema.properties).sort(),['activity','app','budget','device','platform']);
+  assert.deepEqual(Object.keys(status.inputSchema.properties).sort(),['frameId','sessionId']);
+  for(const [name,args] of [
+    ['explore_start',{platform:'android',device:'unregistered',app:'test.sample',probe:'appium'}],
+    ['explore_start',{platform:'ios',device:'unregistered',app:'test.sample',prepareWda:true}],
+    ['explore_status',{sessionId:randomUUID(),probe:'appium-tabs'}],
+  ]){
+    const result=await rpc('tools/call',{name,arguments:args},true);
+    assert.equal(result.content[0].text,'Invalid tool arguments');
+  }
+});
+
+test('entry frame travels only in a live single-run MCP completion for its owner',async t=>{
+  const {service,first:runId,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const slot=service.active.get(runId);
+  slot.assistance=true;
+  const id=randomUUID(),token=randomUUID();
+  const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const emit=(kind,extra)=>service.append(runId,{kind,caseId:'observe',attempt:0,...extra});
+  emit('case.begin',{project:'android',title:'read'});
+  emit('step.begin',{stepId:'parent',category:'test.step',title:'read'});
+  emit('artifact',{stepId:'parent',name:'entry-'+id+'.png',contentType:'image/png',body:image});
+  emit('assist.wait',{stepId:'parent',data:{token,id,entryFrame:true,label:'read',rule:'pick',
+    observed:'two matches',options:['one','two'],deadlineAt:Date.now()+60000}});
+  const args={runId,waitFor:'completion',waitMs:0};
+  const call=(name,params,meta={})=>rpc('tools/call',{name,arguments:params,_meta:{'dolina/sourceConversation':'owner',...meta}});
+  const status=(meta,params=args)=>call('run_status',params,meta);
+  const expectTextOnly=result=>assert.deepEqual(result.content.map(c=>c.type),['text']);
+  const first=await status();
+  const {request}=JSON.parse(first.content[0].text).assistance;
+  assert.deepEqual(first.content[1],{type:'image',mimeType:'image/png',data:image});
+  for(const meta of [{'dolina/sourceConversation':'different'},{'dolina/managedRead':true},
+    {'dolina/userGesture':true},{'dolina/userInput':{probe:true}}])expectTextOnly(await status(meta));
+  expectTextOnly(await status({},{runId,assistanceRequest:request}));
+  expectTextOnly(await status({},{runId,waitFor:'events'}));
+  expectTextOnly(await call('run_wait_any',{runs:[{runId}],waitMs:0}));
+  const resumed=await status({'dolina/resumeWait':true,'dolina/completionWaitMs':10},
+    {runId,waitFor:'completion',afterSeq:0});
+  assert.deepEqual(resumed.content,[{type:'text',text:'{"state":"changed"}'}]);
+  assert.deepEqual((await status()).content[1],first.content[1]);
+  emit('step.end',{stepId:'parent'});
+  expectTextOnly(await status());
 });
 
 test('MCP cancellation and disconnect release only the caller’s waits without cancelling the work',async t=>{

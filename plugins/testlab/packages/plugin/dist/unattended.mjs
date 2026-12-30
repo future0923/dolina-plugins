@@ -16,10 +16,50 @@ const profile=frames=>frames.every(f=>f.empty)?'empty':frames.every(f=>!f.empty)
 const profiles=['mixed','empty','populated','mixed','populated'];
 const scopeKey=(key,value)=>createHmac('sha256',key).update(JSON.stringify(value)).digest('hex');
 
+// Progress comes exclusively from the bounded, validated journal. Repeated
+// observations, driver activity and worker heartbeats cannot keep a run alive.
+const idleMs=5*60_000, cleanupIdleMs=2*60_000;
+export function tripProgress(onStop,now=()=>performance.now()){
+  const seen=new Set();
+  let last=now(),stopAt,draining=false,timer,closed=false;
+  function canAdd(){
+    if(now()-last>=idleMs)draining=true;
+    return !closed&&!draining;
+  }
+  function arm(){
+    const delay=draining?cleanupIdleMs:idleMs+cleanupIdleMs;
+    stopAt=last+delay;
+    if(!onStop)return;
+    clearTimeout(timer);
+    timer=setTimeout(()=>{
+      closed=true;
+      onStop();
+    },delay);
+    timer.unref?.();
+  }
+  arm();
+  return {
+    canAdd,
+    advance({group,kind,action}){
+      const key=JSON.stringify([group,kind,action]);
+      const current=now();
+      // A late callback must not revive a stalled run, even if the timer
+      // is still queued behind synchronous work on the service event loop.
+      if(closed||seen.has(key)||current>=stopAt)return;
+      if(current-last>=idleMs)draining=true;
+      seen.add(key);
+      last=current;
+      arm();
+    },
+    close(){closed=true;clearTimeout(timer);}
+  };
+}
+
 // No new permission is issued here. This is called only on an authenticated,
 // exclusively reserved write connection, before acknowledging a dispatch.
 export function tripJournal({db,schema},run,account,options={}) {
   const {batch,checks,prior}=options;
+  const progress=options.strict?(options.progress??tripProgress()):undefined;
   const table=schema+'.trip_pending';
   db.exec(`CREATE TABLE IF NOT EXISTS ${table}(run TEXT PRIMARY KEY, salt TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS ${schema}.trip_secret(key INTEGER PRIMARY KEY, secret TEXT NOT NULL)`);
@@ -39,7 +79,8 @@ export function tripJournal({db,schema},run,account,options={}) {
   const persist=()=>requireThat(db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?,?,?)`)
     .run(run,salt,JSON.stringify(events)).changes===1,'STORAGE');
   return {
-    context:{salt,exclude},
+    context:{salt,exclude,...(progress&&{progressWatch:true})},
+    canAdd:()=>progress?.canAdd()??true,
     begin(){
       requireThat(base.length>0&&base.length===events.length,'BASELINE');
       const names=base.flatMap(x=>x.checks);
@@ -70,7 +111,7 @@ export function tripJournal({db,schema},run,account,options={}) {
           const {phase,action}=input;
           requireThat(['add','remove'].includes(action)&&['business','cleanup'].includes(phase),'ACTION');
           if(options.strict&&kind==='intent'&&phase==='business'&&action==='add')
-            requireThat(Date.now()-options.started<540000,'BUDGET');
+            requireThat(progress.canAdd(),'BUDGET');
           const ref=JSON.stringify([group,action]);
           if(kind==='intent'){
             requireThat(!intents.has(ref),'REPLAY');
@@ -93,6 +134,7 @@ export function tripJournal({db,schema},run,account,options={}) {
       events.push(frame);
       // Save the mutation obligation before dispatch, including compensation.
       if(started)persist();
+      progress?.advance(frame);
     },
     result(sealed){return {owner,events,sealed};}
   };
@@ -129,6 +171,9 @@ export function closeTrip(db,schema,run){
 }
 
 export function deviceAudit(path){
+  // The temporary journal is removed on release. Keep only a fixed reason,
+  // never a partial counter, untrusted action name, file path or session id.
+  const invalid=auditIssue=>({complete:false,auditIssue});
   try{
     const stat=lstatSync(path);
     requireThat(stat.isFile()&&stat.nlink===1&&stat.size<=2*1024*1024);
@@ -136,41 +181,43 @@ export function deviceAudit(path){
     requireThat(text.endsWith('\n'));
     const items=text.trimEnd().split('\n').map(s=>JSON.parse(s));
     const session=items[0]?.session;
-    let open,restarts=0,retries=0,launches=0,stable=0,taps=0,mutations=0,lastMutation=0,deviceSeq=0,terminated=false;
-    requireThat(items[0]?.kind==='launch'&&items[0].phase==='start');
-    requireThat(valid(session)&&items.at(-1)?.kind==='closed');
+    let open,restarts=0,retries=0,launches=0,processState,taps=0,mutations=0,lastMutation=0,deviceSeq=0,terminated=false;
+    if(items[0]?.kind!=='launch'||items[0].phase!=='start')return invalid('launch');
+    if(!valid(session)||items.at(-1)?.kind!=='closed')return invalid('closure');
     for(const [i,{session:id,seq,kind,phase}] of items.entries()){
-      requireThat(id===session&&seq===i+1);
+      if(id!==session||seq!==i+1)return invalid('sequence');
       if(kind==='mutation') {
         // The driver serializes dispatches. A replayed marker cannot borrow
         // the same tap twice, even if other navigation raised the total.
-        requireThat(!open&&phase==='done'&&items[i].taps===1&&taps>lastMutation);
+        if(open||phase!=='done'||items[i].taps!==1||taps<=lastMutation)return invalid('mutation');
         lastMutation=taps;
         mutations++;
         continue;
       }
-      requireThat(items[i].deviceSeq===++deviceSeq);
+      if(items[i].deviceSeq!==++deviceSeq)return invalid('deviceSequence');
       if(['closed','processStable','processChanged','processUnknown','retry'].includes(kind)){
-        requireThat(phase==='done'&&(kind!=='closed'||i===items.length-1));
+        if(phase!=='done'||(kind==='closed'&&i!==items.length-1))return invalid('closure');
         if(kind==='retry')retries++;
         if(kind.startsWith('process')) {
-          requireThat(i===items.length-2);
-          if(kind==='processStable')stable++;
-          if(kind==='processChanged'&&!restarts)restarts++;
+          if(i!==items.length-2)return invalid('processOrder');
+          processState=kind==='processStable'?'stable':kind==='processChanged'?'changed':'unknown';
         }
         continue;
       }
       if(kind==='terminate'&&phase==='done')terminated=true;
       if(kind==='restart'&&phase==='done'){restarts++;terminated=false;}
-      requireThat(['launch','restart','terminate','tap','fill','scroll','back','keyboard','dialog'].includes(kind));
-      if(phase==='start'){requireThat(!open);open=kind;continue;}
-      requireThat(phase==='done'&&open===kind);
+      if(!['launch','restart','terminate','tap','fill','scroll','back','keyboard','dialog'].includes(kind))return invalid('action');
+      if(phase==='start'){if(open)return invalid('overlap');open=kind;continue;}
+      if(open!==kind)return invalid('actionOrder');
+      if(phase!=='done')return invalid(phase==='blocked'?'blocked':phase==='unknown'?'unconfirmed':'phase');
       open=undefined;
       if(kind==='launch')launches++;
       if(kind==='tap')taps++;
     }
-    return {complete:!terminated&&stable===1&&launches>=1&&!open,restarts,retries,taps,mutations};
-  }catch{return {complete:false};}
+    return {complete:!terminated&&processState==='stable'&&launches>=1&&!open,
+      processState:processState??'unknown',explicitRestarts:restarts,
+      restarts:restarts||(processState==='changed'?1:0),retries,taps,mutations};
+  }catch{return invalid('journal');}
 }
 
 // Keep verdicts separate. In particular successful cleanup never upgrades a
@@ -252,7 +299,7 @@ export function assessTrip({params,acceptance,cases,targets,inputs,build,journal
   if(params.unattended&&audit?.mutations!==base.length*2)fail('dispatch');
   if(audit?.complete!==true||audit.restarts!==0||!Number.isSafeInteger(audit.taps)||audit.taps<2*base.length)fail('device');
   if(assisted)fail('assistance');
-  if(!Number.isFinite(durationMs)||durationMs<0||durationMs>780000)fail('budget');
+  if(!Number.isFinite(durationMs)||durationMs<0)fail('budget');
   if(!events.length||events.some((e,i)=>e.seq!==i+1)||!equal(events.slice(0,base.length).map(e=>e.kind),base.map(e=>e.kind))||
     new Set(base.map(b=>b.group)).size!==base.length||events.length!==base.length*9)fail('sequence');
   const groups=base.map((b,i)=>{

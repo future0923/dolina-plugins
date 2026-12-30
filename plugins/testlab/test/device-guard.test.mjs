@@ -12,7 +12,8 @@ import {stageAdb} from './adb-stub.mjs';
 
 const plugin=resolve(process.env.TESTLAB_STAGED_PLUGIN||'packages/plugin');
 const {openDevice,inspect,claimTestData,testAccountTag,reclaimOrphanedSession}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
-const {createWriteGuard,validateWriteScope,currentAccountGrant}=await import(pathToFileURL(plugin+'/dist/write-guard.mjs'));
+const {createWriteGuard,validateWriteScope,currentAccountGrant,keepTripState,readRecoveryProof}=await import(pathToFileURL(plugin+'/dist/write-guard.mjs'));
+const {tripProgress}=await import(pathToFileURL(plugin+'/dist/unattended.mjs'));
 const button={index:3,parentIndex:2,type:'Button',ref:'fresh',identifier:'target',label:'confirm',
   rect:{x:10,y:80,width:80,height:20},enabled:true};
 const panel={index:2,type:'Group',identifier:'panel'};
@@ -23,7 +24,7 @@ const targets={TESTLAB_IOS_UDID:'phone',TESTLAB_ANDROID_SERIAL:'tablet',
 const accountTag=testAccountTag('sample-account');
 const projects=['ios','android'];
 
-async function phone(t,data,{onPress,onBack,...extra}={}) {
+async function phone(t,data,{onPress,onFill,onBack,onScroll,onPan,...extra}={}) {
   let tree=data,reads=0;
   const calls=[];
   const log=(kind,args)=>calls.push({kind,...args});
@@ -35,8 +36,9 @@ async function phone(t,data,{onPress,onBack,...extra}={}) {
       sessions:{close:async()=>{}},
       interactions:{
         press:async args=>{log('tap',args);await onPress?.(args);},
-        fill:async args=>log('fill',args),
-        scroll:async args=>log('scroll',args),
+        fill:async args=>{log('fill',args);await onFill?.(args);},
+        scroll:async args=>{log('scroll',args);await onScroll?.(args);},
+        pan:async args=>{log('pan',args);await onPan?.(args);},
       },
       capture:{
         snapshot:async args=>{
@@ -322,6 +324,19 @@ test('driver refusals surface safe causes without replaying a mutation or leakin
   assert.deepEqual(calls.filter(c=>c.kind==='tap').map(c=>c.ref),Array(4).fill('@caption'));
 });
 
+test('Android shell input limitations retain dispatch uncertainty and omit the input preview',async t=>{
+  const details={reason:'android_shell_text_unsupported',textPreview:'private-preview'};
+  const {device,calls}=await phone(t,{nodes:[button]},{platform:'android',onFill:()=>{
+    throw Object.assign(Error('private-error'),{details});
+  }});
+  for(const [dispatch,code] of [[undefined,'ACTION_UNCERTAIN'],['no','ACTION_BLOCKED']]){
+    details.dispatched=dispatch;
+    await assert.rejects(device.fill('target','private-input'),e=>
+      e.message.includes(code)&&e.message.includes('ASCII')&&!e.message.includes('private'));
+  }
+  assert.equal(calls.filter(c=>c.kind==='fill').length,2);
+});
+
 test('resolve all alternatives in one capture, constrain to an ancestor and refuse obscured actions',async t=>{
   const other={...button,index:4,ref:'other',parentIndex:1,identifier:'other'};
   const {device,calls,replace}=await phone(t,{nodes:[panel,button,other]});
@@ -394,14 +409,132 @@ function setRun(t,path) {
   Object.assign(process.env,values);
   t.after(()=>{for(const name of Object.keys(values)){if(old[name]===undefined)delete process.env[name];else process.env[name]=old[name];}});
 }
-async function guardFor(t,scope,registeredDevices) {
+async function guardFor(t,scope,registeredDevices,tripOptions) {
   const dir=await mkdtemp(join(tmpdir(),'tl-guard-'));
   const writeScope=scope??validateWriteScope({accountTag,projects},projects);
-  const params={dir,storageRoot:dir,writeScope,runId,environment,targets,registeredDevices};
+  const params={dir,storageRoot:dir,writeScope,runId,environment,targets,registeredDevices,tripOptions};
   const guard=await createWriteGuard(params);
   t.after(async()=>{await guard.close();await rm(dir,{recursive:true,force:true});});
   return {dir,guard,params};
 }
+
+test('an add arriving after cutoff cannot mutate and leaves the existing grant usable for verification',async t=>{
+  let now=0;
+  const progress=tripProgress(undefined,()=>now);
+  const {guard}=await guardFor(t,undefined,undefined,{strict:true,progress});
+  setRun(t,guard.path);
+  const {device}=await phone(t,{nodes:[button]});
+  const grant=await claimTestData(device,accountTag,0);
+  assert.equal((await grant.trip('open')).progressWatch,true);
+  await grant.trip({kind:'baseline',group:'g',checks:['a','b','c'],ids:[],empty:true});
+  await grant.begin();
+  const add={kind:'intent',action:'add',phase:'business',group:'g',target:'x'};
+  now=299999;
+  assert.equal(await grant.trip('canAdd'),true);
+  now++;
+  assert.equal(await grant.trip('canAdd'),false);
+  await assert.rejects(grant.trip(add),{code:'ROUNDTRIP_BUDGET'});
+  assert.equal(grant.active(),true);
+  await grant.trip({kind:'verified',group:'g',ids:[],empty:true});
+  await grant.finish(true);
+  assert.equal(guard.pendingRun(),undefined);
+});
+
+async function pendingCollection(t,outcomes=['returned','returned']) {
+  const platform='android',projects=[platform],serial=targets.TESTLAB_ANDROID_SERIAL;
+  const scope=()=>validateWriteScope({accountTag,projects},projects);
+  const {dir,guard,params}=await guardFor(t,scope(),undefined,{strict:true,started:Date.now()});
+  setRun(t,guard.path);
+  const {device,calls}=await phone(t,{nodes:[button]},{platform,serial});
+  const grant=await claimTestData(device,accountTag,0);
+  await grant.trip('open');
+  const requiredChecks=['insert','detail','remove'];
+  await grant.trip({kind:'baseline',group:'g',checks:requiredChecks,ids:['prior'],empty:false});
+  await grant.begin();
+  for(const [i,action] of ['add','remove'].entries()){
+    if(outcomes[i]==='not-sent')break;
+    const op={action,phase:i?'cleanup':'business',group:'g',target:'private-item'};
+    await grant.trip({...op,kind:'intent'});
+    if(!outcomes[i])break;
+    await grant.trip({...op,kind:'receipt',outcome:outcomes[i]});
+  }
+  await grant.finish(false);
+  assert.equal(guard.pendingRun(),runId);
+  await guard.close();
+  await device.close();
+  const db=new DatabaseSync(':memory:'),service={db,dir:join(dir,'project')};
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE runs(id TEXT PRIMARY KEY,params TEXT,state TEXT,ended TEXT);
+    CREATE TABLE run_origins(run TEXT,conversation TEXT);
+    CREATE TABLE runtime_options(name TEXT PRIMARY KEY,value TEXT)`);
+  const source='fixture-session',input={runId,decision:'keep-current'};
+  const binding={environment,projects,androidDevice:serial,appId:app,writeBinding:'fixture',
+    unattended:true,requiredChecks,catalogKey:'fixture-collection',repeat:1,retries:0};
+  db.prepare('INSERT INTO runs VALUES(?,?,?,?)').run(runId,JSON.stringify(binding),'failed',new Date().toISOString());
+  db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,source);
+  const keep=(request=input,owner=source)=>keepTripState(service,request,owner);
+  const proof=()=>readRecoveryProof(service,runId,{platform,accountTag},source);
+  const nextId='ef35ea8c-3485-44ec-803f-bb29410e010d';
+  const reserve=()=>createWriteGuard({...params,runId:nextId,writeScope:scope(),tripOptions:undefined});
+  const locked=async()=>{
+    assert.equal(proof().state,'pending');
+    await assert.rejects(reserve(),/WRITE_RECOVERY_REQUIRED/);
+  };
+  return {db,keep,proof,locked,reserve,nextId,calls,input};
+}
+
+test('only the originating conversation may keep a finished collection as-is without claiming restoration',async t=>{
+  const {db,keep,proof,locked,reserve,nextId,calls,input}=await pendingCollection(t);
+  const before=calls.length;
+  assert.throws(()=>keep(input,'foreign-session'),/RUN_NOT_FOUND/);
+  assert.throws(()=>keep({runId}),/WRITE_KEEP_SCOPE/);
+  assert.throws(()=>keep({runId,decision:'verified'}),/WRITE_KEEP_SCOPE/);
+  const original=db.prepare('SELECT * FROM runs').get();
+  db.exec("UPDATE runs SET state='running',ended=NULL");
+  assert.throws(()=>keep(),/RUN_NOT_FOUND/);
+  await locked();
+  db.prepare("UPDATE runs SET state='failed',ended=?").run(original.ended);
+  db.prepare("INSERT INTO runs VALUES(?,?,'running',NULL)").run(nextId,JSON.stringify({writeOriginal:runId}));
+  assert.throws(()=>keep(),/WRITE_ACCOUNT_BUSY/);
+  db.prepare('DELETE FROM runs WHERE id=?').run(nextId);
+  for(const overrides of [{projects},{unattended:false},{team:{scope:'another-project'}}]){
+    db.prepare('UPDATE runs SET params=?').run(JSON.stringify({...JSON.parse(original.params),...overrides}));
+    assert.throws(()=>keep(),/WRITE_KEEP_SCOPE/);
+  }
+  db.prepare('UPDATE runs SET params=?').run(original.params);
+  await locked();
+  const kept=keep();
+  assert.equal(kept.state,'kept');
+  assert.equal(kept.runId,runId);
+  assert.equal(kept.restored,false);
+  assert.ok(Number.isFinite(Date.parse(kept.keptAt)));
+  assert.deepEqual(keep(),kept);
+  assert.throws(()=>keep(input,'foreign-session'),/RUN_NOT_FOUND/);
+  assert.equal(proof().state,'kept');
+  assert.equal(proof().keptAt,kept.keptAt);
+  assert.equal(proof().verifiedAt,undefined);
+  assert.doesNotMatch(JSON.stringify([kept,proof()]),new RegExp(accountTag+'|private-item'));
+  assert.deepEqual(db.prepare('SELECT * FROM runs').get(),original);
+  assert.equal(calls.length,before);
+  const next=await reserve();
+  try{
+    process.env.TESTLAB_WRITE_SOCKET=next.path;
+    process.env.TESTLAB_RUN_ID=nextId;
+    const {device}=await phone(t,{nodes:[button]},{platform:'android',serial:targets.TESTLAB_ANDROID_SERIAL});
+    const grant=await claimTestData(device,accountTag,0);
+    await grant.begin();
+    await grant.finish(true);
+    assert.equal(next.pendingRun(),undefined);
+  }finally{await next.close();}
+  assert.equal(proof().state,'kept');
+});
+
+for(const outcomes of [[],['unknown','returned'],['returned','not-sent'],['returned'],['returned','unknown']])
+  test('keep-current cannot release a collection with unresolved receipts: '+JSON.stringify(outcomes),async t=>{
+    const {keep,locked}=await pendingCollection(t,outcomes);
+    assert.throws(()=>keep(),/WRITE_KEEP_UNCERTAIN/);
+    await locked();
+  });
 
 test('a stale permit cannot keep the worker driving the device after a broken grant',async t=>{
   const {dir,guard}=await guardFor(t);
@@ -503,7 +636,7 @@ test('dialog consent locks the current account on claim and preserves failed res
   const again=await createWriteGuard({...params,writeScope:currentAccountGrant(['android'])});
   try {
     await assert.rejects(claimTestData(android.device,accountTag,0),/WRITE_BUSY/);
-    assert.match(again.failures()[0].error,/WRITE_RECOVERY_REQUIRED/);
+    assert.match(again.failures()[0].error,/WRITE_RECOVERY_REQUIRED.*原会话.*明确.*verifyRunId.*keep-current.*只读.*recoverRunId/);
   } finally {await again.close();}
 });
 
@@ -883,6 +1016,7 @@ test('report image keeps small originals and converts an oversized, valid PNG fr
   const frame=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),
     chunk('IDAT',deflateSync(pixels,{level:0})),chunk('IEND',Buffer.alloc(0))]);
   assert.ok(frame.length>max);
+  assert.equal(await reportImage(frame,0),undefined);
   if(process.platform!=='darwin')return assert.equal(await reportImage(frame),undefined);
   const {readdir}=await import('node:fs/promises');
   const dir=await mkdtemp(join(tmpdir(),'tl-test-image-'));
@@ -892,6 +1026,8 @@ test('report image keeps small originals and converts an oversized, valid PNG fr
   try {
     process.env.TMPDIR=dir;
     image=await reportImage(frame);
+    const live=await reportImage(frame,1200);
+    assert.ok(live?.length&&live.length<=max);
     const invalid=Buffer.alloc(max+1);
     frame.copy(invalid,0,0,8);
     assert.equal(await reportImage(invalid),undefined);
@@ -1221,6 +1357,30 @@ test('verified press rechecks the current object and never replays uncertain dis
   assert.equal(taps().length,3);
 });
 
+test('reuse the ready candidate frame, bind on dispatch and wait for the first verified icon',async t=>{
+  const {stateIn}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
+  const frame=(ref,id='candidate')=>({nodes:[{...button,ref}, {...panel,identifier:id}]});
+  const {device,calls,replace}=await phone(t,frame('old'),{platform:'android',onPress:()=>replace(frame('after'))});
+  const same=tree=>tree.nodes.some(n=>n.identifier==='candidate')&&stateIn(tree,'target').status==='ready';
+  const batch=await device.waitPage(same);
+  assert.equal(stateIn(batch,'target').matches,1);
+  let samples=0;
+  const checks={before:same,intervalMs:10,timeoutMs:1000,after:async tree=>{
+    if(!same(tree))return false;
+    const icon=await device.screenshot();
+    return ++samples===2&&icon.toString()==='pixels';
+  }};
+  replace(frame('other','different'));
+  await assert.rejects(device.tapVerified('target',checks),/TARGET_CHANGED/);
+  assert.equal(samples,0);
+  replace(frame('new'));
+  const result=await device.tapVerified('target',checks);
+  assert.equal(result.nodes[0].ref,'after');
+  assert.deepEqual(calls.filter(c=>c.kind==='tap').map(c=>c.ref),['@new']);
+  assert.deepEqual(calls.map(c=>c.kind),['launch','snapshot','snapshot','snapshot','tap',
+    'snapshot','screenshot','snapshot','screenshot']);
+});
+
 test('bounded observation classifies late captures separately and holds the driver until settled',async t=>{
   let release;
   const pending=new Promise(resolve=>{release=resolve;});
@@ -1271,6 +1431,7 @@ test('late capture retains completed checks without leaking the screen or retryi
     await assert.rejects(device.waitPage(()=>false,{timeoutMs:160,intervalMs:10}),err=>
       err.code==='WAIT_TIMEOUT'&&err.phase==='snapshot'&&err.waitProgress?.completed===1&&
       err.waitProgress.last==='unmet'&&err.waitProgress.matched===0&&
+      err.message.startsWith('WAIT_TIMEOUT · 等待条件未满足')&&
       err.message.includes('已完成 1 次观察')&&err.message.includes('条件未满足')&&
       err.message.includes('WebView')&&!err.message.includes('private-text'));
     assert.equal(calls.filter(c=>c.kind==='tap').length,0);
@@ -1353,6 +1514,87 @@ test('wait diagnostics distinguish unstable matches and incomplete observations'
   replace({...editTree,truncated:true});
   await assert.rejects(device.waitPage(()=>true,{timeoutMs:70,intervalMs:100}),err=>
     err.waitProgress?.last==='incomplete'&&err.waitProgress.matched===0);
+});
+
+test('ensurePage diagnoses an explicitly idle native origin after one acknowledged tap without replay',async t=>{
+  const {device,calls}=await phone(t,n=>({nodes:[{...button,label:'private-item',ref:'ephemeral-'+n}]}),
+    {platform:'android',serial:'tablet'});
+  const route={from:tree=>tree.nodes[0].identifier==='target',navigate:()=>device.tap('target'),
+    unchangedMs:45,timeoutMs:2000,intervalMs:10};
+  await assert.rejects(device.ensurePage(()=>false,route),error=>{
+    const p=error.waitProgress;
+    assert.equal(error.code,'NAVIGATION_UNCHANGED');
+    assert.equal(error.effect,'unverified');
+    assert.ok(p.elapsedMs>=45&&p.sameFrames>=4&&p.sameFrames===p.completed);
+    assert.equal(p.matched,0);
+    assert.equal(p.route,'native');
+    assert.equal(error.readTiming.frames,p.completed+1); // one source frame plus post-tap reads
+    assert.doesNotMatch(error.message+JSON.stringify(error),/private-item|ephemeral-|target/);
+    return true;
+  });
+  assert.equal(calls.filter(c=>c.kind==='tap').length,1);
+  assert.equal(calls.filter(c=>c.kind==='back'||c.kind==='scroll').length,0);
+  await assert.rejects(device.waitPage(()=>false,{intervalMs:10,timeoutMs:80}),{code:'WAIT_TIMEOUT'});
+  assert.equal(calls.filter(c=>c.kind==='tap').length,1);
+});
+
+test('ensurePage keeps the original deadline for late arrivals after any progress or ambiguity',async t=>{
+  const initial={nodes:[button]};
+  const done={nodes:[{...button,identifier:'detail'}]};
+  const {device,replace,calls}=await phone(t,initial);
+  const ready=tree=>tree===done;
+  const route={from:tree=>tree.nodes[0].identifier==='target'&&!tree.transitioning,
+    navigate:()=>device.tap('target'),unchangedMs:1,timeoutMs:1000,intervalMs:10};
+  // Source, tap, one same frame, a transient change, then repeated identical
+  // frames on the original page. None may trigger an early diagnosis.
+  for(const transient of [
+    {postGestureOutcome:'loading'},{truncated:true},{visibility:{partial:true,reasons:['unknown']}},
+    {nodes:[{...button,type:'WebView'}]},{nodes:[button,{type:'Alert'}]},
+    {nodes:[{...button,selected:true}]},{nodes:[{...button,coveredBy:'overlay'}]},
+    {transitioning:true},{appId:'other.app'}
+  ]){
+    replace(n=>n===4?{...initial,...transient}:n>=10?done:initial);
+    assert.equal(await device.ensurePage(ready,route),done);
+  }
+  for(const extra of [{type:'android.widget.ProgressBar'},{type:'XCUIElementTypeActivityIndicator'},
+    {type:'WKWebView'}]){
+    replace(n=>n>=9?done:{nodes:[button,extra]});
+    assert.equal(await device.ensurePage(ready,route),done);
+  }
+  // stableMs may require a variable number of source reads. Anchor the
+  // transient arrival to dispatch, never to a wall-clock dependent read.
+  const tapsBefore=calls.filter(c=>c.kind==='tap').length;
+  let postTap=0;
+  replace(()=>{
+    if(calls.filter(c=>c.kind==='tap').length===tapsBefore)return initial;
+    postTap++;
+    return postTap===1||postTap>=8?done:initial;
+  });
+  assert.equal(await device.ensurePage(ready,{...route,stableMs:5}),done);
+  assert.ok(postTap>=9);
+  replace({nodes:[button,{type:'Alert'}]});
+  await assert.rejects(device.ensurePage(ready,route),{code:'LOCATOR_COVERED'});
+  assert.equal(calls.filter(c=>c.kind==='tap').length,13);
+});
+
+test('ensurePage requires an explicit navigation window and the same single tap at the idle source',async t=>{
+  const initial={nodes:[button]},done={nodes:[{...button,identifier:'detail'}]};
+  const {device,replace,calls}=await phone(t,initial);
+  const ready=tree=>tree===done;
+  const route={from:()=>true,navigate:()=>device.tap('target'),timeoutMs:600,intervalMs:10,unchangedMs:1};
+  await assert.rejects(device.ensurePage(ready,{...route,unchangedMs:0}),/INVALID_WAIT/);
+  await assert.rejects(device.ensurePage(ready,{unchangedMs:1}),/PAGE_ROUTE/);
+  assert.equal(calls.filter(c=>c.kind==='tap').length,0);
+  for(const extra of [{unchangedMs:undefined},{navigate:async()=>({outcome:'done'})},
+    {navigate:async()=>{await device.tap('target');await device.page();}},
+    {navigate:async()=>{await device.tap('target');await device.back();}}]){
+    replace(n=>n>=10?done:initial);
+    assert.equal(await device.ensurePage(ready,{...route,...extra}),done);
+  }
+  replace(n=>n===2?{...initial,busy:true}:n>=9?done:initial);
+  assert.equal(await device.ensurePage(ready,route),done);
+  replace(n=>n>=3?{...initial,error:true}:initial);
+  await assert.rejects(device.ensurePage(ready,{...route,stopWhen:t=>!!t.error}),/WAIT_BLOCKED/);
 });
 
 test('ensurePage shares one deadline across navigation and the second observation',async t=>{
@@ -1758,6 +2000,157 @@ test('Android returnTo stops on independent cancellation or a known unsent back'
   }
 });
 
+for(const platform of ['ios','android'])test(platform+' viewport wait checks four misses and a fresh frame before one bounded scroll',async t=>{
+  auditSink(t);
+  const results=[],signals=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].pageSignal=f=>signals.push(f);
+  globalThis[Symbol.for('testlab.mobile.evidence')].viewportResult=f=>results.push(f);
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-below']}};
+  const done={...start,nodes:[panel,button]};
+  const ready=t=>t.nodes.length===2;
+  const timing={timeoutMs:1200,intervalMs:10,viewport:{direction:'down',when:t=>t.nodes[0]?.identifier==='panel'},
+    diagnose:()=>'empty',publishSensitiveSignal:true};
+  let moved=false,lost=false;
+  const {device,calls,replace}=await phone(t,()=>moved?done:start,{platform,onScroll:()=>{
+    if(lost)throw Error('transport closed');
+    moved=true;
+  }});
+  assert.equal((await device.waitPage(ready,timing)).nodes.length,2);
+  assert.deepEqual(signals.map(s=>[s.route,s.value,s.frames]),[['viewport','empty',4]]);
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,1);
+  assert.equal(calls.find(c=>c.kind==='scroll').direction,'down');
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,6);
+  replace(start);
+  await assert.rejects(device.waitPage(ready,timing),/SCROLL_STOPPED/);
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,2);
+  lost=true;
+  await assert.rejects(device.waitPage(ready,timing),{code:'ACTION_UNCERTAIN'});
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,3);
+  assert.deepEqual(results,[
+    {frames:5,direction:'down',receipt:'received',outcome:'reached'},
+    {frames:5,direction:'down',receipt:'received',outcome:'unconfirmed'},
+    {frames:5,direction:'down',receipt:'unknown',outcome:'unconfirmed'}
+  ]);
+});
+
+test('Android viewport region comes from the fifth frame and a lost pan is only read back',async t=>{
+  const {events}=auditSink(t);
+  const results=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].viewportResult=f=>results.push(f);
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-below']}};
+  const done={...start,nodes:[panel,button]};
+  const fifth={...start};
+  const {device,calls,replace}=await phone(t,n=>n<5?start:n===5?fifth:done,
+    {platform:'android',serial:'tablet',onPan:loseHelperReply});
+  const hit=t=>t.nodes.length===2;
+  const frames=[];
+  const timing={timeoutMs:800,intervalMs:10,viewport:{direction:'down',when:()=>true,
+    region:tree=>{frames.push(tree);return {x:10,y:160,width:280,height:400};}}};
+  assert.equal(await device.waitPage(hit,timing),done);
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,7);
+  assert.deepEqual(results,[{frames:5,direction:'down',receipt:'unknown',outcome:'reached'}]);
+  replace(n=>n<5?start:done);
+  assert.equal(await device.waitPage(hit,timing),done);
+  assert.equal(frames.length,1);
+  assert.equal(frames[0],fifth);
+  assert.deepEqual(calls.filter(c=>['pan','scroll'].includes(c.kind)).map(c=>[c.kind,c.x,c.y,c.dx,c.dy,c.durationMs]),
+    [['pan',150,512,0,-260,460]]);
+  assert.equal(events.filter(e=>e.kind==='scroll'&&e.phase==='start').length,1);
+  replace(start);
+  await assert.rejects(device.waitPage(hit,{...timing,viewport:{...timing.viewport,region:()=>undefined}}),
+    {code:'ACTION_BLOCKED',targetDispatch:'not-started'});
+  assert.equal(calls.filter(c=>['pan','scroll'].includes(c.kind)).length,1);
+});
+
+test('Android scrollTo reevaluates the region for each new viewport and stops at the goal',async t=>{
+  const source={appId:app,viewport:{width:320,height:600},nodes:[{...button,identifier:'first'}]};
+  const moved={...source,nodes:[{...button,identifier:'next'}]};
+  const done={...source,nodes:[panel,button]};
+  const {device,calls}=await phone(t,n=>n===1?source:n===2?moved:done,{platform:'android',serial:'tablet'});
+  const frames=[];
+  const goal=await device.scrollTo('target',{direction:'up',timeoutMs:500,intervalMs:10,region:tree=>{
+    frames.push(tree);
+    return {x:0,y:tree===source?160:100,width:320,height:400};
+  }});
+  assert.equal(goal.identifier,'target');
+  assert.deepEqual(frames,[source,moved]);
+  assert.deepEqual(calls.filter(c=>['pan','scroll'].includes(c.kind)).map(c=>[c.kind,c.x,c.y,c.dx,c.dy]),
+    [['pan',160,208,0,260],['pan',160,148,0,260]]);
+});
+
+test('an unsupported or unverified scroll region never falls back to whole-screen scrolling',async t=>{
+  const source={appId:app,viewport:{width:320,height:600},nodes:[panel]};
+  const rect={x:0,y:100,width:320,height:400};
+  const expected={code:'ACTION_BLOCKED',targetDispatch:'not-started'};
+  const {device,calls,replace}=await phone(t,source,{platform:'android',serial:'tablet'});
+  for(const region of [null,()=>undefined,async()=>rect,async()=>{throw Error('invalid');},
+    ...[{x:-1},{y:220},{width:95},{height:179},{width:321},{y:NaN}].map(bad=>()=>({...rect,...bad}))])
+    await assert.rejects(device.scrollTo('target',{region}),expected);
+  await assert.rejects(device.scrollTo('target',{direction:'left',region:()=>rect}),expected);
+  for(const extra of [{appId:undefined},{keyboard:{frame:rect}},{viewport:{width:Infinity,height:600}}]){
+    replace({...source,...extra});
+    await assert.rejects(device.scrollTo('target',{region:()=>rect}),expected);
+  }
+  const ios=await phone(t,source);
+  await assert.rejects(ios.device.scrollTo('target',{region:()=>rect}),expected);
+  assert.equal([...calls,...ios.calls].filter(c=>['pan','scroll'].includes(c.kind)).length,0);
+});
+
+test('viewport lost receipt requires two fresh matching frames and never repeats the gesture',async t=>{
+  auditSink(t);
+  const results=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].viewportResult=f=>results.push(f);
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-above']}};
+  const done={...start,nodes:[panel,button]};
+  const timing={timeoutMs:400,intervalMs:10,viewport:{direction:'up',when:()=>true}};
+  const {device,calls,replace}=await phone(t,n=>n<=5?start:done,{platform:'android',serial:'tablet',
+    onScroll(){throw Object.assign(Error('no movement'),{details:{reason:'scroll_no_progress'}});}});
+  const hit=t=>t.nodes.length===2;
+  assert.equal(await device.waitPage(hit,timing),done);
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,7);
+  assert.deepEqual(results,[{frames:5,direction:'up',receipt:'unknown',outcome:'reached'}]);
+  for(const bad of [{appId:'another'},{keyboard:{frame:start.viewport}},{stop:true}]){
+    replace(n=>n<=5?start:n===6?done:{...done,...bad});
+    await assert.rejects(device.waitPage(hit,{...timing,stopWhen:t=>!!t.stop}),{code:'ACTION_UNCERTAIN'});
+    assert.equal(results.at(-1).outcome,'unconfirmed');
+  }
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,4);
+});
+
+test('viewport waits never infer a gesture from an unchanged page, a late goal or a tap readback',async t=>{
+  auditSink(t);
+  const results=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].viewportResult=f=>results.push(f);
+  const source={appId:app,viewport:{width:320,height:600},nodes:[panel,button],
+    visibility:{partial:true,reasons:['offscreen-nodes']}};
+  const done={...source,nodes:[panel,{...button,identifier:'done'}]};
+  const goal=t=>t.nodes[1]?.identifier==='done';
+  const timing={timeoutMs:1500,intervalMs:10,viewport:{direction:'down',when:t=>t.nodes[0]?.identifier==='panel'}};
+  const {device,calls,replace}=await phone(t,source);
+  for(const extra of [{appId:'other'},{loading:true},{keyboard:{frame:source.viewport}},
+    {nodes:[panel,button,{type:'WebView'}]},{nodes:[{...panel,identifier:'other'},button]},
+    {visibility:{partial:true,reasons:['redacted']}},{postGestureOutcome:'loading'}]){
+    replace(n=>n<=6?{...source,...extra}:done);
+    assert.equal(await device.waitPage(goal,timing),done);
+  }
+  replace(n=>n===5?done:source);
+  assert.equal(await device.waitPage(goal,timing),done);
+  replace(source);
+  await assert.rejects(device.waitPage(goal,{...timing,stopWhen:()=>true}),/WAIT_BLOCKED/);
+  await assert.rejects(device.waitPage(goal,{...timing,observeOnly:true}),/PAGE_ROUTE/);
+  await assert.rejects(device.waitPage(goal,{...timing,viewport:{direction:'refresh',when:()=>true}}),/PAGE_ROUTE/);
+  await assert.rejects(device.waitPage(goal,{...timing,viewport:{direction:'up',when:async()=>true}}),/PAGE_ROUTE/);
+  await assert.rejects(device.waitPage(goal,{...timing,timeoutMs:40,stableMs:38}),/WAIT_TIMEOUT/);
+  await device.tap('target');
+  replace(n=>n<=7?source:done);
+  assert.equal(await device.waitPage(goal,timing),done);
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,0);
+  assert.deepEqual(results,[]);
+});
+
 test('viewport evidence permits inspection of scrolled rows without proving absence or a tap',async t=>{
   const {canInspectViewport}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
   const frame={nodes:[button],foreground:true,viewport:{width:320,height:600},
@@ -1772,6 +2165,98 @@ test('viewport evidence permits inspection of scrolled rows without proving abse
     err.waitProgress?.scrollOnly===1&&err.waitProgress.matched===0&&
     err.message.includes('屏外内容')&&!err.message.includes('confirm'));
   assert.equal(calls.filter(c=>c.kind==='tap').length,0);
+});
+
+for(const platform of projects)test(platform+' page signals use completed reads and the original wait budget without granting actions',async t=>{
+  auditSink(t);
+  const facts=[],sink=globalThis[Symbol.for('testlab.mobile.evidence')];
+  sink.blocked=()=>false;
+  sink.pageSignal=f=>facts.push(f);
+  const initial={nodes:[{...button}]},next={nodes:[{...button,selected:true}]};
+  const {device,replace,calls}=await phone(t,n=>n<=4?initial:next,{platform});
+  const timing={timeoutMs:350,intervalMs:15,observeOnly:true,diagnose:tree=>{
+    tree.nodes[0].label='private';
+    return tree.nodes[0].selected?'auth-required':'placeholder';
+  }};
+  await assert.rejects(device.waitPage(()=>false,timing),{code:'WAIT_TIMEOUT'});
+  assert.deepEqual(facts.map(f=>[f.phase,f.value,f.route]),[
+    ['sampling','placeholder','native'],['timeout','auth-required','native']]);
+  assert.equal(facts[0].frames,4);
+  assert.ok(Number.isInteger(facts[0].remainingMs)&&facts[0].remainingMs>0&&facts[0].remainingMs<timing.timeoutMs);
+  assert.ok(facts[1].frames>=4&&!('remainingMs' in facts[1]));
+  assert.equal(initial.nodes[0].label,button.label);
+  assert.equal(next.nodes[0].label,button.label);
+  facts.length=0;
+  replace(n=>n<=4?initial:{nodes:[{...button,label:String(n)}]});
+  await assert.rejects(device.waitPage(()=>false,timing),e=>e.code==='WAIT_TIMEOUT'&&!e.waitProgress.sameFrames);
+  assert.deepEqual(facts.map(f=>f.phase),['sampling']);
+  facts.length=0;
+  replace(initial);
+  const before=calls.length;
+  let checks=0;
+  assert.equal(await device.waitPage(()=>++checks===5,{...timing,diagnose:()=>'error'}),initial);
+  assert.equal(calls.length-before,5);
+  assert.deepEqual(facts.map(f=>f.value),['error']);
+  assert.ok(!calls.some(x=>['tap','back','screenshot','scroll'].includes(x.kind)));
+});
+
+test('page signals ignore invalid classifiers, private waits, short streaks and stops',async t=>{
+  auditSink(t);
+  const facts=[],sink=globalThis[Symbol.for('testlab.mobile.evidence')];
+  sink.pageSignal=f=>facts.push(f);
+  const {device}=await phone(t,{nodes:[button]});
+  const timing={timeoutMs:400,intervalMs:10,diagnose:()=>'ready'};
+  let checks=0;
+  await device.waitUntil(()=>++checks===5,timing);
+  sink.blocked=()=>false;
+  await assert.rejects(device.waitPage(()=>false,{...timing,stopWhen:()=>true}),/WAIT_BLOCKED/);
+  checks=0;
+  await device.waitPage(()=>++checks===4,timing);
+  for(const diagnose of [()=>button.label,()=>({value:'error'}),()=>undefined,()=>{throw Error(button.label);},
+    async()=>'error',async()=>{throw Error(button.label);}]){
+    checks=0;
+    assert.equal(await device.waitUntil(()=>++checks===5,{...timing,diagnose}),true);
+  }
+  assert.deepEqual(facts,[]);
+  await assert.rejects(device.waitPage(()=>false,{...timing,timeoutMs:160}),{code:'WAIT_TIMEOUT'});
+  assert.deepEqual(facts.map(f=>f.value),['ready','ready']);
+});
+
+test('a worker can disclose only fixed page signals inside sensitive scopes and their tails',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'tl-page-signal-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await cp(join(plugin,'templates/project/kit'),join(dir,'kit'),{recursive:true});
+  await symlink(resolve('node_modules'),join(dir,'node_modules'),'junction');
+  await writeFile(join(dir,'package.json'),'{"type":"module"}');
+  await writeFile(join(dir,'signal.spec.ts'),`
+    import {test,expect,openDevice} from './kit/index';
+    test('signals',async({lab})=>{
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}},
+        capture:{snapshot:async()=>({nodes:[{type:'Button',label:'private-value',index:1,ref:'@x'}]})}
+      })};
+      const d=await openDevice({sdk,app:'sample.app',platform:'ios',serial:'fixture',screenshots:false});
+      const wait=async(publishSensitiveSignal,value)=>{
+        await expect(d.waitPage(()=>false,{timeoutMs:240,intervalMs:15,
+          diagnose:()=>value,publishSensitiveSignal})).rejects.toMatchObject({code:'WAIT_TIMEOUT'});
+      };
+      try {
+        await lab.step('private',async()=>{
+          await lab.sensitive(async()=>{await wait(undefined,'error');await wait(true,'loading')});
+          await wait(undefined,'error');
+          await wait(true,'empty');
+        });
+      }finally{await d.close()}
+    });
+  `);
+  const {stdout}=await promisify(execFile)(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--reporter=json'],{
+    cwd:dir,timeout:45000
+  }).catch(error=>{throw Error(error.stdout+' '+error.stderr);});
+  const {attachments}=JSON.parse(stdout).suites[0].specs[0].tests[0].results[0];
+  const facts=attachments.filter(a=>a.name==='observe').map(a=>JSON.parse(Buffer.from(a.body,'base64').toString()));
+  assert.deepEqual(facts.filter(f=>f.kind==='pageSignal').map(f=>[f.phase,f.value,'remainingMs' in f]),[
+    ['sampling','loading',true],['timeout','loading',false],['sampling','empty',true],['timeout','empty',false]]);
+  assert.doesNotMatch(JSON.stringify(facts),/private-value|@x|publishSensitiveSignal|pageWait|pageDecision/);
 });
 
 test('unchanged misses switch cadence, reset on page change and still accept late matches',async t=>{
@@ -1958,4 +2443,721 @@ test('a wait that times out on Android probes the network and records a mid-run 
   assert.equal(count(),atOpen+2);
   assert.deepEqual(facts,[['offline','check']]);
   await device.close();
+});
+
+test('keep-current guards reject legacy claims, unintended retention and revoked authority',async t=>{
+  const scope={projects:['ios'],accountTag};
+  const keep=validateWriteScope({...scope,disposition:'keep-current'},scope.projects);
+  const {guard,params}=await guardFor(t,keep);
+  const {preflightTestData}=await import(pathToFileURL(plugin+'/templates/project/kit/device.mjs'));
+  setRun(t,guard.path);
+  const {device}=await phone(t,{nodes:[button]});
+  await assert.rejects(preflightTestData(device,0,'write'),/WRITE_DISPOSITION/);
+  await assert.rejects(claimTestData(device,accountTag,0),/WRITE_DISPOSITION/);
+  assert.equal(guard.pendingRun(),undefined);
+  assert.equal(guard.failures().length,1);
+  await guard.close();
+  const ordinary=await createWriteGuard({...params,writeScope:validateWriteScope(scope,scope.projects)});
+  try{
+    setRun(t,ordinary.path);
+    await assert.rejects(claimTestData(device,accountTag,0,'write','keep-current'),/WRITE_DISPOSITION/);
+    assert.equal(ordinary.pendingRun(),undefined);
+  }finally{await ordinary.close()}
+  const file=join(params.dir,'permit');
+  await writeFile(file,'');
+  const revoked=await createWriteGuard({...params,targets:{...params.targets,TESTLAB_ACTION_PERMIT:file},
+    writeScope:validateWriteScope({...scope,disposition:'keep-current'},scope.projects)});
+  try{
+    setRun(t,revoked.path);
+    const claim=await claimTestData(device,accountTag,0,'write','keep-current');
+    await claim.begin();
+    await rm(file);
+    await assert.rejects(claim.finishKept(),/WRITE_DISPOSITION/);
+    assert.equal(revoked.pendingRun(),runId);
+    assert.deepEqual(revoked.retained(),[]);
+  }finally{await revoked.close()}
+});
+
+test('a keep decision cannot accept an unconfirmed finish or a receipt of another kind',async t=>{
+  const {createConnection}=await import('node:net');
+  const {createInterface}=await import('node:readline');
+  for(const outcome of [{outcome:'kept'},{outcome:'verified'}]){
+    const scope={projects:['ios'],accountTag,disposition:'keep-current'};
+    const {guard}=await guardFor(t,validateWriteScope(scope,scope.projects));
+    const socket=createConnection(guard.path);
+    const lines=createInterface({input:socket})[Symbol.asyncIterator]();
+    const send=async body=>{
+      socket.write(JSON.stringify(body)+'\n');
+      return (await lines.next()).value;
+    };
+    try{
+      assert.equal(await send({runId,environment,platform:'ios',app,serial:'phone',mode:'write',
+        accountTag,supportsKeepCurrent:true,retry:0}),'authorized-keep-current');
+      assert.equal(await send({op:'begin'}),'begin');
+      assert.equal(await send(outcome),'disposition');
+      assert.equal(guard.pendingRun(),runId);
+      assert.deepEqual(guard.retained(),[]);
+    }finally{socket.destroy();await guard.close()}
+  }
+});
+
+test('Android verified taps reject a second independent action at the dispatch point',async t=>{
+  const overlay={...button,index:4,ref:'other',identifier:'other',label:'other',clickable:true,
+    visibleToUser:true,rect:{x:30,y:70,width:120,height:80}};
+  const tree=n=>({nodes:[panel,button,n],viewport:{width:320,height:640}});
+  const {device,calls,replace}=await phone(t,tree(overlay),{platform:'android',serial:'tablet'});
+  const check={before:()=>true,after:()=>true,intervalMs:10,timeoutMs:500};
+  const taps=()=>calls.filter(c=>c.kind==='tap').length;
+  for(const nodes of [[panel,button,overlay],[panel,overlay,button]]){
+    replace({...tree(overlay),nodes});
+    await assert.rejects(device.tapVerified('target',check),e=>e.code==='LOCATOR_UNKNOWN'&&
+      e.targetDispatch==='not-started'&&e.message.includes('点击区域重叠'));
+  }
+  assert.equal(taps(),0);
+  for(const change of [{visibleToUser:false},{clickable:false},{parentIndex:button.index},
+    {enabled:false},{rect:{...overlay.rect,x:55}}]){
+    replace(tree({...overlay,...change}));
+    await device.tapVerified('target',check);
+  }
+  replace({nodes:[{...overlay,index:panel.index,parentIndex:0},button]});
+  await device.tapVerified('target',check);
+  assert.equal(taps(),6);
+});
+
+test('entry recovery replaces repeated native misses on both platforms without changing business waits',async t=>{
+  const facts=[];
+  auditSink(t);
+  globalThis[Symbol.for('testlab.mobile.evidence')].waitSample=f=>facts.push(f);
+  const page={nodes:[button]},goalPage={nodes:[{...button,identifier:'destination'}]};
+  const goal=tree=>tree.nodes[0]?.identifier==='destination';
+  for(const platform of ['android','ios']){
+    let navigated=false;
+    const finish=()=>{navigated=true;};
+    const {device,calls,replace}=await phone(t,page,{platform,serial:platform==='android'?'tablet':'phone',onPress:finish,onBack:finish});
+    const entry=tree=>tree.nodes[0].identifier!=='target'?'unknown':platform==='android'?'back':{tap:'target'};
+    // Same source as the failed launch. A predicate with no entry declaration
+    // may be waiting for data and must accept a late match.
+    let count=0;
+    await device.waitPage(()=>++count===23,{intervalMs:10,timeoutMs:2000});
+    assert.equal(count,23);
+    facts.length=0;
+    calls.length=0;
+    replace(n=>navigated?goalPage:{nodes:[{...button,ref:'e'+n}]});
+    const options={entry,timeoutMs:45000,intervalMs:10};
+    const first=await device.ensurePage(goal,options);
+    assert.equal(first,goalPage);
+    assert.equal(calls.filter(c=>c.kind==='snapshot').length,6);
+    assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),[platform==='ios'?'tap':'back']);
+    if(platform==='ios')assert.equal(calls.find(c=>c.kind==='tap').ref,'@e5');
+    assert.deepEqual(facts,[{phase:'sampling',route:'native',frames:4}]);
+    assert.equal(await device.ensurePage(goal,options),goalPage);
+    assert.equal(calls.filter(c=>c.kind!=='snapshot').length,1);
+  }
+});
+
+test('unknown launch exits at four consistent native misses and a failed exit never loops',async t=>{
+  const {device,calls}=await phone(t,{nodes:[button]},{platform:'android',serial:'tablet'});
+  const timing={timeoutMs:45000,intervalMs:10};
+  await assert.rejects(device.ensurePage(()=>false,{...timing,entry:()=> 'unknown'}),e=>
+    e.code==='PAGE_ROUTE_UNKNOWN'&&e.targetDispatch==='not-started'&&e.waitProgress.sameFrames===4&&
+    e.readTiming.frames===4&&!e.message.includes('confirm'));
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,4);
+  await assert.rejects(device.ensurePage(()=>false,{...timing,entry:()=> 'back'}),e=>
+    e.code==='PAGE_ROUTE_UNCHANGED'&&e.effect==='unverified');
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot'&&c.kind!=='launch').map(c=>c.kind),['back']);
+});
+
+test('entry excludes busy, partial and web frames and resets the eligible streak',async t=>{
+  const idle={nodes:[button]},done={nodes:[{...button,selected:true}]};
+  const {device,replace,calls}=await phone(t,idle);
+  const goal=tree=>tree===done;
+  const timing={intervalMs:10,timeoutMs:1500,entry:()=> 'back'};
+  for(const each of [
+    {busy:true},{loading:true},{truncated:true},{postGestureOutcome:'loading'},
+    {nodes:[{...button,type:'android.webkit.WebView'}]},
+    {nodes:[button,{type:'XCUIElementTypeActivityIndicator'}]},
+    {visibility:{partial:true,reasons:['offscreen-nodes']}},
+  ]){
+    replace(i=>i<=6?{...idle,...each}:i<=9?idle:done);
+    assert.equal(await device.ensurePage(goal,timing),done);
+  }
+  let reads=0;
+  replace(i=>i<10?idle:done);
+  assert.equal(await device.ensurePage(goal,{...timing,entry:()=>++reads<7?'pending':'back'}),done);
+  replace(i=>i<7?idle:done);
+  assert.equal(await device.ensurePage(goal,{...timing,entry:()=>++reads%2?'back':'unknown'}),done);
+  assert.equal(calls.filter(c=>['tap','back'].includes(c.kind)).length,0);
+});
+
+test('entry revalidates dispatch, respects stop, rejects competing calls and never falls back from uncertainty',async t=>{
+  const idle={nodes:[button]},done={nodes:[{...button,selected:true}]};
+  const goal=tree=>tree===done;
+  const {stop}=auditSink(t);
+  const {device,calls,replace}=await phone(t,idle,{onPress:()=>{throw Error('missing reply');}});
+  const entry=()=>({tap:'target'});
+  const timing={entry,timeoutMs:900,intervalMs:10};
+  for(const extra of [{observeOnly:true},{from:()=>true},{navigate:async()=>{}},{unchangedMs:5},{entry:async()=> 'back'}])
+    await assert.rejects(device.ensurePage(goal,{...timing,...extra}),/PAGE_ROUTE/);
+  replace(i=>i>=5?done:idle);
+  const work=device.ensurePage(goal,timing);
+  await assert.rejects(device.back(),/DEVICE_BUSY/);
+  assert.equal(await work,done);
+  replace(i=>i>=5?{nodes:[{...button,identifier:'other'}]}:idle);
+  await assert.rejects(device.ensurePage(goal,timing),{code:'PAGE_ROUTE_UNKNOWN'});
+  replace({nodes:[button,{...button,index:4,ref:'also'}]});
+  await assert.rejects(device.ensurePage(goal,timing),{code:'LOCATOR_AMBIGUOUS'});
+  assert.equal(calls.filter(c=>['back','tap'].includes(c.kind)).length,0);
+  replace(idle);
+  await assert.rejects(device.ensurePage(goal,timing),{code:'ACTION_UNCERTAIN'});
+  replace(n=>{if(n===5)stop();return idle;});
+  await assert.rejects(device.ensurePage(goal,timing),{code:'DEVICE_STOPPED'});
+  assert.equal(calls.filter(c=>['back','tap'].includes(c.kind)).length,1);
+});
+
+test('entry reads back a lost navigation receipt, never treats a confirmed goal as a retry',async t=>{
+  const facts=[];
+  auditSink(t);
+  globalThis[Symbol.for('testlab.mobile.evidence')].entryResult=f=>facts.push(f);
+  for(const platform of ['android','ios']){
+    let moved=false;
+    const lose=()=>{moved=true;throw Error('Android automation helper output could not be parsed');};
+    const {device,calls}=await phone(t,()=>({nodes:[{...button,selected:moved}]}),{
+      platform,serial:platform==='android'?'tablet':'phone',onPress:lose,onBack:lose
+    });
+    const action=platform==='ios'?'tap':'back';
+    const page=await device.ensurePage(tree=>tree.nodes[0].selected,{
+      entry:()=>action==='tap'?{tap:'target'}:'back',timeoutMs:1200,intervalMs:10
+    });
+    assert.equal(page.nodes[0].selected,true);
+    assert.equal(calls.filter(c=>['tap','back'].includes(c.kind)).length,1);
+    assert.deepEqual(facts.at(-1),{frames:4,action,receipt:'unknown',outcome:'reached'});
+  }
+});
+
+test('entry retains the shared deadline and rejects a matching goal in another application',async t=>{
+  const {device,calls,replace}=await phone(t,{nodes:[button],appId:'foreign'});
+  await assert.rejects(device.ensurePage(()=>true,{entry:()=> 'back'}),{code:'LOCATOR_COVERED'});
+  replace({nodes:[button]});
+  await assert.rejects(device.ensurePage(()=>false,{entry:()=> 'back',intervalMs:10,stableMs:130,timeoutMs:130}),
+    {code:'WAIT_TIMEOUT'});
+  assert.equal(calls.filter(c=>['tap','back'].includes(c.kind)).length,0);
+});
+
+const entryHint={label:'Choose page',rule:'Verify source',observed:'Two sections',options:['details','list']};
+const entrySource={appId:app,nodes:[button]};
+const entryDone={appId:app,nodes:[{...button,identifier:'destination'}]};
+const entryGoal=tree=>tree.nodes[0]?.identifier==='destination';
+const entryWait={intent:'entry',entry:(tree,hint)=>hint==='list'&&tree.nodes[0].identifier==='target'?{tap:'target'}:'unknown',
+  assist:entryHint,intervalMs:10,timeoutMs:1800};
+function entryRecorder(t){
+  const {stop}=auditSink(t);
+  const recorder=globalThis[Symbol.for('testlab.mobile.evidence')];
+  const decisions=[];
+  Object.assign(recorder,{hidden:()=>false,blocked:()=>false,waitDecision:event=>decisions.push(event)});
+  return {stop,recorder,decisions};
+}
+
+test('waitPage distinguishes ordinary waits, known entries and a single assisted exit with fresh refs',async t=>{
+  const {recorder,decisions}=entryRecorder(t);
+  for(const platform of ['ios','android']){
+    let moved=false,requests=0;
+    const {device,calls,replace}=await phone(t,entryDone,{
+      platform,serial:platform==='ios'?'phone':'tablet',onPress:()=>{moved=true;}
+    });
+    recorder.resolveEntry=async(plan,remaining,verify,capture,reserve)=>{
+      requests++;
+      assert.equal(plan,entryHint);
+      assert.ok(remaining>0&&remaining<=entryWait.timeoutMs);
+      assert.ok(reserve>=entryWait.intervalMs*3&&reserve<remaining);
+      assert.equal((await capture()).toString(),'pixels');
+      return verify('list');
+    };
+    decisions.length=0;
+    assert.equal(await device.waitPage(entryGoal,entryWait),entryDone);
+    assert.deepEqual(decisions,[]);
+    replace(n=>n>6?entryDone:entrySource);
+    assert.equal(await device.waitPage(async tree=>entryGoal(tree),{intervalMs:10}),entryDone);
+    assert.equal(decisions.at(-1)?.reason,'undeclared');
+    replace(n=>n>6?entryDone:{...entrySource,busy:true});
+    assert.equal(await device.waitPage(entryGoal,entryWait),entryDone);
+    assert.equal(decisions.at(-1)?.reason,'observing');
+    replace(()=>moved?entryDone:entrySource);
+    assert.equal(await device.waitPage(entryGoal,{...entryWait,entry:()=>({tap:'target'})}),entryDone);
+    assert.equal(decisions.at(-1)?.reason,'local');
+    assert.equal(requests,0);
+    moved=false;
+    calls.length=0;
+    replace(n=>moved?entryDone:{...entrySource,nodes:[{...button,ref:'r'+n}]});
+    const run=device.waitPage(entryGoal,entryWait);
+    await assert.rejects(device.back(),/DEVICE_BUSY/);
+    assert.equal(await run,entryDone);
+    assert.equal(requests,1);
+    assert.equal(decisions.at(-1)?.reason,'assist');
+    assert.equal(decisions.at(-1)?.candidates,2);
+    assert.doesNotMatch(JSON.stringify(decisions),/details|list|target|confirm|sample\.app/);
+    const press=calls.findIndex(c=>c.kind==='tap');
+    assert.equal(calls[press].ref,'@r'+calls.slice(0,press).filter(c=>c.kind==='snapshot').length);
+    assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['screenshot','tap']);
+  }
+});
+
+test('waitPage entry requires explicit safe options, a live resolver and a fresh choice',async t=>{
+  const {recorder,decisions,stop}=entryRecorder(t);
+  const {device,calls,replace}=await phone(t,entrySource);
+  for(const extra of [{observeOnly:true},{entry:undefined},{navigate:async()=>{}},{entry:async()=>'back'}])
+    await assert.rejects(device.waitPage(entryGoal,{...entryWait,...extra}),/PAGE_ROUTE/);
+  await assert.rejects(device.waitPage(entryGoal,{...entryWait,assist:undefined}),{code:'PAGE_ROUTE_UNKNOWN'});
+  assert.equal(decisions.at(-1)?.reason,'no-candidates');
+  await assert.rejects(device.waitPage(entryGoal,entryWait),{code:'PAGE_ROUTE_UNKNOWN'});
+  assert.equal(decisions.at(-1)?.reason,'unavailable');
+  recorder.resolveEntry=async(plan,remaining,verify)=>verify('details');
+  await assert.rejects(device.waitPage(entryGoal,entryWait),{code:'PAGE_ROUTE_UNKNOWN'});
+  recorder.resolveEntry=async(plan,remaining,verify)=>{
+    replace(entryDone);
+    return verify('list');
+  };
+  assert.equal(await device.waitPage(entryGoal,entryWait),entryDone);
+  replace(entrySource);
+  recorder.resolveEntry=async(plan,remaining,verify)=>{
+    stop();
+    return verify('list');
+  };
+  await assert.rejects(device.waitPage(entryGoal,entryWait),{code:'DEVICE_STOPPED'});
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['launch']);
+});
+
+test('waitPage withholds assistance screenshots when disabled, unbound or no longer on the same screen',async t=>{
+  const {recorder}=entryRecorder(t);
+  for(const screenshots of [false,'failures',true,'all']){
+    const source=screenshots===true?{nodes:[button]}:entrySource;
+    const {device,calls,replace}=await phone(t,source,{screenshots});
+    let proposals=0;
+    recorder.resolveEntry=async(plan,remaining,verify,capture)=>{
+      proposals++;
+      if(screenshots==='all'){
+        replace({...entrySource,appId:'another.app'});
+        await assert.rejects(capture());
+        replace(entrySource);
+      }else assert.equal(capture,undefined);
+      return false;
+    };
+    await assert.rejects(device.waitPage(entryGoal,entryWait),{code:'PAGE_ROUTE_UNKNOWN'});
+    assert.equal(proposals,1);
+    assert.equal(calls.filter(c=>c.kind==='tap'||c.kind==='back').length,0);
+    if(screenshots!=='all')assert.ok(!calls.some(c=>c.kind==='screenshot'));
+  }
+});
+
+test('a destination reached or changed while capturing a wait image invalidates the suggestion',async t=>{
+  const {recorder}=entryRecorder(t);
+  const {device,calls,replace}=await phone(t,entrySource);
+  let duringImage;
+  recorder.resolveEntry=async(plan,remaining,verify,capture)=>{
+    replace(n=>n===1?entrySource:duringImage);
+    await capture();
+    assert.fail('a stale screenshot must not reach the model');
+  };
+  duringImage=entryDone;
+  assert.equal(await device.waitPage(entryGoal,entryWait),entryDone);
+  replace(entrySource);
+  duringImage={...entrySource,nodes:[{...button,selected:true}]};
+  await assert.rejects(device.waitPage(entryGoal,entryWait),{code:'PAGE_ROUTE_UNKNOWN'});
+  replace(entrySource);
+  await assert.rejects(device.waitPage(entryGoal,{...entryWait,stopWhen:tree=>tree===duringImage}),/WAIT_BLOCKED/);
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['launch','screenshot','screenshot','screenshot']);
+});
+
+test('waitPage never uses a post-tap readback to launch a second action, even after a lost receipt',async t=>{
+  const {recorder,decisions}=entryRecorder(t);
+  let uncertain=false,requests=0;
+  recorder.resolveEntry=async()=>{requests++;return false;};
+  const {device,calls,replace}=await phone(t,entrySource,{onPress:()=>{if(uncertain)throw Error('lost');}});
+  for(uncertain of [false,true]){
+    replace(entrySource);
+    if(uncertain)await assert.rejects(device.tap('target'),/ACTION_UNCERTAIN/);
+    else await device.tap('target');
+    replace(n=>n>5?entryDone:entrySource);
+    assert.equal(await device.waitPage(entryGoal,entryWait),entryDone);
+    assert.equal(decisions.at(-1)?.reason,'dispatched');
+  }
+  assert.equal(requests,0);
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['launch','tap','tap']);
+});
+
+const loseHelperReply=()=>{throw Error('Android automation helper output could not be parsed: private');};
+const navigationChecks={
+  navigation:true,timeoutMs:400,intervalMs:10,
+  before:tree=>tree.nodes[0].identifier==='target',
+  after:tree=>tree.nodes[0].identifier==='destination'
+};
+const destination={appId:app,nodes:[{...button,identifier:'destination'}]};
+
+for(const platform of ['android','ios']){
+  const serial=platform==='android'?'tablet':'phone';
+  const source={nodes:[button],...(platform==='android'?
+    {androidSnapshot:{foregroundWindowPackage:app}}:{attachedAppBundleId:app})};
+  test(platform+' explicit no-progress on an unchanged idle list ends readback without another gesture',async t=>{
+    const {device,calls,replace}=await phone(t,source,{platform,serial,
+      onScroll:()=>{throw Object.assign(Error('unconfirmed'),{details:{reason:'scroll_no_progress'}});}});
+    const options={intervalMs:275,timeoutMs:5000};
+    await assert.rejects(device.scrollTo('destination',options),{code:'ACTION_UNCERTAIN',reason:'scroll_no_progress'});
+    const samples=calls.filter(c=>c.kind==='snapshot').length;
+    assert.ok(samples>=5&&samples<=7);
+    assert.equal(calls.filter(c=>c.kind==='scroll').length,1);
+    calls.length=0;
+    replace(n=>n===2?{...source,busy:true}:n<8?source:destination);
+    assert.equal((await device.scrollTo('destination',options)).identifier,'destination');
+    assert.equal(calls.filter(c=>c.kind==='scroll').length,1);
+    assert.equal(calls.filter(c=>c.kind==='snapshot').length,9);
+  });
+  test(platform+' lost navigation and scroll replies require two fresh frames without replay',async t=>{
+    const {events}=auditSink(t);
+    const notes=[];
+    globalThis[Symbol.for('testlab.mobile.evidence')].note=(...args)=>notes.push(args);
+    for(const kind of ['tap','scroll']){
+      const {device,calls}=await phone(t,n=>n===1?source:n===2?
+        {...destination,postGestureOutcome:'loading'}:
+        {...destination,nodes:[{...destination.nodes[0],ref:'read'+n}]},{
+        platform,serial,onScroll:loseHelperReply,onPress:loseHelperReply
+      });
+      const node=kind==='tap'?(await device.tapVerified('target',navigationChecks)).nodes[0]:
+        await device.scrollTo('destination',{intervalMs:10,timeoutMs:400});
+      assert.equal(node.ref,'read4');
+      assert.deepEqual(calls.map(c=>c.kind),['launch','snapshot',kind,'snapshot','snapshot','snapshot']);
+      assert.deepEqual(events.filter(e=>e.kind===kind).map(e=>e.phase),['start','unknown']);
+      assert.ok(notes.some(([label,,failed,recovered])=>recovered===kind&&!failed&&label.includes('[helper-parse]')));
+      assert.doesNotMatch(JSON.stringify(notes),/private|destination/);
+      await device.close();
+    }
+  });
+  test(platform+' uncertain navigation rejects stale, foreign, obscured and hybrid readback',async t=>{
+    const alert={index:10,type:'Alert',label:'Notice',bundleId:app};
+    const dialog={appId:app,nodes:[...destination.nodes,alert,
+      {...button,index:30,ref:'dismiss',label:'Close',identifier:'dismiss',parentIndex:10}]};
+    const {device,calls,replace}=await phone(t,source,{platform,serial,
+      dialogs:[{app,title:'Notice',kind:'notice',button:'Close'}],
+      onScroll:loseHelperReply,onPress:loseHelperReply});
+    for(const final of [source,dialog,{...destination,appId:'other'},{...destination,appId:undefined},
+        {...destination,foreground:false},{...destination,nodes:[...destination.nodes,{type:'WebView'}]}]){
+      for(const kind of ['tap','scroll']){
+        calls.length=0;
+        replace(n=>n===1?source:n===2?destination:final);
+        const timing={intervalMs:10,timeoutMs:70};
+        await assert.rejects(kind==='tap'?device.tapVerified('target',{...navigationChecks,...timing}):
+          device.scrollTo('destination',timing),e=>e.code==='ACTION_UNCERTAIN'&&
+            e.effect==='unverified'&&e.reason==='helper-parse'&&!e.message.includes('private'));
+        assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),[kind]);
+      }
+    }
+  });
+}
+
+test('navigation opt-in excludes existing goals and keeps business uncertainty intact',async t=>{
+  const source={appId:app,nodes:[button]};
+  const {device,calls,replace}=await phone(t,source,{onPress:loseHelperReply});
+  for(const after of [()=>true,async()=>false]){
+    await assert.rejects(device.tapVerified('target',{...navigationChecks,after}),/TARGET_CHANGED/);
+  }
+  for(const frame of [{...source,appId:'other'},{...source,nodes:[button,{...panel,ref:'@fresh'}]}]){
+    replace(frame);
+    await assert.rejects(device.tapVerified('target',navigationChecks),{code:'LOCATOR_UNKNOWN',targetDispatch:'not-started'});
+  }
+  assert.equal(calls.filter(c=>c.kind==='tap').length,0);
+  replace(n=>n===1?source:destination);
+  await assert.rejects(device.tapVerified('target',{...navigationChecks,navigation:false}),
+    e=>e.code==='ACTION_UNCERTAIN'&&e.effect==='observed'&&e.message.includes('[helper-parse]')&&!e.message.includes('private'));
+  assert.equal(calls.filter(c=>c.kind==='tap').length,1);
+});
+
+test('lost scroll refuses an ambiguous target, an unbound ref or an unknown window',async t=>{
+  const source={appId:app,nodes:[button]};
+  const target=destination.nodes[0];
+  const {device,calls,replace}=await phone(t,source,{platform:'android',serial:targets.TESTLAB_ANDROID_SERIAL,onScroll:loseHelperReply});
+  for(const nodes of [[target,{...target,index:4,ref:'other'}],
+    [target,{...button,index:5,ref:'@fresh'}],[{...target,packageName:'other'}],
+    [{...target,coveredBy:'sheet'}],[{...target,rect:undefined}]]){
+    replace(n=>n===1?source:{appId:app,nodes});
+    calls.length=0;
+    await assert.rejects(device.scrollTo('destination',{intervalMs:10,timeoutMs:100}),{code:'ACTION_UNCERTAIN'});
+    assert.deepEqual(calls.map(c=>c.kind),['snapshot','scroll','snapshot']);
+  }
+  replace({...source,appId:'other'});
+  calls.length=0;
+  await assert.rejects(device.scrollTo('destination'),{code:'LOCATOR_COVERED'});
+  assert.deepEqual(calls.map(c=>c.kind),['snapshot']);
+});
+
+test('guarded refresh uses a fresh native table once and refuses other or unsafe pages',async t=>{
+  const table={type:'Table',index:1,hittable:true,rect:{x:18,y:160,width:340,height:600}};
+  const tree={appBundleId:app,viewport:{width:400,height:800},nodes:[table]};
+  const {device,calls,replace}=await phone(t,tree);
+  const pull=()=>device.scroll('refresh',current=>current.nodes.length===1);
+  await pull();
+  const pan=calls.at(-1);
+  assert.equal(pan.kind,'pan');
+  assert.equal(pan.x,188);
+  assert.ok(pan.y>160&&pan.dy>0&&pan.y+pan.dy<760);
+  const refusal={code:'ACTION_BLOCKED',targetDispatch:'not-started'};
+  await assert.rejects(device.scroll('refresh',()=>false),refusal);
+  await assert.rejects(device.scroll('refresh',async()=>true),refusal);
+  const button={type:'Button',rect:{x:170,y:500,width:50,height:28}};
+  for(const patch of [{appBundleId:undefined},{appBundleId:'other'},{locked:true},{truncated:true},
+    {keyboard:{frame:tree.viewport}},{loading:true},{nodes:[table,table]},{nodes:[table,button]},
+    {nodes:[table,{...button,type:'Sheet'}]},{nodes:[{...table,coveredBy:'overlay'}]},
+    {nodes:[{...table,hittable:false}]},{nodes:[{...table,rect:{...table.rect,height:100}}]},
+    {visibility:{partial:true,reasons:['scroll-hidden-above']}}]){
+    replace({...tree,...patch});
+    await assert.rejects(device.scroll('refresh',()=>true),refusal);
+  }
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['launch','pan']);
+});
+
+test('contradictory scroll hints require one page of local evidence and the original page check',async t=>{
+  const table={type:'Table',index:1,hittable:true,hiddenContentAbove:true,hiddenContentBelow:true,
+    rect:{x:0,y:160,width:400,height:640}};
+  const tree={appBundleId:app,viewport:{width:400,height:800},
+    visibility:{partial:true,reasons:['scroll-hidden-above','scroll-hidden-below']}};
+  const bar={type:'Other',parentIndex:1,label:'垂直滚动条, 1页',rect:{x:395,y:160,width:5,height:560}};
+  const row={type:'Cell',parentIndex:1,rect:{x:0,y:160,width:400,height:110}};
+  const empty={type:'StaticText',parentIndex:1,text:'empty',rect:{x:180,y:360,width:40,height:20}};
+  const {device,calls,replace}=await phone(t,{...tree,nodes:[table,bar,row]});
+  const pull=()=>device.scroll('refresh',t=>t.nodes.includes(row)||t.nodes.includes(empty));
+  await pull();
+  replace({...tree,nodes:[table,{...bar,label:'Vertical scroll bar, 1 page'},empty]});
+  await pull();
+  const refusal={code:'ACTION_BLOCKED',targetDispatch:'not-started'};
+  await assert.rejects(device.scroll('refresh',()=>false),refusal);
+  for(const nodes of [[table,row],[table,bar,bar,row],[table,{...bar,label:'垂直滚动条, 11页'},row],
+    [table,{...bar,parentIndex:4},row],[table,{...bar,visible:false},row],[table,bar,empty,empty],
+    [table,bar,{...row,rect:{...row.rect,y:165}}],[table,bar,row,{...row,rect:{...row.rect,y:690}}],
+    [table,bar,{...row,coveredBy:'sheet'}],[{...table,hiddenContentBelow:false},bar,row]]){
+    replace({...tree,nodes});
+    await assert.rejects(device.scroll('refresh',()=>true),refusal);
+  }
+  assert.deepEqual(calls.filter(c=>c.kind!=='snapshot').map(c=>c.kind),['launch','pan','pan']);
+});
+
+test('lost table pull never falls through to a second refresh',async t=>{
+  const tree={appBundleId:app,viewport:{width:400,height:800},
+    nodes:[{type:'Table',hittable:true,rect:{x:0,y:160,width:400,height:600}}]};
+  const {device,calls}=await phone(t,tree,{onPan:()=>{throw Error('private');}});
+  await assert.rejects(device.scroll('refresh',()=>true),{code:'ACTION_UNCERTAIN',effect:'unverified'});
+  assert.deepEqual(calls.map(c=>c.kind),['launch','snapshot','pan']);
+  const android=await phone(t,{appId:app,nodes:[button]},{platform:'android',serial:targets.TESTLAB_ANDROID_SERIAL});
+  await android.device.scroll('refresh',()=>true);
+  assert.deepEqual(android.calls.map(c=>c.kind),['launch','snapshot','scroll']);
+  assert.equal(android.calls.at(-1).direction,'refresh');
+});
+
+for(const platform of projects)test(platform+' refresh sends one explicit pull without assuming a data change',async t=>{
+  const {events}=auditSink(t);
+  let details;
+  const {device,calls}=await phone(t,{appId:app,nodes:[button]},{
+    platform,serial:platform==='ios'?targets.TESTLAB_IOS_UDID:targets.TESTLAB_ANDROID_SERIAL,
+    onScroll(){if(details)throw Object.assign(Error('private'),{details});}
+  });
+  assert.deepEqual(await device.scroll('refresh'),{outcome:'done'});
+  details={reason:'scroll_refresh_not_at_top'};
+  await assert.rejects(device.scroll('refresh'),{code:'ACTION_BLOCKED',targetDispatch:'not-started',reason:details.reason});
+  details.dispatched='yes';
+  await assert.rejects(device.scroll('refresh'),e=>e.code==='ACTION_UNCERTAIN'&&e.reason==='unknown'&&
+    !e.targetDispatch&&e.message.includes('下拉刷新')&&!e.message.includes('private'));
+  details={reason:'scroll_no_progress'};
+  await assert.rejects(device.scroll('up'),e=>e.code==='ACTION_UNCERTAIN'&&e.reason===details.reason&&
+    e.effect==='unverified'&&e.message.includes('[scroll_no_progress]')&&!e.message.includes('private'));
+  details={reason:'private'};
+  await assert.rejects(device.scroll('refresh'),e=>e.reason==='unknown'&&!JSON.stringify(e).includes('private'));
+  details={reason:'scroll_edge_capture_unreadable'};
+  await assert.rejects(device.scroll('refresh'),{code:'ACTION_BLOCKED',targetDispatch:'not-started',reason:details.reason});
+  await assert.rejects(device.scroll('up'),{code:'ACTION_UNCERTAIN',effect:'unverified'});
+  await assert.rejects(device.scrollTo('target',{direction:'refresh'}),/INVALID_SCROLL/);
+  await assert.rejects(device.scroll('top'),/INVALID_SCROLL/);
+  assert.deepEqual(calls.map(c=>c.direction||c.kind),['launch','refresh','refresh','refresh','up','refresh','refresh','up']);
+  assert.deepEqual(events.filter(e=>e.kind==='scroll'&&e.phase!=='start').map(e=>e.phase),
+    ['done','blocked','unknown','unknown','unknown','blocked','unknown']);
+});
+
+test('direct scroll keeps refusal and unknown dispatch distinct, without logging raw SDK output',async t=>{
+  let failure=loseHelperReply;
+  const {device,calls}=await phone(t,{appId:app,nodes:[button]},{platform:'android',serial:targets.TESTLAB_ANDROID_SERIAL,onScroll:()=>failure()});
+  await assert.rejects(device.scroll(),e=>e.code==='ACTION_UNCERTAIN'&&e.reason==='helper-parse'&&!/private/.test(e.message));
+  failure=()=>{throw Object.assign(Error('private'),{details:{dispatched:'no'}});};
+  await assert.rejects(device.scrollTo('destination'),{code:'ACTION_BLOCKED',targetDispatch:'not-started'});
+  failure=()=>{throw requestCanceled();};
+  await assert.rejects(device.scrollTo('destination'),{code:'ACTION_UNCERTAIN',effect:'unverified'});
+  assert.deepEqual(calls.map(c=>c.kind),['launch','scroll','snapshot','scroll','snapshot','scroll']);
+});
+
+test('lost navigation blocks concurrent gestures and respects a stop during readback',async t=>{
+  const {stop}=auditSink(t);
+  let enter,resume;
+  const entered=new Promise(resolve=>{enter=resolve;});
+  const resumed=new Promise(resolve=>{resume=resolve;});
+  const {device,calls}=await phone(t,async n=>{
+    if(n===1)return {appId:app,nodes:[button]};
+    if(n===2){enter();await resumed;}
+    return destination;
+  },{onPress:loseHelperReply});
+  const result=device.tapVerified('target',navigationChecks);
+  await entered;
+  await assert.rejects(device.scroll(),/DEVICE_BUSY/);
+  stop();
+  resume();
+  await assert.rejects(result,{code:'DEVICE_STOPPED'});
+  assert.deepEqual(calls.map(c=>c.kind),['launch','snapshot','tap','snapshot']);
+});
+
+test('iOS overlap and dialog geometry reject unowned targets without tapping',async t=>{
+  const overlap={...button,index:4,identifier:'other',ref:'other',label:'other',hittable:true};
+  const {device,calls,replace}=await phone(t,{nodes:[button,overlap]},{
+    dialogs:[{app,title:'Notice',kind:'notice',button:'Close'}]});
+  await assert.rejects(device.tapVerified('target',{before:()=>true,after:()=>true}),
+    {code:'LOCATOR_UNKNOWN',targetDispatch:'not-started'});
+  const alert={index:10,type:'Alert',label:'Notice',rect:{x:0,y:0,width:300,height:100}};
+  const close={...button,label:'Close',parentIndex:10};
+  for(const extra of [{nodes:[alert,{...close,rect:{...close.rect,y:96}}]},
+    {nodes:[alert,close,{...overlap,parentIndex:10}]},
+    {nodes:[alert,close,{...overlap,ref:'@fresh'}]},
+    {appId:'other'},{truncated:true},{visibility:{partial:true,reasons:['redacted']}}]){
+    replace({nodes:[alert,close],...extra});
+    await assert.rejects(device.page(),{code:'DIALOG_BLOCKED'});
+  }
+  assert.equal(calls.filter(c=>c.kind==='tap').length,0);
+});
+
+test('fixed bars hide scrolled controls but not their own buttons',async t=>{
+  const {device,calls,replace}=await phone(t,{nodes:[button]});
+  for(const bar of [{systemBar:true},{inputMethodWindow:true},{type:'XCUIElementTypeTabBar'}]){
+    const cover={...bar,index:8,rect:{x:0,y:60,width:300,height:50}};
+    replace({nodes:[button,cover]});
+    assert.equal((await device.state('target')).status,'covered');
+    await assert.rejects(device.tap('target'),{code:'LOCATOR_COVERED'});
+    replace({nodes:[cover,{...button,parentIndex:8}]});
+    assert.equal((await device.state('target')).status,'ready');
+  }
+  assert.equal(calls.filter(c=>c.kind==='tap').length,0);
+});
+
+const profileTitle={index:1,type:'StaticText',label:'Profile',ref:'heading',enabled:true,
+  rect:{x:145,y:52,width:100,height:44}};
+const profileButton={index:2,type:'Button',ref:'icon',enabled:true,hittable:true,
+  rect:{x:4,y:52,width:44,height:44}};
+const profileFrame={appBundleId:app,viewport:{width:390,height:844},nodes:[profileTitle,profileButton]};
+const profileExit={...profileFrame,nodes:[{...profileTitle,label:'Overview'}]};
+const reachedOverview=tree=>tree.nodes.some(node=>node.label==='Overview');
+const profileRoute={entry:()=>({backButton:{title:'Profile'}}),intervalMs:10,timeoutMs:1200};
+const profileActions=calls=>calls.filter(c=>!['launch','snapshot'].includes(c.kind)).map(c=>[c.kind,c.ref]);
+
+for(const lost of [false,true])test('iOS custom back button uses the refreshed ref and confirms the destination, lost='+lost,async t=>{
+  let moved=false,ref;
+  const {device,calls}=await phone(t,n=>{
+    if(moved)return profileExit;
+    ref='current'+n;
+    return {...profileFrame,nodes:[profileTitle,{...profileButton,ref}]};
+  },{onPress:()=>{
+    moved=true;
+    if(lost)throw Error('reply lost');
+  }});
+  assert.equal(await device.ensurePage(reachedOverview,profileRoute),profileExit);
+  assert.notEqual(ref,'current1');
+  assert.deepEqual(profileActions(calls),[['tap','@'+ref]]);
+  assert.equal(await device.ensurePage(reachedOverview,profileRoute),profileExit);
+  assert.deepEqual(profileActions(calls),[['tap','@'+ref]]);
+});
+
+test('iOS custom back button refuses ambiguous, unsafe or unbound controls without falling back to a swipe',async t=>{
+  const {device,calls,replace}=await phone(t,profileFrame);
+  const icon=extra=>({nodes:[profileTitle,{...profileButton,...extra}]});
+  for(const [reason,change] of [
+    ['two icons',{nodes:[profileTitle,profileButton,{...profileButton,index:3,ref:'other',rect:{...profileButton.rect,x:56}}]}],
+    ['two headings',{nodes:[profileTitle,profileButton,{...profileTitle,index:3,ref:'other'}]}],
+    ['duplicate ref',icon({ref:'@heading'})],
+    ['destructive label',icon({label:'Delete'})],
+    ['destructive identifier',icon({identifier:'save'})],
+    ['not hittable',icon({hittable:false})],
+    ['missing hit test',icon({hittable:undefined})],
+    ['disabled',icon({enabled:false})],
+    ['covered',icon({coveredBy:'sheet'})],
+    ['wrong row',icon({rect:{...profileButton.rect,y:202}})],
+    ['missing heading',{nodes:[profileButton]}],
+    ['different heading',{nodes:[{...profileTitle,label:'Other'},profileButton]}],
+    ['foreign app',{appBundleId:'foreign.app'}],
+  ]){
+    replace({...profileFrame,...change});
+    await assert.rejects(device.ensurePage(reachedOverview,profileRoute),/LOCATOR_|PAGE_ROUTE|WAIT_TIMEOUT/,reason);
+    assert.deepEqual(profileActions(calls),[],reason);
+  }
+});
+
+test('iOS custom back button cancels when the dispatch frame changes',async t=>{
+  const changed={...profileFrame,nodes:[profileTitle,{...profileButton,label:'Delete'}]};
+  const {device,calls,replace}=await phone(t,n=>n<5?profileFrame:changed);
+  await assert.rejects(device.ensurePage(reachedOverview,profileRoute),/PAGE_ROUTE|LOCATOR_/);
+  replace(n=>n<5?profileFrame:profileExit);
+  assert.equal(await device.ensurePage(reachedOverview,profileRoute),profileExit);
+  assert.deepEqual(profileActions(calls),[]);
+});
+
+test('iOS custom back button never repeats a press or swipes after an unconfirmed result',async t=>{
+  const {device,calls}=await phone(t,profileFrame,{onPress:()=>{throw Error('reply lost');}});
+  await assert.rejects(device.ensurePage(reachedOverview,profileRoute),{code:'ACTION_UNCERTAIN'});
+  assert.deepEqual(profileActions(calls),[['tap','@icon']]);
+  assert.equal(calls.at(-1).kind,'snapshot');
+});
+
+for(const platform of ['ios','android'])test(platform+' wait image requires the same bound public viewport before and after capture',async t=>{
+  const {recorder}=entryRecorder(t);
+  const source={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-below']}};
+  const {device,calls,replace}=await phone(t,source,{platform,serial:platform==='ios'?'phone':'tablet'});
+  for(const [reason,at,change] of [
+    ['same',6,{nodes:[{...panel,ref:'updated'}]}],
+    ['foreign',5,{appId:'another.app'}],['locked',6,{locked:true}],
+    ['switch',6,{appId:'another.app'}],['keyboard',6,{keyboard:{frame:source.viewport}}],
+    ['different scene',6,{nodes:[{...panel,identifier:'private'}]}],
+    ['loading',6,{busy:true}],['scope closed',6,{}],['truncated',6,{truncated:true}],
+    ['changed visibility',6,{visibility:{partial:false}}],['failed read',6,{}]
+  ]){
+    calls.length=0;
+    let image,offered,hidden=false,checks=0;
+    recorder.hidden=()=>hidden;
+    recorder.waitDecision=async(_,capture)=>{
+      offered=capture;
+      try{image=await capture();}catch{}
+    };
+    replace(n=>{
+      if(n!==at)return n>6?entryDone:source;
+      if(reason==='scope closed')hidden=true;
+      if(reason==='failed read')throw Error('diagnostic read unavailable');
+      return {...source,...change};
+    });
+    const result=await device.waitPage(tree=>{checks++;return entryGoal(tree);},{intervalMs:10,timeoutMs:10000});
+    assert.equal(result,entryDone,reason);
+    assert.equal(image?.toString(),reason==='same'?'pixels':undefined,reason);
+    assert.equal(checks,at===5?6:5,reason);
+    assert.deepEqual(profileActions(calls).map(([kind])=>kind),at===5?[]:['screenshot'],reason);
+    await assert.rejects(offered(),/WAIT_IMAGE_UNAVAILABLE/);
+  }
+});
+
+test('wait image declines late, hidden and short-budget captures without consuming extra frames',async t=>{
+  const {recorder}=entryRecorder(t);
+  const source={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['offscreen-nodes']}};
+  const {device,calls,replace}=await phone(t,source);
+  for(const mode of ['late','hidden','budget']){
+    let offered,refusal;
+    recorder.hidden=()=>mode==='hidden';
+    recorder.waitDecision=async(_,capture)=>{
+      offered=capture;
+      if(mode==='budget')try{await capture();}catch(error){refusal=error.message;}
+    };
+    replace(n=>n>4?entryDone:source);
+    assert.equal(await device.waitPage(entryGoal,{timeoutMs:mode==='budget'?1000:10000,intervalMs:10}),entryDone);
+    if(mode==='hidden')assert.equal(offered,undefined);
+    else await assert.rejects(offered(),/WAIT_IMAGE_UNAVAILABLE/);
+    if(mode==='budget')assert.equal(refusal,'WAIT_IMAGE_UNAVAILABLE');
+  }
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,15);
+  assert.deepEqual(profileActions(calls),[]);
 });

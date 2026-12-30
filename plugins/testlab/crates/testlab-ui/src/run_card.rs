@@ -263,6 +263,77 @@ struct Cached<T: 'static> {
 struct Recent<T: 'static>(std::cell::RefCell<std::collections::VecDeque<Cached<T>>>);
 impl<T: 'static> gpui_kit::Global for Recent<T> {}
 
+// Remember geometry for longer than we keep the actual views. The cache
+// carries no screenshots, text, account data, provider or live scroll handles.
+#[derive(Clone, Default)]
+pub(super) struct CardSize(Rc<Cell<Option<gpui_kit::Size<gpui_kit::Pixels>>>>);
+
+#[derive(Default)]
+struct CardSizes(std::collections::VecDeque<(u64, CardSize)>);
+impl gpui_kit::Global for CardSizes {}
+
+impl CardSizes {
+    fn for_key(&mut self, key: &str) -> CardSize {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        let id = hash.finish();
+        let size = self
+            .0
+            .iter()
+            .position(|(k, _)| *k == id)
+            .and_then(|index| self.0.remove(index))
+            .map(|(_, size)| size)
+            .unwrap_or_default();
+        self.0.push_front((id, size.clone()));
+        self.0.truncate(256);
+        size
+    }
+}
+
+impl CardSize {
+    pub(super) fn for_key(key: &str, cx: &mut App) -> Self {
+        cx.default_global::<CardSizes>().for_key(key)
+    }
+
+    pub(super) fn height(&self) -> Option<gpui_kit::Pixels> {
+        self.0.get().map(|size| size.height)
+    }
+
+    pub(super) fn width(&self) -> Option<gpui_kit::Pixels> {
+        self.0.get().map(|size| size.width)
+    }
+
+    pub(super) fn record(&self, measured: gpui_kit::Size<gpui_kit::Pixels>) {
+        if measured.width > px(0.) && measured.height > px(0.) {
+            self.0.set(Some(measured));
+        }
+    }
+
+    pub(super) fn slot(
+        &self,
+        id: &'static str,
+        ready: bool,
+        child: impl IntoElement,
+    ) -> AnyElement {
+        let size = self.clone();
+        div()
+            .w_full()
+            .min_w_0()
+            .when(ready, |slot| {
+                slot.on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first() {
+                        size.record(bounds.size);
+                    }
+                })
+            })
+            .id(id)
+            .test_support()
+            .child(child)
+            .into_any_element()
+    }
+}
+
 pub(super) fn recent<T: Render + 'static>(
     key: String,
     limit: usize,
@@ -279,31 +350,45 @@ pub(super) fn recent<T: Render + 'static>(
             .position(|r| r.key == key)
             .and_then(|i| rows.remove(i))
     };
-    let entry = cached.unwrap_or_else(|| {
-        let seen = Rc::new(Cell::new(Instant::now()));
-        let clock = seen.clone();
-        let view = cx.new(|cx| {
-            cx.spawn(async move |card, cx| {
-                let ttl = Duration::from_secs(120);
-                loop {
-                    cx.background_executor().timer(ttl).await;
-                    let Some(view) = card.upgrade() else { break };
-                    if clock.get().elapsed() >= ttl {
-                        cx.update(|cx| {
-                            cx.global::<Recent<T>>()
-                                .0
-                                .borrow_mut()
-                                .retain(|r| r.view != view)
-                        });
-                        break;
+    // Pin each mounted view for the lifetime of its row. A long visible
+    // group may exceed the offscreen LRU limit, including in a member pane.
+    let mounted = w.use_keyed_state(key.clone(), cx, |w, cx| {
+        cached.unwrap_or_else(|| {
+            let seen = Rc::new(Cell::new(Instant::now()));
+            let clock = seen.clone();
+            let view = cx.new(|cx| {
+                cx.spawn(async move |card, cx| {
+                    let ttl = Duration::from_secs(120);
+                    loop {
+                        cx.background_executor().timer(ttl).await;
+                        let Some(view) = card.upgrade() else { break };
+                        if clock.get().elapsed() >= ttl {
+                            cx.update(|cx| {
+                                cx.global::<Recent<T>>()
+                                    .0
+                                    .borrow_mut()
+                                    .retain(|r| r.view != view)
+                            });
+                            break;
+                        }
                     }
-                }
-            })
-            .detach();
-            create(w, cx)
-        });
-        Cached { key, seen, view }
+                })
+                .detach();
+                create(w, cx)
+            });
+            Cached {
+                key: key.clone(),
+                seen,
+                view,
+            }
+        })
     });
+    let current = mounted.read(cx);
+    let entry = Cached {
+        key,
+        seen: current.seen.clone(),
+        view: current.view.clone(),
+    };
     entry.seen.set(Instant::now());
     let result = entry.view.clone().into_any_element();
     let mut rows = cx.global::<Recent<T>>().0.borrow_mut();
@@ -336,9 +421,14 @@ pub(crate) fn conversation_card(
         card_key(&target, method, &id)
     );
     if explore {
-        return Some(explore_card::render_card(target, id, cache_key, w, cx));
+        return Some(explore_card::render_card(
+            target, id, cache_key, output, w, cx,
+        ));
     }
+    let size_key = cache_key.clone();
     Some(recent(cache_key, 24, w, cx, |w, cx| {
+        let size = CardSize::for_key(&size_key, cx);
+        let width = size.width().map(|w| w - px(2.));
         let history = payload(output)
             .and_then(|p| serde_json::from_value::<Vec<String>>(p["history"].clone()).ok())
             .unwrap_or_else(|| vec![id.clone()]);
@@ -346,7 +436,8 @@ pub(crate) fn conversation_card(
             history,
             disclosure: Default::default(),
             operations: Default::default(),
-            narrow: false,
+            narrow: width.is_some_and(|w| w <= px(480.)),
+            size,
             target,
             online: false,
             id,
@@ -354,7 +445,7 @@ pub(crate) fn conversation_card(
             report: None,
             pending: false,
             confirm_cancel: false,
-            compact: false,
+            compact: width.is_some_and(|w| w <= px(620.)),
             error: None,
             request: 0,
         };
@@ -380,6 +471,7 @@ pub(crate) fn conversation_card(
     }))
 }
 struct RunCard {
+    size: CardSize,
     history: Vec<String>,
     disclosure: operations::Disclosure,
     operations: operations::Operations,
@@ -1394,6 +1486,10 @@ impl Render for RunCard {
         }
         let owner = cx.entity().downgrade();
         let card = frame()
+            .when(r.is_none() && self.error.is_none(), |el| {
+                // Header, compact activity summary, one lane and footer.
+                el.min_h(self.size.height().unwrap_or(px(190.)))
+            })
             .when(!self.online && self.error.is_some(), |el| {
                 el.border_dashed().bg(gpui_kit::transparent_black())
             })
@@ -1428,7 +1524,11 @@ impl Render for RunCard {
                     .text_color(color(theme::FAINT)),
                 )
             }));
-        enter(card.into_any_element(), "tl-run-enter")
+        self.size.slot(
+            "tl-run-slot",
+            r.is_some(),
+            enter(card.into_any_element(), "tl-run-enter"),
+        )
     }
 }
 
@@ -1554,6 +1654,74 @@ fn build_complete(
 mod step_tests {
     use super::*;
     use StepState::*;
+
+    #[cfg(feature = "ui-test")]
+    #[gpui_kit::test]
+    fn mounted_rows_survive_a_smaller_offscreen_cache(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
+        struct Row;
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().h(px(24.))
+            }
+        }
+        struct Group(Rc<Cell<usize>>);
+        impl Render for Group {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex().children((0..4).map(|i| {
+                    recent(format!("row-{i}"), 2, w, cx, |_, _| {
+                        self.0.set(self.0.get() + 1);
+                        Row
+                    })
+                }))
+            }
+        }
+        let count = Rc::new(Cell::new(0));
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| Group(count.clone()))
+            })
+            .unwrap()
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.run_until_parked();
+        window.update(|w, cx| {
+            for _ in 0..4 {
+                view.update(cx, |_, cx| cx.notify());
+                w.render_frame(cx);
+            }
+            assert_eq!(count.get(), 4, "each mounted row should load exactly once");
+            assert_eq!(cx.global::<Recent<Row>>().0.borrow().len(), 2);
+        });
+    }
+
+    #[test]
+    fn measured_height_outlives_view_eviction_but_is_bounded_and_scoped() {
+        let mut sizes = CardSizes::default();
+        let key = "window-a/project-a/installation-a/receipt";
+        sizes
+            .for_key(key)
+            .0
+            .set(Some(gpui_kit::size(px(720.), px(453.))));
+        for other in [
+            "window-b/project-a/installation-a/receipt",
+            "window-a/project-b/installation-a/receipt",
+            "window-a/project-a/installation-b/receipt",
+            "window-a/project-a/installation-a/other",
+        ] {
+            assert_eq!(sizes.for_key(other).height(), None);
+        }
+        for i in 0..32 {
+            sizes.for_key(&i.to_string());
+        }
+        assert_eq!(sizes.for_key(key).height(), Some(px(453.)));
+        for i in 0..300 {
+            sizes.for_key(&i.to_string());
+        }
+        assert_eq!(sizes.0.len(), 256);
+        assert_eq!(sizes.for_key(key).height(), None);
+    }
 
     fn case(fields: Value) -> Case {
         let mut c = json!({"title":"flow","project":"ios","file":"spec","line":1,"attempts":[]});

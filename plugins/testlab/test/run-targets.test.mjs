@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync,existsSync,symlinkSync} from 'node:fs';
+import {cpSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync,existsSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -15,7 +15,7 @@ const {appCheck,probeInstallation,trackApp}=await loadDist('readiness');
 const {lockDevice}=await loadDist('device-lock');
 const {iosDriver,verifyIOSSnapshot}=await loadDist('ios-driver');
 const {history,readWorkspace}=await loadDist('workspace');
-const {catalog}=await loadDist('catalog');
+const {catalog,delivery}=await loadDist('catalog');
 const {version,deviceModule}=await loadDist('agent-device');
 const {Runs}=await loadDist('runs');
 const {clearTargetEnv,preflightTargets,targetReport,retryScope}=await loadDist('run-targets');
@@ -83,12 +83,173 @@ function fixture(t,turn) {
   const start=options=>service.start({requestId:randomUUID(),environment:'fixture',...options},undefined,'original',
     undefined,undefined,undefined,undefined,undefined,false,undefined,turn);
   const done=async({runId})=>{
-    await service.status({runId,waitFor:'completion',waitMs:6000});
+    // One quiet subscription window is not a terminal state. A real pair
+    // of Playwright workers can still be starting on a loaded test host.
+    for(let window=0;window<5;window++){
+      const status=await service.status({runId,waitFor:'completion',waitMs:6000});
+      if(!['queued','running','building'].includes(status.state))break;
+    }
     return service.report(runId);
   };
   const payload=({runId})=>JSON.parse(readFileSync(join(project,runId),'utf8'));
   return {service,project,start,done,payload,device,snapshots};
 }
+
+test('a real Playwright entry wait sends its own live frame and continues the original assertion once', {timeout:45000},async t=>{
+  const {service,project,start,device,done}=fixture(t);
+  device('android',androidDevice);
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  cpSync(new URL('templates/project/kit/',plugin),join(project,'kit'),{recursive:true});
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'}],workers:1}");
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
+  writeFileSync(join(project,'entry.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    import {writeFileSync} from 'node:fs';
+    test('verify destination',async({lab})=>{
+      let clicks=0,seq=0;
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}},
+        interactions:{press:async({ref})=>{if(ref!=='@r'+seq)throw Error('stale');clicks++;}},
+        capture:{
+          snapshot:async()=>({appId:'org.example.android',nodes:[{index:0,ref:'r'+(++seq),enabled:true,
+            identifier:clicks?'goal':'source',type:'Button',label:'section',rect:{x:10,y:80,width:80,height:20}}]}),
+          screenshot:async({path})=>writeFileSync(path,Buffer.from('${png}','base64'))
+        }
+      })};
+      const d=await openDevice({sdk,platform:'android',app:'org.example.android'});
+      try{
+        await lab.step('find section',async()=>{
+          const tree=await d.waitPage(t=>t.nodes[0].identifier==='goal',{
+            intent:'entry',intervalMs:10,timeoutMs:12000,
+            assist:{label:'source',rule:'check section',observed:'ambiguous source',options:['other','section']},
+            entry:(t,hint)=>hint==='section'&&t.nodes[0].identifier==='source'?{tap:'source'}:'unknown'
+          });
+          await lab.check({label:'original',expected:true,actual:clicks===1&&tree.nodes[0].identifier==='goal'});
+        });
+      }finally{await d.close();}
+    });
+  `);
+  const receipt=start({projects:['android'],appId:appIds.android,androidDevice,assistance:true});
+  const {runId}=receipt;
+  const {value}=await service.interactiveStatus({runId,waitFor:'completion',waitMs:12000},'original');
+  assert.ok(value.assistance,JSON.stringify(service.report(runId)).slice(-2000));
+  const {request}=value.assistance;
+  assert.equal(receipt.execution.entryAdvice,'declared-only');
+  assert.equal(receipt.execution.entryKit,'template');
+  assert.deepEqual(service.assistanceFrame(runId,request,'original',true),{type:'image',mimeType:'image/png',data:png});
+  service.assistanceFrame(runId,request,'original',true);
+  service.replyAssistance({runId,request,option:1},'original');
+  assert.equal(service.assistanceFrame(runId,request,'original'),undefined);
+  const report=await done(receipt);
+  assert.equal(report.run.state,'passed',JSON.stringify(report.errors));
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.checks[0].label,'original');
+  assert.deepEqual(attempt.observations.filter(o=>o.kind==='pageDecision').map(o=>o.reason),['assist']);
+  assert.equal(service.assistanceReceipt(runId,request,'original').assistanceReceipt.state,'verified');
+  const {executionReview}=await loadDist('workflow');
+  const receipts=service.db.prepare("SELECT at,body FROM events WHERE run=? AND json_extract(body,'$.kind')='assist.receipt' ORDER BY seq").all(runId);
+  const {assistance}=executionReview(report,{assistance:true},receipts);
+  assert.deepEqual([assistance.framesOffered,assistance.requests,assistance.delivered,assistance.verified],[1,1,1,1]);
+  assert.equal(assistance.outcomes[0].state,'verified');
+  assert.ok(!JSON.stringify(assistance).includes(request));
+});
+
+test('a real worker reports a stalled page early and retains the original failed condition', {timeout:30000},async t=>{
+  const {service,project,start,device,done}=fixture(t);
+  device('android',androidDevice);
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  cpSync(new URL('templates/project/kit/',plugin),join(project,'kit'),{recursive:true});
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'}],workers:1}");
+  writeFileSync(join(project,'state.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    test('loading',async({lab})=>{
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}},
+        capture:{snapshot:async()=>({appId:'org.example.android',nodes:[{index:0,identifier:'private-panel',type:'Group'}]})}
+      })};
+      const d=await openDevice({sdk,androidState:{androidNetwork:async()=>'connected'},platform:'android',
+        app:'org.example.android',screenshots:false});
+      try{
+        await lab.step('private-step',()=>lab.sensitive(()=>d.waitPage(t=>t.nodes[0].identifier==='goal',{
+          diagnose:()=> 'placeholder',publishSensitiveSignal:true,intervalMs:40,timeoutMs:7000
+        })));
+      }finally{await d.close();}
+    });
+  `);
+  const receipt=start({projects:['android'],appId:appIds.android,androidDevice,assistance:true});
+  const {value}=await service.interactiveStatus({runId:receipt.runId,afterSeq:0,waitFor:'completion',waitMs:12000},'original');
+  assert.equal(value.waitReview?.page,'placeholder');
+  assert.equal(value.state,'running');
+  assert.doesNotMatch(JSON.stringify(value.waitReview),/private-|artifactId/);
+  const report=await done(receipt);
+  assert.equal(report.run.state,'failed');
+  const {executionReview}=await loadDist('workflow');
+  const result=executionReview(report,{assistance:true});
+  assert.equal(result.items[0].diagnostic.page,'placeholder');
+  assert.doesNotMatch(JSON.stringify(result),/private-/);
+  assert.equal(result.assistance.requests,0);
+});
+
+for(const large of process.platform==='darwin'?[false,true]:[false])
+test('a real Playwright stalled viewport offers one live review without a model action or a new deadline'+(large?' (oversized image)':''),{timeout:30000},async t=>{
+  const {service,project,start,device,done}=fixture(t);
+  device('android',androidDevice);
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  cpSync(new URL('templates/project/kit/',plugin),join(project,'kit'),{recursive:true});
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'}],workers:1}");
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
+  writeFileSync(join(project,'viewport.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    import {writeFileSync} from 'node:fs';
+    test('observed viewport',async({lab})=>{
+      let reads=0,scrolls=0,second=false;
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}},
+        interactions:{scroll:async()=>{scrolls++}},
+        capture:{
+          snapshot:async()=>({appId:'org.example.android',viewport:{width:360,height:640},
+            visibility:{partial:true,reasons:['offscreen-nodes','scroll-hidden-below']},
+            nodes:[{index:0,identifier:(second?scrolls===1:++reads>24)?'goal':'panel',type:'Group'}]}),
+          screenshot:async({path})=>writeFileSync(path,Buffer.concat([Buffer.from('${png}','base64'),Buffer.alloc(${large?2097152:0})]))
+        }
+      })};
+      const d=await openDevice({sdk,platform:'android',app:'org.example.android',screenshots:'all'});
+      try{
+        await lab.step('waiting for visible goal',async()=>{
+          const tree=await d.waitPage(t=>t.nodes[0].identifier==='goal',{intervalMs:60,timeoutMs:16000});
+          await lab.check({label:'original',expected:'goal',actual:tree.nodes[0].identifier});
+        });
+        await lab.step('bounded viewport',async()=>{
+          second=true;
+          const tree=await d.waitPage(t=>t.nodes[0].identifier==='goal',{intervalMs:40,timeoutMs:4000,
+            viewport:{direction:'down',when:t=>t.nodes[0].identifier==='panel'}});
+          await lab.check({label:'after scroll',expected:'goal',actual:tree.nodes[0].identifier});
+        });
+      }finally{await d.close();}
+    });
+  `);
+  const receipt=start({projects:['android'],appId:appIds.android,androidDevice,assistance:true});
+  const {runId}=receipt;
+  const {value}=await service.interactiveStatus({runId,afterSeq:0,waitFor:'completion',waitMs:12000},'original');
+  assert.ok(value.waitReview,JSON.stringify(value).slice(-800));
+  assert.equal(value.waitReview.frames,4);
+  assert.equal(value.assistance,undefined);
+  const frame=service.artifact(runId,value.waitReview.artifactId);
+  if(large){
+    assert.equal(frame.contentType,'image/jpeg');
+    assert.ok(Buffer.from(frame.body,'base64').length<=2097152);
+  }else assert.equal(frame.body,png);
+  const report=await done(receipt);
+  assert.equal(report.run.state,'passed',JSON.stringify(report.errors));
+  assert.equal(report.cases[0].attempts[0].checks[0].label,'original');
+  assert.equal(report.cases[0].attempts[0].observations.find(o=>o.kind==='pageDecision').frameStatus,'attached');
+  assert.deepEqual(report.cases[0].attempts[0].observations.filter(o=>o.kind==='pageScroll'),[
+    {kind:'pageScroll',label:'等待期间滚动核验',frames:5,direction:'down',receipt:'received',outcome:'reached'}
+  ]);
+});
 
 test('report cases use the verified hardware for each platform, never runner-supplied serials or device types',async t=>{
   const {project,device,start,done}=fixture(t);
@@ -162,7 +323,8 @@ test('dual run binds both registered devices and app versions; retry retains tar
   assert.doesNotMatch(JSON.stringify(run.targets),/Private owner/);
   assert.equal(run.targets.ios.build,'42');
   assert.equal(run.targets.android.build,'43');
-  assert.equal(run.targets.android.requestedRevision,'release-test');
+  assert.equal(run.targets.android.configuredRevision,'release-test');
+  assert.equal(run.targets.android.requestedRevision,undefined);
   assert.equal(run.targets.android.revisionVerified,false);
   assert.equal(run.targets.ios.revisionVerified,false);
   assert.deepEqual(snapshots,[[iosDevice,appIds.ios,'/mock/driver.xctestrun']]);
@@ -180,7 +342,8 @@ test('dual run binds both registered devices and app versions; retry retains tar
   const second=await done(retry);
   assert.equal(second.run.state,'passed');
   assert.equal(second.run.purpose,'debug');
-  assert.equal(second.run.targets.android.requestedRevision,'release-test');
+  assert.equal(second.run.targets.android.configuredRevision,'release-test');
+  assert.equal(second.run.targets.android.requestedRevision,undefined);
   assert.deepEqual(second.run.requiredChecksByProject,options.requiredChecksByProject);
   assert.deepEqual(payload(retry),{...payload(first),socket:false});
   assert.equal(service.list('regression').length,0);
@@ -275,6 +438,38 @@ test('same-turn filters require a distinct whole tag to rule out an overlapping 
     assert.equal(service.waiting.size,2);
     for(const {runId} of [a,b])assert.equal(service.cancel(runId).state,'cancelled');
   }finally{release();}
+});
+
+test('daily series requires a bounded plan on a host turn and an ordinary formal catalog write',t=>{
+  const {service,project,start,device}=fixture(t,randomUUID());
+  device('android',androidDevice);
+  service.capacity=0;
+  const projects=['android'],writeScope={projects,accountTag:'0123456789abcdef'};
+  const flow={id:'sample',title:'Sample',projects,grep:'@sample$',requiredChecks:['added','removed']};
+  writeFileSync(join(project,'sample.spec.ts'),"test('Sample @sample',async()=>{});test('Special @special',async()=>{});");
+  writeFileSync(join(project,'testlab.flows.json'),JSON.stringify([
+    flow,{...flow,id:'special',title:'Special',grep:'@special$',special:true}
+  ]));
+  const [{catalogKey}]=catalog(service).catalog;
+  const [special]=catalog(service,{special:true}).catalog;
+  const request={projects,androidDevice,appId:appIds.android,purpose:'regression',catalogKey,writeScope,dailySeries:{limit:2}};
+  for(const dailySeries of [null,{},[],{limit:1},{limit:101},{limit:2.5},{limit:'2'},{limit:2,round:1},
+    {limit:2,previousRunId:'forged'},{limit:2,previousRunId:randomUUID()}])
+    assert.throws(()=>start({...request,dailySeries}),/WRITE_SERIES/);
+  for(const options of [{purpose:'debug'},{catalogKey:undefined},{catalogKey:special.catalogKey},
+    {unattended:true},{writeScope:undefined},{writeScope:{...writeScope,disposition:'keep-current'}}])
+    assert.throws(()=>start({...request,...options}),/WRITE_SERIES/);
+  // A turn supplied as an argument cannot stand in for host metadata.
+  assert.throws(()=>service.start({...request,requestId:randomUUID(),environment:'fixture',sourceTurn:randomUUID()},
+    undefined,'original'),/WRITE_SERIES/);
+  assert.equal(service.db.prepare('SELECT count(*) n FROM runs').get().n,0);
+  const first=start(request);
+  assert.equal(first.state,'queued');
+  assert.throws(()=>start({...request,dailySeries:{limit:2,previousRunId:first.runId}}),/WRITE_SERIES|WRITE_TURN_REPLAY/);
+  assert.equal(service.waiting.size,1);
+  service.cancel(first.runId);
+  assert.throws(()=>start({...request,dailySeries:{limit:2,previousRunId:first.runId}}),/WRITE_SERIES|WRITE_TURN_REPLAY/);
+  assert.equal(service.waiting.size,0);
 });
 
 test('only a queued cancellation frees a same-turn write, never a worker claiming release',async t=>{
@@ -466,11 +661,13 @@ test('driver selection requires matching SDK, signed app, device profile and int
   assert.equal((await select(iosDevice)).state,'unverified');
 });
 
-test('iOS probe reuses its isolated host and matching driver, cleans up sessions and redacts SDK errors',async()=>{
+test('iOS probe hands its session to the worker, leaves teardown to the owner and redacts SDK errors',async()=>{
   let closed=0,fail=false,foreground=appIds.ios;
   const observed=[];
   const runtime={host:{env:{}},stateDir:'/fixture'};
-  const sdk={createAgentDeviceClient({stateDir},{host}){
+  let opened;
+  const sdk={createAgentDeviceClient({stateDir,session},{host}){
+    opened=session;
     assert.equal(stateDir,runtime.stateDir);
     assert.equal(host,runtime.host);
     return {
@@ -484,7 +681,8 @@ test('iOS probe reuses its isolated host and matching driver, cleans up sessions
     };
   }};
   const verify=()=>verifyIOSSnapshot(sdk,runtime,iosDevice,appIds.ios,'/fixture/driver',new AbortController().signal);
-  assert.equal(await verify(),undefined);
+  assert.equal(await verify(),opened);
+  assert.match(opened,/^testlab-[0-9a-f-]{36}$/);
   assert.equal(observed[0].relaunch,false);
   assert.equal(observed[0].udid,iosDevice);
   assert.equal(observed[0].app,appIds.ios);
@@ -494,7 +692,22 @@ test('iOS probe reuses its isolated host and matching driver, cleans up sessions
   fail=false;
   foreground='other.app';
   await assert.rejects(verify(),/IOS_SNAPSHOT_FAILED/);
-  assert.equal(closed,3);
+  assert.equal(closed,0);
+});
+
+test('iOS snapshot distinguishes runner startup, app opening and empty page without exporting logs',async()=>{
+  const probe=(open,snapshot)=>verifyIOSSnapshot({createAgentDeviceClient:()=>({
+    apps:{open},capture:{snapshot}
+  })},{stateDir:'/fixture',host:'test'},iosDevice,appIds.ios,undefined,new AbortController().signal);
+  const early=Object.assign(Error('Runner did not accept connection (xcodebuild exited early) PRIVATE'),{
+    details:{reason:'IOS_RUNNER_CONNECT_TIMEOUT',xcodebuild:{exitCode:65,stderr:'PRIVATE'},logPath:'PRIVATE'}
+  });
+  const reject=err=>async()=>{throw err;};
+  await assert.rejects(probe(reject(early)),e=>/xcodebuild.*连接前退出.*65/.test(e.message)&&!e.message.includes('PRIVATE'));
+  await assert.rejects(probe(reject({details:{reason:'IOS_RUNNER_OWNED_BY_OTHER_DAEMON'}})),/占用/);
+  await assert.rejects(probe(reject(Error('PRIVATE'))),/未能打开目标应用/);
+  await assert.rejects(probe(async()=>({}),async()=>({nodes:[]})),/打开应用后未读取/);
+  await assert.rejects(probe(async()=>({}),async()=>({appBundleId:'other',nodes:[{}]})),/前台应用与目标不一致/);
 });
 
 test('identical iOS probe failures are not retried until a fresh explicit readiness check',async t=>{
@@ -744,6 +957,12 @@ test('only a host gesture reuses catalog devices through the normal tool protoco
   await rpc('initialize',{});
   const tools=(await rpc('tools/list',{})).tools;
   const startTool=tools.find(t=>t.name==='run_start');
+  const snapshot=tools.find(t=>t.name==='workspace_snapshot');
+  assert.equal(snapshot.annotations.readOnlyHint,true);
+  assert.deepEqual(snapshot.inputSchema.properties.section.enum,['open','overview','devices','deviceStatus','cases','special']);
+  assert.ok(!('watch' in snapshot.inputSchema.properties));
+  assert.ok(!('platform' in snapshot.inputSchema.properties));
+  assert.match(snapshot.description,/device_list.*app_check/);
   assert.equal(startTool.inputSchema.properties.writeScope.properties.recoverRunId.type,'string');
   assert.match(startTool.description,/recoverTestData/);
   const run=async(args,meta)=>{
@@ -756,7 +975,21 @@ test('only a host gesture reuses catalog devices through the normal tool protoco
   const debug=await run({appId:appIds.android,androidDevice},chat);
   assert.equal((await done(debug)).run.purpose,'debug');
   const list={name:'workspace_snapshot',arguments:{section:'launchOptions',catalogKey}};
-  assert.equal((await rpc('tools/call',{...list,_meta:chat})).isError,true);
+  // Old cached schemas exposed the dialog options, including its platform filter.
+  for(const args of [{section:'launchOptions',platform:'android'},{...list.arguments,platform:'android',watch:true}]) {
+    const denied=await rpc('tools/call',{name:list.name,arguments:args,_meta:chat});
+    assert.equal(denied.isError,true);
+    assert.match(denied.content[0].text,/launchOptions.*section=overview.*device_list.*app_check/);
+    for(const secret of [catalogKey,androidDevice,appIds.android])assert.ok(!JSON.stringify(denied).includes(secret));
+  }
+  const overview=await rpc('tools/call',{name:list.name,arguments:{section:'overview'},_meta:chat});
+  assert.equal(JSON.parse(overview.content[0].text).catalog[0].catalogKey,catalogKey);
+  const notebook=await rpc('tools/call',{name:list.name,arguments:{section:'experience'},_meta:chat});
+  assert.equal(notebook.isError,true);
+  assert.match(notebook.content[0].text,/project_inspect.*lessons/);
+  const desktop={...list.arguments,platform:'all',refresh:false,watch:false};
+  const picker=await rpc('tools/call',{name:list.name,arguments:desktop,_meta:{'dolina/managedRead':true}});
+  assert.equal(JSON.parse(picker.content[0].text).split,true);
   const launch=await rpc('tools/call',{...list,_meta:{'dolina/managedRead':true}});
   assert.equal(launch.isError,undefined,launch.content[0].text);
   const {targets}=JSON.parse(launch.content[0].text);
@@ -1325,7 +1558,8 @@ test('cancelling parallel debug stops both children and releases both leases',as
   lockDevice(service,'ios',iosDevice)();
 });
 
-test('formal shared runner reports the failed attempt before teardown without releasing devices',async t=>{
+for(const single of [false,true])
+test('formal shared runner reports the failed attempt before teardown without releasing devices, single assisted='+single,async t=>{
   const {service,project,start,done,device}=fixture(t);
   device('ios',iosDevice);
   device('android',androidDevice);
@@ -1344,7 +1578,14 @@ test('formal shared runner reports the failed attempt before teardown without re
       }
     },10);
   `);
-  const run=start({purpose:'regression',projects:['ios','android'],appIds,iosDevice,androidDevice,independentDevices:true});
+  const requestId=randomUUID();
+  const input={purpose:'regression',projects:['android'],appId:appIds.android,androidDevice,assistance:true,requestId};
+  const run=single?start(input):start({purpose:'regression',projects:['ios','android'],appIds,iosDevice,androidDevice,independentDevices:true});
+  if(single){
+    assert.equal(run.execution.mode,'conversation');
+    assert.equal(start(input).deduplicated,true);
+    assert.throws(()=>service.start({...input,environment:'fixture'},undefined,'foreign'),/REQUEST_CONFLICT/);
+  }
   const {runId}=run;
   const wait=run.nextForResult.arguments;
   try{
@@ -1489,7 +1730,7 @@ test('formal shared Playwright hooks run once while an independent check is stil
 });
 
 test('pinned identity preflight binds only the original conversation and target, without serializing the account',async t=>{
-  const {cpSync,unlinkSync}=await import('node:fs');
+  const {linkLocalKit}=await import('./local-kit-fixture.mjs');
   const {serveClient}=await loadDist('protocol');
   const {once}=await import('node:events');
   const {duplexPair}=await import('node:stream');
@@ -1517,9 +1758,9 @@ test('pinned identity preflight binds only the original conversation and target,
   // Real Playwright + real kit, synthetic account, no phone.
   const modules=join(project,'node_modules');
   rmSync(modules,{recursive:true,force:true});
-  symlinkSync(realpathSync('node_modules'),modules,'junction');
   for(const file of ['kit','package.json'])
     cpSync(new URL('templates/project/'+file,plugin),join(project,file),{recursive:true});
+  linkLocalKit(project);
   writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'}]}");
   const account='example-user-'+randomUUID();
   const tag=createHash('sha256').update('testlab-account\0'+account).digest('hex').slice(0,16);
@@ -1552,7 +1793,7 @@ test('pinned identity preflight binds only the original conversation and target,
   assert.match(await call('run_start',request,'peer',true),/IDENTITY_UNAVAILABLE/);
   // Exercise the real guard with a deterministic worker. Only the service
   // resolves the preflight reference. No tag is delivered to the new worker.
-  unlinkSync(modules);
+  rmSync(modules,{recursive:true,force:true});
   const cli=join(modules,'@playwright/test');
   mkdirSync(cli,{recursive:true});
   writeFileSync(join(cli,'cli.js'),`
@@ -1658,7 +1899,7 @@ test('unattended round trip rejects an emulator before reserving a round', async
   assert.equal(service.db.prepare("SELECT 1 FROM runtime_options WHERE name GLOB 'tripPreflight:*'").get(),undefined);
 });
 
-async function tripFixture(t,managed=false){
+async function tripFixture(t,managed=false,inspectOpened=false){
   const {cpSync,appendFileSync}=await import('node:fs');
   const {service,device,project,start,done}=fixture(t);
   device('android',androidDevice);
@@ -1694,21 +1935,33 @@ async function tripFixture(t,managed=false){
       const file=process.env.TRIP_FIXTURE;
       const collection=JSON.parse(readFileSync(file,'utf8'));
       const device=await openDevice({sdk,platform:'android',app:'org.example.android',screenshots:false});
+      const trace=(step)=>${inspectOpened}&&appendFileSync(process.env.TRIP_LOG+'.trace',step+'\\n');
       const groups=collection.items.map((ids,i)=>{
         const id='group-'+i;
         return {id,checks:['add','open','remove'].map(a=>id+' '+a),
           read:async()=>({group:id,ids,empty:!ids.length,complete:true,fresh:true}),
           candidates:async()=>({group:id,complete:true,rows:['private-new','private-alternate'].map(id=>({id,eligible:true}))}),
-          locate:async(_,x)=>({id:x,actionable:true,selected:ids.includes(x)}),
+          locate:async(action,x)=>{
+            if(action==='remove')trace('reopen');
+            return {id:x,actionable:true,selected:ids.includes(x)};
+          },
+          ...(${inspectOpened}&&{locateOpened:async x=>{
+            trace('inspect');
+            return {id:x,group:id,fresh:true,actionable:true,selected:ids.includes(x)};
+          }}),
           act:async(a,x)=>{
             await device.tap('target');
             appendFileSync(process.env.TRIP_LOG,[a,id,x].join(' ')+'\\n');
             if(a==='add')ids.push(x);else ids.splice(ids.indexOf(x),1);
             writeFileSync(file,JSON.stringify(collection));
           },
-          owns:async()=>true,openFromList:async x=>({id:collection.wrong&&i===1?'other':x,group:id,fromList:true})};
+          owns:async()=>{trace('owner');return true;},
+          openFromList:async x=>{
+            trace('open');
+            return {id:collection.wrong&&i===1?'other':x,group:id,fromList:true};
+          }};
       });
-      try{await lab.roundTrip({label:'collection',account:async()=>collection.account,device,groups});}
+      try{await lab.roundTrip({label:'collection',account:async()=>{trace('identity');return collection.account;},device,groups});}
       finally{await device.close();}
     });
   `);
@@ -1726,8 +1979,72 @@ async function tripFixture(t,managed=false){
     return {scope:{projects,androidDevice,appId:appIds.android,catalogKey,writeScope:{projects,accountTag}},
       verify:()=>assert.equal(readFileSync(state,'utf8'),original)};
   };
-  return {service,project,start,done,activate,writes:()=>readFileSync(log,'utf8').trim().split('\n').filter(Boolean)};
+  return {service,project,start,done,activate,trace:()=>readFileSync(log+'.trace','utf8').trim().split('\n'),writes:()=>readFileSync(log,'utf8').trim().split('\n').filter(Boolean)};
 }
+
+test('managed Playwright trip opens each detail once and shares only the initial adjacent identity check',async t=>{
+  const {start,done,activate,writes,trace}=await tripFixture(t,true,true);
+  const {scope,verify}=activate();
+  const report=await done(start({...scope,unattended:true}));
+  assert.equal(report.run.state,'passed',JSON.stringify(report.errors));
+  assert.equal(report.acceptance.roundTrip.eligible,true);
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.deepEqual(report.acceptance.roundTrip.groups.map(g=>g.verified),[3,3,3,3]);
+  assert.deepEqual(trace(),['identity',...Array.from({length:4},()=>[
+    'identity','identity','owner','open','inspect'
+  ]).flat(),'identity','identity']);
+  assert.equal(writes().length,8);
+  verify();
+});
+
+test('missing Android process proof stops managed unattended runs before writes without blocking ordinary runs',async t=>{
+  const {start,done,activate,writes}=await tripFixture(t,true);
+  const {scope,verify}=activate();
+  const previous=process.env.TESTLAB_QA_NO_STAT;
+  t.after(()=>{if(previous===undefined)delete process.env.TESTLAB_QA_NO_STAT;else process.env.TESTLAB_QA_NO_STAT=previous;});
+  process.env.TESTLAB_QA_NO_STAT='1';
+  const report=await done(start({...scope,unattended:true}));
+  assert.equal(report.run.state,'failed');
+  assert.match(report.cases[0].attempts[0].error,/DEVICE_PROCESS_UNKNOWN/);
+  assert.deepEqual(writes(),[]);
+  assert.equal(report.acceptance.roundTrip.device.processState,'unknown');
+  assert.equal(report.acceptance.roundTrip.device.restarts,0);
+  verify();
+  const normal=await done(start({...scope,unattended:false}));
+  assert.equal(normal.run.state,'passed',JSON.stringify(normal.errors));
+  assert.equal(writes().length,8);
+  verify();
+});
+
+test('an unattended deadline leaves a cause in the original report and does not look like manual cancellation',async t=>{
+  const {start,done,activate}=await tripFixture(t);
+  const {scope}=activate();
+  const timer=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>timer(fn,ms===420000?5:ms,...args));
+  const report=await done(start({...scope,unattended:true}));
+  assert.equal(report.run.state,'cancelled');
+  assert.match(report.errors.join(),/ROUNDTRIP_DEADLINE.*无新业务或恢复记录/);
+});
+
+// Advance only the service clock. Real Playwright, guard IPC and the kit
+// run normally against a simulated device. No wall-time or grant TTL changes.
+for(const stall of [false,true])test('unattended progress '+(stall?'drains after a stalled receipt':'continues past the old total limit'),
+  {timeout:30000},async t=>{
+  const {start,done,activate,writes}=await tripFixture(t,true);
+  const {scope,verify}=activate();
+  const elapsed=()=>stall?(writes().length?310000:0):writes().length*130000;
+  t.mock.method(performance,'now',elapsed);
+  const report=await done(start({...scope,unattended:true}));
+  const trip=report.acceptance.roundTrip;
+  assert.equal(report.run.state,stall?'failed':'passed',JSON.stringify(report.errors));
+  assert.equal(trip.recovered,true);
+  assert.equal(trip.eligible,!stall);
+  assert.deepEqual(trip.groups.map(g=>g.verified),stall?[3,0,0,0]:[3,3,3,3]);
+  assert.equal(writes().length,stall?2:8);
+  if(stall)assert.match(report.cases[0].attempts[0].error,/ROUNDTRIP_BUDGET/);
+  else assert.ok(elapsed()>1000000);
+  verify();
+});
 
 // Real Playwright, template kit, service and guard. The injected SDK has no
 // process witness and therefore cannot qualify as an autonomous phone run.
@@ -1786,6 +2103,28 @@ test('a valid blocked preflight persists without an invented run, stray requests
   assert.equal(service.db.prepare('SELECT count(*) n FROM runs').get().n,0);
   assert.deepEqual(writes(),[]);
   verify();
+});
+
+test('saved branch is context only for a catalog regression of the explicitly installed build',async t=>{
+  const {service,start,done,activate,writes}=await tripFixture(t,true);
+  service.db.prepare('INSERT INTO platform_targets VALUES(?,?,?,?)').run('android','local','feature-a','refs/heads/feature-a');
+  const {scope,verify}=activate();
+  const {runId}=start({...scope,unattended:true});
+  const report=await done({runId});
+  assert.deepEqual(report.acceptance.roundTrip.groups.map(g=>g.verified),[3,3,3,3]);
+  assert.equal(report.acceptance.roundTrip.recovered,true);
+  assert.equal(writes().length,8);
+  verify();
+  assert.equal(report.run.state,'passed',JSON.stringify([report.errors,report.acceptance.unverifiedRevisions]));
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.equal(report.acceptance.roundTrip.eligible,true);
+  assert.equal(report.run.targets.android.revisionVerified,false);
+  assert.equal(report.run.targets.android.requestedRevision,undefined);
+  assert.equal(report.run.targets.android.configuredRevision,'feature-a');
+  assert.equal(report.acceptance.unverifiedRevisions,undefined);
+  const proof=delivery(service,{runId,catalogKey:scope.catalogKey});
+  assert.equal(proof.checks,12);
+  assert.deepEqual(proof.unverified,['android']);
 });
 
 // Five independent real workers and persistent service receipts. All devices,
@@ -1913,4 +2252,104 @@ for(const stop of ['failed','cancelled','blocked'])test('third round '+stop+' pr
     assert.equal(service.db.prepare('SELECT count(*) n FROM runs').get().n,3);
     assert.equal(writes().length,stop==='failed'?24:16);
   }
+});
+
+test('explicit keep-current commits independent receipts on both devices without marking either as restored',async t=>{
+  const {device,start,done,service,project}=fixture(t);
+  const {testAccountTag}=await import(new URL('templates/project/kit/device.mjs',plugin));
+  const {readRecoveryProof}=await loadDist('write-guard');
+  const projects=['android','ios'];
+  const accountTags=Object.fromEntries(projects.map(p=>[p,testAccountTag('owner-'+p)]));
+  device('android',androidDevice);
+  device('ios',iosDevice,'simulator');
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'},{name:'ios'}]}");
+  writeFileSync(join(project,'keep.spec.ts'),`
+    import {test,openDevice} from '@dolina/testlab';
+    const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+      apps:{open:async()=>{}},sessions:{close:async()=>{}}
+    })};
+    test('keep',async({lab},info)=>{
+      const platform=info.project.name;
+      const app=process.env['TESTLAB_'+platform.toUpperCase()+'_APP_ID'];
+      const device=await openDevice({sdk,platform,app,screenshots:false});
+      try{
+        let value=0;
+        await lab.withTestData({device,label:'retain',account:async()=>'owner-'+platform,
+          disposition:'keep-current',capture:async()=>value,verifyCurrent:async before=>value===before+1},
+          async()=>{value++;await lab.check({label:'saved',actual:value,expected:1})});
+      }finally{await device.close()}
+    });
+  `);
+  const writeScope={projects,accountTags,disposition:'keep-current'};
+  const request={requestId:'keep',projects,appIds,iosDevice,androidDevice,requiredChecks:['saved'],writeScope};
+  for(const extra of [{dataTags:accountTags},{accountPool:['a','b']},{accountTags:{...accountTags,ios:accountTags.android}},
+    {disposition:'dispose'},{recoverRunId:randomUUID()},{projects:['ios']}])
+    assert.throws(()=>start({...request,writeScope:{...writeScope,...extra}}),/WRITE_(KEEP_SCOPE|SCOPE_INVALID)/);
+  assert.throws(()=>start({...request,unattended:true}),/WRITE_KEEP_SCOPE/);
+  const receipt=start(request);
+  assert.equal(start(request).runId,receipt.runId);
+  assert.throws(()=>start({...request,writeScope:{projects,accountTags}}),/REQUEST_CONFLICT/);
+  const report=await done(receipt);
+  assert.equal(report.run.state,'passed',JSON.stringify(report.errors));
+  assert.equal(report.acceptance.fullRegression,true);
+  assert.deepEqual(report.acceptance.unresolved,[]);
+  assert.deepEqual({...report.acceptance.retention,projects:report.acceptance.retention.projects.sort()},
+    {confirmed:true,restored:false,projects});
+  for(const platform of projects) {
+    const proof=readRecoveryProof(service,receipt.runId,{platform,accountTag:accountTags[platform]},'original');
+    assert.equal(proof.state,'kept');
+    assert.equal(proof.restored,false);
+  }
+});
+
+test('only the original conversation can resolve a pending ordinary run with a fresh read-only keep check',async t=>{
+  const {device,start,done,service,project}=fixture(t);
+  const {testAccountTag}=await import(new URL('templates/project/kit/device.mjs',plugin));
+  const {readRecoveryProof}=await loadDist('write-guard');
+  device('ios',iosDevice,'simulator');
+  const platform='ios',accountTag=testAccountTag('owner'),projects=[platform];
+  const target={projects,appId:appIds.ios,iosDevice,purpose:'debug'};
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'ios'}]}");
+  writeFileSync(join(project,'keep.spec.ts'),`
+    import {test,openDevice} from '@dolina/testlab';
+    const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+      apps:{open:async()=>{}},sessions:{close:async()=>{}}
+    })};
+    for(const kind of ['initial','unknown','confirmed'])test(kind,async({lab})=>{
+      const device=await openDevice({sdk,platform:'ios',app:process.env.TESTLAB_IOS_APP_ID,screenshots:false});
+      const common={device,label:'items',account:async()=>'owner'};
+      try{
+        if(kind==='initial')await lab.withTestData({...common,capture:async()=>0,
+          restore:async()=>{throw Error('must never restore unknown result')},verify:async()=>undefined},async()=>{});
+        else await lab.verifyTestData({...common,disposition:'keep-current',verifyCurrent:async()=>kind==='confirmed'});
+      }finally{await device.close()}
+    });
+  `);
+  const scope={projects,accountTag};
+  const first=await done(start({...target,select:{grep:'initial'},writeScope:scope}));
+  const original=first.run.runId;
+  assert.equal(first.run.state,'failed');
+  const proof=()=>readRecoveryProof(service,original,{platform,accountTag},'original');
+  assert.equal(proof().state,'pending');
+  const writeScope={...scope,verifyRunId:original,disposition:'keep-current'};
+  const request={...target,writeScope,select:{grep:'confirmed'}};
+  assert.throws(()=>service.start({...request,requestId:randomUUID(),environment:'fixture'},undefined,'another'),
+    /WRITE_KEEP_SCOPE|WRITE_RECOVERY_MISMATCH/);
+  const uncertain=await done(start({...request,select:{grep:'unknown'}}));
+  assert.equal(uncertain.acceptance.retention.confirmed,false);
+  assert.equal(proof().state,'pending');
+  assert.throws(()=>service.retry({requestId:randomUUID(),runId:uncertain.run.runId}),/WRITE_SCOPE_INVALID/);
+  const verified=await done(start(request));
+  assert.equal(verified.run.state,'passed',JSON.stringify(verified.errors));
+  assert.deepEqual(verified.acceptance.retention,{confirmed:true,projects,restored:false});
+  assert.equal(verified.acceptance.fullRegression,false);
+  assert.equal(proof().state,'kept');
+  assert.equal(proof().restored,false);
+  assert.equal(start(request).started,false);
+  assert.equal(service.report(original).run.state,'failed');
+  assert.equal(service.report(original).acceptance.fullRegression,false);
 });

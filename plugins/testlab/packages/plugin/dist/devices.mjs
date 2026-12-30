@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { existsSync } from 'node:fs';
 import { mkdtemp,readFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,8 @@ import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { deviceStatus } from './agent-device.mjs';
 import { androidSdkRoot } from '../templates/project/kit/webview-android.mjs';
+import {rememberUsbPort} from './usb-phones.mjs';
+export {usbPhoneHints,phoneHint,matchesUsbPhone} from './usb-phones.mjs';
 const run = promisify(execFile);
 const compat = JSON.parse(readFileSync(new URL('../compat.json', import.meta.url)));
 
@@ -30,7 +33,10 @@ export async function doctor(service) {
     ['xcode', 'Xcode', () => command('/usr/bin/xcodebuild', ['-version'])],
     ['java', 'Java', () => command('/usr/bin/java', ['-version'])],
     ['adb', 'Android 调试桥', () => command(adb, ['version'])],
-    ['emulator', 'Android 模拟器', () => command(emulator, ['-version'])],
+    ['emulator', 'Android 模拟器', async () => {
+      if(!existsSync(emulator))throw Object.assign(Error(),{code:'ENOENT'});
+      return readFileSync(join(sdk,'emulator','source.properties'),'utf8').match(/^Pkg.Revision\s*=\s*(.+)$/m)?.[1]||'已安装';
+    }],
   ];
   const check = async ([id, title, read]) => {
     try { const detail = (await read()).split('\n')[0]; return {id, title, state: 'ok', detail}; }
@@ -68,7 +74,7 @@ export async function physicalPhones(entries, readXcode = xcodeDevices) {
   });
 }
 
-export async function deviceList({simulatorPlatforms,includeTransport=false,stage} = {}) {
+export async function deviceList({platforms,physicalOnly=false,simulatorPlatforms,includeTransport=false,stage} = {}) {
   const devices = [], issues = [];
   async function ios(rows,signal) {
     const {devices: groups} = JSON.parse(await command('/usr/bin/xcrun', ['simctl', 'list', 'devices', 'available', '-j'],signal));
@@ -89,16 +95,22 @@ export async function deviceList({simulatorPlatforms,includeTransport=false,stag
   async function android(rows,signal) {
     const result = await command(adb, ['devices', '-l'],signal);
     for (const line of result.split('\n').slice(1).filter(Boolean)) {
-      const [id, state, ...fields] = line.trim().split(/\s+/);
+      const [id, status, ...fields] = line.trim().split(/\s+/);
+      if (!status) continue;
+      const state = status==='no' && fields[0]==='permissions' ? 'no permissions' : status;
       const emulator = /^emulator-\d+$/.test(id) && !fields.some(field=>field.startsWith('usb:'));
       if (simulatorPlatforms && !emulator) continue;
+      if(physicalOnly&&(emulator||!fields.some(f=>f.startsWith('usb:'))))continue;
       const model = fields.find(field => field.startsWith('model:'))?.slice(6);
       const transport = includeTransport && emulator && fields.find(f=>/^transport_id:[1-9]\d*$/.test(f))?.split(':')[1];
-      rows.push({platform:'android', kind:emulator ? 'emulator' : 'device', id, name:model || id, state, ...(transport&&{transport})});
+      const row={platform:'android', kind:emulator ? 'emulator' : 'device', id, name:model || id, state, ...(transport&&{transport})};
+      if(!emulator)rememberUsbPort(row,fields.find(field=>field.startsWith('usb:'))?.slice(4));
+      rows.push(row);
     }
   }
   const scans = [['ios',ios,'simctl'], ['ios',physicalIOS,'iosPhones'], ['android',android,'adb']].filter(
-    ([platform,scan]) => !simulatorPlatforms || (scan !== physicalIOS && simulatorPlatforms.includes(platform))
+    ([platform,scan]) => (!physicalOnly || scan!==ios) && (!platforms || platforms.includes(platform)) &&
+      (!simulatorPlatforms || (scan !== physicalIOS && simulatorPlatforms.includes(platform)))
   );
   await Promise.all(scans.map(async ([platform, scan, name]) => {
     // Each probe owns its rows. A delayed response cannot mutate a published list.
@@ -111,4 +123,57 @@ export async function deviceList({simulatorPlatforms,includeTransport=false,stag
   }));
   devices.sort((a,b) => a.platform.localeCompare(b.platform) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   return {devices, issues};
+}
+
+// ADB's read-only smart socket sends a complete, length-prefixed device list
+// for every change. Never launch a daemon to watch it. A missing server,
+// non-local configuration or unsupported stream still leaves polling available.
+export function watchAndroid(onChange) {
+  const {ADB_SERVER_SOCKET,ANDROID_ADB_SERVER_PORT,ANDROID_ADB_SERVER_ADDRESS}=process.env;
+  const address=ADB_SERVER_SOCKET ?? 'tcp:'+(ANDROID_ADB_SERVER_ADDRESS||'127.0.0.1')+':'+(ANDROID_ADB_SERVER_PORT||5037);
+  const match=/^tcp:(?:(?:127\.0\.0\.1|localhost):)?(\d{1,5})$/.exec(address);
+  if(!match || +match[1]<1 || +match[1]>65535)return ()=>{};
+  let socket,stopped=false,retry,backoff=1000,previous;
+  const stop=()=>{
+    stopped=true;
+    clearTimeout(retry);
+    socket?.destroy();
+  };
+  function subscribe() {
+    socket=createConnection({host:'127.0.0.1',port:+match[1]});
+    socket.unref();
+    socket.setTimeout(3000,()=>socket.destroy());
+    socket.on('error',()=>socket.destroy());
+    socket.once('close',()=>{
+      if(stopped)return;
+      retry=setTimeout(subscribe,backoff);
+      retry.unref?.();
+      backoff=Math.min(backoff*2,8000);
+    });
+    socket.once('connect',()=>socket.write('0012host:track-devices'));
+    let opened=false, pending=Buffer.alloc(0);
+    socket.on('data',chunk=>{
+      pending=Buffer.concat([pending,chunk]);
+      while(!socket.destroyed && pending.length>=4) {
+        const header=pending.toString('latin1',0,4);
+        if(!opened) {
+          if(header!=='OKAY')return stop();
+          opened=true;
+          pending=pending.subarray(4);
+          continue;
+        }
+        if(!/^[a-f0-9]{4}$/i.test(header))return stop();
+        const length=parseInt(header,16);
+        if(pending.length<4+length)break;
+        const frame=pending.toString('utf8',4,4+length);
+        pending=pending.subarray(4+length);
+        socket.setTimeout(0);
+        backoff=1000;
+        if(previous!==undefined&&previous!==frame)onChange();
+        previous=frame;
+      }
+    });
+  }
+  subscribe();
+  return stop;
 }

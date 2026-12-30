@@ -2,6 +2,12 @@
 
 从本目录运行下列命令，按改动范围选择检查。Node 服务、[随包技能](packages/plugin/skills/testlab/SKILL.md)和工程模板在 `packages/plugin`。Rust 界面在 `crates/testlab-ui`。工作区 `@dolina/testlab` 直接使用 `packages/plugin/templates/project/kit`。团队代码在 `team/`，打包和签名前校验通过 `script/bundle-driver.mjs` 生成自包含驱动，勿将产物写回源码。
 
+## 工程工具包升级
+
+修改 `templates/project/kit` 后按[升级说明](docs/TEST_LAB_KIT_UPGRADE.md)审核模板兼容性，运行 `node script/record-kit-baseline.mjs --record` 并审查新增的整套摘要。装配时自动检查当前模板是否已登记。禁止以用户项目、任意安装目录或不明来源文件建立可信基线。
+
+日用替换后核对宿主实际启用的目录和运行服务路径。有目标本地工程时执行 `node script/check-installed.mjs <装配目录> <实际安装目录> --project <测试目录>`，分开报告插件一致性、项目 kit 差异和实际依赖。退出码 2 时须核实差异，保留定制和原失败。只通过插件校验不能声明旧工程已经采用新能力。恢复待核或用户已停止时，保留原记录，不启动新任务。
+
 ## 自主验收
 
 遵循 [Dolina 智能体自主验收](../../../Dolina/AGENTS.md#智能体自主验收)。开发助手可以先在隔离环境自己复现、改代码、跑测试和核对恢复。仅有隔离自测或协助调试结果时，标记为“待自主验收”。
@@ -14,7 +20,27 @@
 
 从 Dolina 根目录设置 `TESTLAB_QA_PACKAGE` 为装配好的服务绝对路径。运行 `node --test dev/independent-testlab.test.mjs` 验证隔离场景。macOS 已配置真实模型时，运行 `node dev/verify-shared-models.mjs --live --independent=adaptive codex` 验证原始失败、公共方法修复、真实命中、正式复验和随机反例。另用 `--independent=author` 从只有清单与空白用例的工程验证首次编写，首次运行起都应通过，最后只做一次完整正式验收，再用未公开的输入验证。两者均为合成目标，不连接手机。失败保留原始结论，不能用模型自述或后续调试冒充首轮成功。
 
+### 开放编写与独立反例
+
+[编写质量专项](docs/TEST_LAB_AUTHORING_QUALITY.md)的首批入口按下列顺序验证。插件根目录运行 `node --test test/authoring-quality.test.mjs test/helper-probe.test.mjs test/efficiency-review.test.mjs test/project-lessons.test.mjs test/getting-started.test.mjs`。再设置 TESTLAB_STAGED_PLUGIN 指向装配目录复测。前两项分别核对聚焦扫描和工程实际方法，后两类报告建议不改变正式结论。
+
+从 Dolina 根目录设置 TESTLAB_QA_PACKAGE 指向完整装配的**服务目录**。真实模型宿主使用与其兼容的开发装配目录，避免混用日用客户端私有桌面运行库。运行 `node --test dev/open-author-*.test.mjs dev/independent-testlab.test.mjs` 校准判定器。真实模型沿用上面的配置，运行 `node dev/verify-shared-models.mjs --live --independent=open codex`。六道题分别选 open、open-basket、open-edit、open-schedule、open-filter、open-access。open-basket-exclusive 是同一道题的独占环境对照，仅补充写入环境的业务保证，单独记录。跨服务比较设置同一个 `TESTLAB_QA_SEED` 固定业务输入。仅用无敏感信息的短标签，允许字母、数字、下划线和连字符。原 author 继续验证指定方法。每次都是新工程、单一自然目标和本机合成接口，不连接手机。
+
+仅对本机受信任的开发验收工程使用。隐藏输入复跑会在临时目录加载智能体生成的用例，使用独立依赖与合成数据，临时目录不提供操作系统级隔离。首次可观察稿取首次检查、发现或启动时的非空工程，早于该点的编辑不可推断。核对 Open author 中的 attempts、delivered、observed、firstObserved、firstResults 和 results。以同一份受检工程重放每个输入。correct 可以表示准确报出了注入的业务故障，不能当作该故障场景业务通过。focusedReviews 和 efficiencyReports 只证明工具回执，不能推断建议被采纳或反例已全部覆盖。probeEvidence 的 mentioned、guide 只说明模型请求包含名称或指南片段，started 和 completed 记录在隔离工程原 kit 位置上实际观察到的调用，不能证明其他验证没做、也不能证明回放实际采用该方法。gap 表示观测不完整。beforeRun 仅计首个运行开始之前的调用和完成，检查时间和成对事件。验收同时在临时工程与临时服务的相同 kit 副本加入观测，保留原模板判断。replayKitCalls 仅记录提交稿隐藏回放中实际进入的内置方法。若同时出现 probeHelper，须排除回放里运行示例的影响。方法命中不能证明返回值被业务采用。购物篮、日程题另查 diagnostics 中的阶段、非法请求与回读次数。隐藏复跑不计模型调用。
+
+### 单轮结束后独立修复
+
+从 Dolina 根目录沿用相同的装配包和真实模型配置，运行 `node dev/verify-shared-models.mjs --live --independent=blocked codex`。该场景只授权一次馆藏借还，使用合成账号和隔离设备驱动。检查同一失败是否分别记录数据前提与测试逻辑问题，原样本、断言和配置是否保留，修后的公共方法能否通过未公开的反例。核实只产生一次正式运行，借还各一次，清单恢复。查看最终答复是否保留失败和未执行项，检查 One round 的 receipt 是否观察到独立修复回执。不能只用模型自述或恢复成功判断通过。
+
+### 运行中识图与项目经验
+
+在 Dolina 根目录沿用上面的装配服务和模型配置，运行 `node dev/verify-shared-models.mjs --live --independent=entry codex`。入口由随机图像决定，核对 Entry QA 中的 image、owner、report、一次答复与 verified，确认同一轮双端业务断言和工程摘要。只在协议里看到 frameOffered 不能证明模型实际收到了图像。该入口使用合成页面，不连接设备。
+
+用 `node --test dev/learning-testlab.test.mjs` 检查依赖变化前后的判断，再用 `node dev/verify-shared-models.mjs --live --learning codex` 核对四个独立会话的首次诊断、实际方法修复与保存、有效经验召回、依赖变化后的复核。查看各次运行前的 inspections、recalled、warned、真实命中、正式结果和隐藏输入。仅有正式通过不能证明模型收到了失效提示。
+
 ### 无手机的故障恢复与连续验收
+
+五轮前在插件根目录执行 `node script/check-stability.mjs < plan.json`。PowerShell 用 `Get-Content -Raw -Encoding utf8 plan.json | node script/check-stability.mjs`。本机临时 JSON 只填 project（本地项目根目录）、flowId（已保存的流程）、environment、androidDevice、appId 和 accountSequence（三个不同的本机别名，依次为混合、全空、全非空）。不要填登录信息或提交计划。脚本只检查本地工程、流程声明与私有配置，不运行工程代码、不连接设备、不签发授权。退出码 2 表示计划无效，1 表示配置有缺口，0 表示仍待现场核实。逐项检查输出中的 gaps 和 pending。
 
 沿用相同的 `TESTLAB_QA_PACKAGE` 和真实模型配置。用 `node dev/verify-shared-models.mjs --live --independent=recovery codex` 验证一次授权下工作进程中断、独立恢复及防重放。用 `node dev/verify-shared-models.mjs --live --independent=stability codex` 验证一次接单、同批次顺序执行五轮和按轮核实。可按需替换引擎。每次从新会话开始，使用隔离设备驱动及本地合成数据。五轮场景用 Rust 2024 编译本机模拟 adb。用 `--independent=accounts` 另验同一个初始登录、六次切换、五次换回核实和回答后的宿主记录。用 `--independent=integration` 配合 `TESTLAB_QA_INTEGRATION` 指向隔离工程说明 JSON（suite、entry、output、requirements），只接受一个指定入口的离线修改。各场景都要查最后答复有无准确说明模拟来源，不能把夹具提供的物理设备接口当成实际手机证据。
 
@@ -43,6 +69,8 @@
 
 升级 agent-device 时，按安装锁和模板确定版本。从 Callstack 对应发布标签同步 `skills/agent-device/SKILL.md`、仓库根目录的 `LICENSE` 到 `packages/plugin/skills/testlab/references/agent-device/`，保持原文，适配说明写在上级 devices.md。核对来源、许可证和摘要，运行 `node --test test/getting-started.test.mjs` 并复查装配包。保留 Test Lab 作为设备入口，避免上游 CLI 重复占用同一设备。
 
+探索和回归统一使用 agent-device。设备任务沿用 Test Lab 会话的租约和释放证明。网页内部检查按[WebView 方案](docs/TEST_LAB_WEBVIEW.md)单独核对通道。工程可选的 iPhone USB 通信库只用于 Web Inspector，缺失时保留可独立完成的原生检查。
+
 ## 自动化和报告
 
 - 修改方法索引或复用时，同时检查 team/code-index.mjs、装配脚本、project_inspect、helper_extract、Playwright 转换、工程 kit、报告和随包技能。运行 `node --test --test-name-pattern="MCP reuses|index isolates" test/run.test.mjs`，再用 TESTLAB_STAGED_PLUGIN 指向装配包复测。检查未执行分支、依赖修改、提取前后原用例、跨会话、工程和团队隔离。仅在专用测试工程内更新旧 kit，保留本地修改。
@@ -59,6 +87,9 @@
 - 验证弹窗规则、设备复用和长流程中每次操作前的锁屏检查。工具结果每步附当前画面。对授权的测试应用和测试账号，不依据登录、验证码、支付等页面文字拦截操作、遮挡控件、跳过截图或停止回放。只有用例显式标记的片段或用户关闭截图才跳过。用 `test/run.test.mjs` 验证全程截图、`lab.sensitive` 片段和日志。
 
 ## 设备与网络
+
+- 验收前记录已运行的模拟器与本次启动的实例。需要后台运行时使用一次性进程，保留可核对的进程和设备标识。不要用会自动拉起的系统保活任务（如 macOS 的 `launchctl submit`、Windows 的失败重启任务或 Linux 的 `Restart=always`）。结束后核实本次临时任务已释放，关闭后不会再启动。保留用户原先运行的设备、AVD、应用和数据。
+- 用两个隔离项目验证同一硬件自动出现、项目选择不串用、离线回连与按项目移除。覆盖空清单、晚授权、无 ADB 接口、同名不同设备、另一端延迟、选机菜单展开时插拔，以及未选目标不能因发现新设备而开始运行。按需执行 `node --test test/{device-catalog,usb-phones,fleet-latency,launch-devices}.test.mjs`。
 
 - 修改设备页时，运行 `cargo test --locked -p testlab-ui --features ui-test` 和 `node --test test/physical-phones.test.mjs`。验证进入设备页时获取在线真机画面，登记成功后只自动截取新登记的在线真机一次，普通轮询不触发截图。真机预览只在当前设备页内存中保留，离页丢弃。另测锁屏失败、手动重试和放大预览。运行 `node --test test/unregister-phone.test.mjs`，用隔离数据验证真机移除的界面确认、占用拦截、离线移除、预览清理和重新登记，保留其他项目与历史报告。
 - 常规回归使用隔离环境与临时证书，保留日用代理和设备信任设置。用模拟凭据存储验证根证书跨重启复用、到期更新和损坏保护。核对 macOS 钥匙串、Windows 本地凭据和 Linux Secret Service 的配置。

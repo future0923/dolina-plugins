@@ -128,7 +128,7 @@ test('collection @trip',async({lab})=>{
 `;
 }
 
-function fixture(t) {
+function fixture(t,{unattended=true}={}) {
   const env=process.env;
   process.env=Object.fromEntries(Object.entries(env).filter(([key])=>!key.startsWith('TESTLAB_')));
   const root=realpathSync(mkdtempSync(join(tmpdir(),'tl-trip-')));
@@ -178,7 +178,7 @@ function fixture(t) {
   }
   reopen();
   const originalRequest={requestId:randomUUID(),environment:'fixture',projects,appId,androidDevice,
-    unattended:true,catalogKey:selections(service)[0].catalogKey,writeScope};
+    unattended,catalogKey:selections(service)[0].catalogKey,writeScope};
   let turn=randomUUID();
   const start=(request,conversation=source)=>service.start(request,undefined,conversation,
     undefined,undefined,undefined,undefined,undefined,false,undefined,turn);
@@ -266,7 +266,7 @@ function fixture(t) {
     for(const value of [...initial,target,accountTag,dataTag])assert.ok(!JSON.stringify(report).includes(value));
     if(fault==='intent'||fault.startsWith('sent-')||fault==='late-remove'||fault==='offline-add')
       assert.equal(existsSync(file('exit'))&&readFileSync(file('exit'),'utf8'),fault,JSON.stringify(report));
-    if(mode==='write'){
+    if(mode==='write'&&unattended){
       assert.notEqual(report.run.state,'passed');
       assert.equal(report.acceptance.roundTrip.eligible,false);
       assert.equal(report.acceptance.roundTrip.recovered,false);
@@ -284,7 +284,7 @@ function fixture(t) {
     assert.deepEqual(data().rows,initial);
     assert.deepEqual(writes(),expected);
     assert.notEqual(service.report(original).run.state,'passed');
-    assert.equal(service.report(original).acceptance.roundTrip.eligible,false);
+    if(unattended)assert.equal(service.report(original).acceptance.roundTrip.eligible,false);
     lock(accountTag,db=>{
       assert.equal(pendingTrip({db,schema:'main'},original),undefined);
       assert.equal(db.prepare('SELECT count(*) n FROM recovery_baseline').get().n,0);
@@ -292,6 +292,7 @@ function fixture(t) {
     reserveApi(storage,query)();
   }
   return {run,verified,pending,actions,writes,data,save,initial,target,storage,start,recoveryRequest,originalRequest,connect,
+    project,key:()=>selections(service)[0].catalogKey,
     nextTurn(){turn=randomUUID();},get db(){return service.db;}};
 }
 
@@ -425,6 +426,157 @@ test('a fresh request after interrupted write cannot repeat the same turn, even 
   const next=await f.run('write','intent',undefined,fresh);
   assert.notEqual(next.run.runId,first.run.runId);
   f.verified(await f.run('verify'),['add','cleanup']);
+});
+
+test('daily series cannot be declared retroactively after a single write was recovered',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  const first=(await f.run('write','sent-add')).run.runId;
+  f.pending(add);
+  f.verified(await f.run('recover'),['add','cleanup']);
+  for(const dailySeries of [undefined,{limit:2},{limit:2,previousRunId:first}]){
+    assert.throws(()=>f.start({...f.originalRequest,requestId:randomUUID(),dailySeries}),/WRITE_SERIES|WRITE_TURN_REPLAY/);
+  }
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,2);
+  assert.deepEqual(f.writes(),['add','cleanup']);
+});
+
+test('daily series binds successful rounds too, including after restart and a duplicate MCP submission',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  Object.assign(f.originalRequest,{purpose:'regression',dailySeries:{limit:2}});
+  const first=await f.run('write');
+  assert.equal(first.run.state,'passed',JSON.stringify(first.errors));
+  const client=await f.connect();
+  const repeat=await client.call('run_start',f.originalRequest);
+  assert.equal(repeat.runId,first.run.runId);
+  assert.equal(repeat.deduplicated,true);
+  assert.equal(repeat.dailySeries.limit,2);
+  assert.equal(repeat.dailySeries.previousRunId,undefined);
+  assert.equal(repeat.dailySeries.scope,undefined);
+  await client.close();
+  assert.throws(()=>f.start({...f.originalRequest,dailySeries:{limit:3}}),/REQUEST_CONFLICT|WRITE_SERIES/);
+  const next=previousRunId=>({...f.originalRequest,requestId:randomUUID(),dailySeries:{limit:2,previousRunId}});
+  const reject=dailySeries=>assert.throws(
+    ()=>f.start({...f.originalRequest,requestId:randomUUID(),dailySeries}),/WRITE_SERIES|WRITE_TURN_REPLAY/);
+  reject(undefined);
+  reject({limit:2});
+  const second=await f.run('write','',undefined,next(first.run.runId));
+  assert.equal(second.run.state,'passed',JSON.stringify(second.errors));
+  reject(undefined);
+  reject({limit:2});
+  reject({limit:2,previousRunId:second.run.runId});
+  f.nextTurn();
+  reject({limit:2,previousRunId:second.run.runId});
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,2);
+  assert.deepEqual(f.writes(),['add','remove','add','remove']);
+  assert.deepEqual(f.data().rows,f.initial);
+});
+
+test('daily series pins each authorized repair, preserves the failure, scope and remaining budget',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  const dailySeries={limit:3,allowRepair:true};
+  Object.assign(f.originalRequest,{purpose:'regression',dailySeries});
+  const first=(await f.run('write','sent-add')).run.runId;
+  const next=previousRunId=>({...f.originalRequest,requestId:randomUUID(),catalogKey:f.key(),
+    dailySeries:{...dailySeries,previousRunId}});
+  const edit=mark=>writeFileSync(join(f.project,'trip.spec.ts'),suite()+mark);
+  edit('\n// candidate');
+  assert.throws(()=>f.start(next(first)),/WRITE_SERIES_RECOVERY/);
+  f.verified(await f.run('recover'),['add','cleanup']);
+  const second=next(first);
+  assert.notEqual(second.catalogKey,f.originalRequest.catalogKey);
+  assert.throws(()=>f.start({...second,dailySeries:{limit:3,previousRunId:first}}),/WRITE_SERIES_CONFLICT/);
+  const flows=join(f.project,'testlab.flows.json'),original=readFileSync(flows,'utf8');
+  writeFileSync(flows,original.replace('@trip$','@other$'));
+  assert.throws(()=>f.start({...next(first),dailySeries}),/WRITE_SERIES_CONFLICT/);
+  writeFileSync(flows,original);
+  const config=join(f.project,'playwright.config.ts'),before=readFileSync(config,'utf8');
+  writeFileSync(config,before+'\n// changed');
+  assert.throws(()=>f.start(next(first)),/WRITE_SERIES_CONFLICT/);
+  assert.throws(()=>f.start(second),/用例或平台已变化/);
+  writeFileSync(config,before);
+  const failed=await f.run('write','sent-add',undefined,second);
+  assert.notEqual(failed.run.state,'passed');
+  const id=failed.run.runId;
+  f.verified(await f.run('recover'),['add','cleanup','add','cleanup']);
+  edit('');
+  assert.throws(()=>f.start(next(id)),/WRITE_SERIES_REVISION/);
+  edit('\n// final');
+  assert.equal(f.start(second).runId,id);
+  assert.throws(()=>f.start(next(first)),/WRITE_SERIES_ORDER/);
+  const final=await f.run('write','',undefined,next(id));
+  assert.equal(final.run.state,'passed');
+  assert.notEqual(final.run.inputDigest,failed.run.inputDigest);
+  assert.throws(()=>f.start(next(final.run.runId)),/WRITE_SERIES_LIMIT/);
+  assert.deepEqual(f.writes(),['add','cleanup','add','cleanup','add','remove']);
+});
+
+test('daily series cannot switch code after a pass or upgrade a fixed plan',timeout,async t=>{
+  for(const allowRepair of [true,false]){
+    const f=fixture(t,{unattended:false});
+    const dailySeries={limit:2,allowRepair};
+    Object.assign(f.originalRequest,{purpose:'regression',dailySeries});
+    const first=await f.run('write');
+    assert.equal(first.run.state,'passed');
+    writeFileSync(join(f.project,'trip.spec.ts'),suite()+'\n// changed');
+    const second={...f.originalRequest,requestId:randomUUID(),catalogKey:f.key(),
+      dailySeries:{...dailySeries,previousRunId:first.run.runId}};
+    assert.throws(()=>f.start(second),allowRepair?/WRITE_SERIES_REVISION/:/WRITE_SERIES_CONFLICT/);
+    assert.deepEqual(f.writes(),['add','remove']);
+  }
+});
+
+test('daily series spends a failed attempt, waits for its own recovery, and continues without replay or forks',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  Object.assign(f.originalRequest,{purpose:'regression',assistance:true,dailySeries:{limit:3}});
+  const first=(await f.run('write','sent-add')).run.runId;
+  const next=previousRunId=>({...f.originalRequest,requestId:randomUUID(),dailySeries:{limit:3,previousRunId}});
+  const second=next(first);
+  const reject=(change={},owner=source)=>assert.throws(
+    ()=>f.start({...next(first),...change},owner),/WRITE_SERIES|WRITE_TURN_REPLAY/);
+  f.pending(add);
+  reject();
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,1);
+  const restored=await f.run('recover');
+  f.verified(restored,['add','cleanup']);
+  reject({dailySeries:undefined});
+  reject({dailySeries:{limit:3}});
+  reject({dailySeries:{limit:4,previousRunId:first}});
+  reject({dailySeries:{limit:3,previousRunId:first,allowRepair:true}});
+  reject({dailySeries:{limit:3,previousRunId:restored.run.runId}});
+  reject({assistance:false});
+  reject({writeScope:{...writeScope,accountTag:testAccountTag('other')}});
+  reject({writeScope:{...writeScope,dataTags:{android:testAccountTag('other')}}});
+  reject({appId:'org.example.other'});
+  reject({environment:'other'});
+  reject({},'other-conversation');
+  // If the verification itself goes missing, a previously verified receipt
+  // cannot be substituted for a fresh check of the durable ledger.
+  const archived='archived:'+restored.run.runId;
+  f.db.prepare('INSERT INTO runtime_options VALUES (?,1)').run(archived);
+  reject();
+  f.db.prepare('DELETE FROM runtime_options WHERE name=?').run(archived);
+  assert.equal(f.start(f.originalRequest).runId,first);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,2);
+  // A live successor and a completed successor both exclude a second child.
+  const pass=await f.run('write','late-receipt',async(_service,runId)=>{
+    assert.equal(f.start(second).runId,runId);
+    reject();
+    reject(next(runId));
+  },second);
+  assert.equal(pass.run.state,'passed',JSON.stringify(pass.errors));
+  assert.equal(f.start(second).runId,pass.run.runId);
+  reject();
+  reject({dailySeries:undefined});
+  const third=next(pass.run.runId);
+  const last=await f.run('write','',undefined,third);
+  assert.equal(last.run.state,'passed',JSON.stringify(last.errors));
+  assert.equal(f.start(third).runId,last.run.runId);
+  reject(next(last.run.runId));
+  reject({dailySeries:undefined});
+  reject({dailySeries:{limit:3}});
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,4);
+  assert.deepEqual(f.writes(),['add','cleanup','add','remove','add','remove']);
+  assert.deepEqual(f.data().rows,f.initial);
 });
 
 test('direct account recovery rejects foreign origins, archived sources and replay after restart',timeout,async t=>{

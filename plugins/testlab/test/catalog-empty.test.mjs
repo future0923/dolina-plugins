@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {cpSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,relative} from 'node:path';
 import test from 'node:test';
@@ -96,8 +96,134 @@ test('delivery is bound to current suite, all declared checks, project and forma
   for (const invalid of [{purpose:'debug'},{previous:'partial'},{team:{scope:'other'}},{catalogKey:'stale'},{projects:['ios']}])
     await assert.rejects(verify(record(invalid)));
   await assert.rejects(verify(record({},true)),/验收不完整/);
+  const count=()=>service.db.prepare('SELECT count(*) AS total FROM runs').get().total;
+  const before=count();
+  const unrelated=join(service.tests,'tests/mobile/other.spec.ts');
+  writeFileSync(unrelated,'// another test');
+  const mismatch=/CATALOG_DELIVERY_MISMATCH.*范围不一致.*原轮结果.*不要.*自动重跑/;
+  await assert.rejects(verify(id),mismatch);
+  const [latest]=(await workspace(service,{section:'overview'})).catalog;
+  assert.notEqual(latest.catalogKey,catalogKey);
+  await assert.rejects(readWorkspace(service,{catalogKey:latest.catalogKey,runId:id}),mismatch);
+  assert.equal(service.report(id).acceptance.fullRegression,true);
+  assert.equal(count(),before);
+  rmSync(unrelated);
+  assert.deepEqual((await verify(id)).delivery,delivery);
   writeFileSync(spec,'// new script');
-  await assert.rejects(verify(id),/范围不一致/);
+  await assert.rejects(verify(id),mismatch);
+});
+
+test('one catalog entry can certify the selected project without certifying its peers or changing a replay',async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'testlab-selected-')));
+  const project=join(root,'project');
+  mkdirSync(project);
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'web'},{name:'api'}]}");
+  writeFileSync(join(project,'example.spec.ts'),`
+    import {test} from '@dolina/testlab';
+    test('example @demo',async({lab},info)=>{
+      await lab.check({label:'common',actual:1,expected:1});
+      await lab.check({label:info.project.name,actual:true,expected:true});
+    });
+    test('other',async()=>{throw Error('catalog filter lost')});`);
+  const file=join(project,'testlab.flows.json');
+  const entry={id:'demo',title:'Example',grep:'@demo$',projects:['web','api'],requiredChecks:['common'],
+    requiredChecksByProject:{web:['web'],api:['api']}};
+  writeFileSync(file,JSON.stringify([entry]));
+  const service=new Runs(project,join(root,'data'));
+  t.after(()=>{service.db.close();rmSync(root,{recursive:true,force:true});});
+  const [{catalogKey}]=(await workspace(service,{section:'overview'})).catalog;
+  const request={requestId:randomUUID(),catalogKey,projects:['web'],purpose:'regression',environment:'local',
+    catalogProjects:['forged']};
+  const start=()=>service.start(request,undefined,'owner');
+  const {runId}=start();
+  await service.status({runId,waitFor:'completion'});
+  const params=JSON.parse(service.row(runId).params);
+  assert.deepEqual(params.catalogProjects,entry.projects);
+  assert.equal(params.partialSelection,true);
+  assert.deepEqual(params.requiredChecksByProject,{web:['web']});
+  const {run,acceptance}=service.report(runId);
+  assert.equal(run.state,'passed');
+  assert.equal(acceptance.selectedRegression,true);
+  assert.equal(acceptance.fullRegression,false);
+  assert.deepEqual(acceptance.unselectedProjects,['api']);
+  assert.deepEqual(acceptance.missingProjects,[]);
+  const [resumed]=service.resumeRuns({},'owner').runs;
+  assert.equal(resumed.selectedRegression,true);
+  assert.deepEqual(resumed.unselectedProjects,['api']);
+  const verify=()=>readWorkspace(service,{catalogKey,runId});
+  assert.deepEqual((await verify()).delivery,{catalogKey,runId,title:entry.title,environment:'local',published:false,
+    projects:['web'],scope:'selected',unselectedProjects:['api'],checks:2,unverified:[]});
+  writeFileSync(file,JSON.stringify([{...entry,title:'Edited'}]));
+  assert.equal(start().runId,runId);
+  await assert.rejects(verify(),/CATALOG_DELIVERY_MISMATCH/);
+  assert.equal(service.report(runId).acceptance.selectedRegression,true);
+  // Legacy keys must still match byte for byte, even after the suite changed.
+  delete params.catalogProjects;
+  service.db.prepare('UPDATE runs SET params=? WHERE id=?').run(JSON.stringify(params),runId);
+  assert.equal(start().runId,runId);
+  assert.equal(service.report(runId).acceptance.selectedRegression,undefined);
+  writeFileSync(file,JSON.stringify([entry]));
+  await assert.rejects(verify(),/CATALOG_DELIVERY_MISMATCH/);
+  writeFileSync(file,JSON.stringify([{...entry,special:true}]));
+  const [special]=(await workspace(service,{section:'special'})).catalog;
+  const launch=service.start({...request,catalogKey:special.catalogKey,requestId:randomUUID()},undefined,'owner');
+  await service.status({runId:launch.runId,waitFor:'completion'});
+  const proof=service.report(launch.runId).acceptance;
+  assert.equal(proof.allVerified,true);
+  assert.equal(proof.selectedRegression,undefined);
+  assert.equal(proof.fullRegression,false);
+  await assert.rejects(readWorkspace(service,{catalogKey:special.catalogKey,runId:launch.runId}),/CATALOG_DELIVERY_MISMATCH/);
+});
+
+test('selected receipts require a matching ordinary catalog contract and complete evidence on the chosen platform',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'testlab-selected-proof-'));
+  const project=join(root,'project');
+  exampleFreeProject(project);
+  const service=new Runs(project,join(root,'data'));
+  t.after(()=>{service.db.close();rmSync(root,{recursive:true,force:true});});
+  writeFileSync(join(service.tests,'tests/mobile/example.spec.ts'),'// no device');
+  const flow={id:'demo',title:'Example',projects:['ios','android'],requiredChecks:['common'],
+    requiredChecksByProject:{ios:['one'],android:['two']}};
+  writeFileSync(join(service.tests,'testlab.flows.json'),JSON.stringify([flow]));
+  const [{catalogKey}]=(await workspace(service,{section:'overview'})).catalog;
+  function record(options={},events={}) {
+    const id=randomUUID(),now=new Date().toISOString();
+    const params={catalogKey,catalogProjects:flow.projects,catalogId:flow.id,grep:null,partialSelection:true,
+      environment:'local',projects:['android'],requiredChecks:['common'],requiredChecksByProject:{android:['two']},...options};
+    service.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?,?)').run(id,id,
+      JSON.stringify(params),'passed',process.pid,now,now);
+    for(let i=0;i<(events.retried?2:1);i++){
+      service.append(id,{kind:'case.begin',caseId:'a',project:'android',title:flow.title});
+      for(const label of events.checks??['common','two'])
+        service.append(id,{kind:'check',caseId:'a',data:{label,expected:1,actual:1}});
+      if(events.pending)service.append(id,{kind:'observe',caseId:'a',data:{kind:'restore',label:'data',value:'pending'}});
+      service.append(id,{kind:'case.end',caseId:'a',result:'passed',outcome:'expected',baseline:events.baseline});
+    }
+    return id;
+  }
+  const verify=runId=>readWorkspace(service,{catalogKey,runId});
+  const {delivery}=await verify(record());
+  assert.deepEqual(delivery.projects,['android']);
+  assert.deepEqual(delivery.unverified,['android']);
+  assert.deepEqual(delivery.unselectedProjects,['ios']);
+  assert.equal(delivery.checks,2);
+  for(const options of [{caseTag:'demo'},{purpose:'debug'},{previous:'old'},{repair:{}},{writeOriginal:'old'},
+    {unattended:true},{stability:{}},{catalogSpecial:true},{catalogProjects:undefined},{partialSelection:false}]){
+    const id=record(options);
+    assert.equal(service.report(id).acceptance.fullRegression,false);
+    assert.notEqual(service.report(id).acceptance.selectedRegression,true);
+    await assert.rejects(verify(id));
+  }
+  for(const options of [{catalogId:'other'},{grep:'changed'},{catalogProjects:['android','api']},
+    {requiredChecks:[]},{requiredChecksByProject:{}},{team:{scope:'other'}}])
+    await assert.rejects(verify(record(options)),/CATALOG_DELIVERY_MISMATCH/);
+  for(const [params,events] of [[{},{checks:['common']}],[{},{retried:true}],[{},{pending:true}],
+    [{},{baseline:{conflict:true}}],[{source:{platforms:{android:{revision:'requested'}}}},{}]]){
+    const id=record(params,events);
+    assert.equal(service.report(id).acceptance.selectedRegression,false);
+    await assert.rejects(verify(id),/验收不完整/);
+  }
 });
 
 test('case details show saved checks by platform and literal plans, without evaluating source',async t=>{

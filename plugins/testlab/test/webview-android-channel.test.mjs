@@ -20,18 +20,19 @@ const header='Num RefCount Protocol Flags Type St Inode Path';
 const listener=[header,socket(43),socket(44)].join('\n');
 const error=code=>e=>e.code===code&&!/not-for-report/.test(e.message);
 
-test('Android process continuity binds the main process only, never guessing a missing or ambiguous sample',async()=>{
-  const header=' PID UID STIME NAME\n',main='180 10110 12:34 org.example.app';
-  const read=output=>androidProcess(target.serial,target.app,async(_,args)=>{
-    assert.deepEqual(args,['-s','fixture','shell','ps','-A','-o','PID,UID,STIME,NAME']);
-    return {stdout:output};
+test('process continuity ignores jittering ps times and detects PID reuse even within one second',async()=>{
+  const read=(stime,ticks,extra='')=>androidProcess(target.serial,target.app,async(_,args)=>{
+    if(args.at(-1)==='PID,UID,STIME,NAME')return {stdout:'PID UID STIME NAME\n180 10110 '+stime+' org.example.app'};
+    if(args.at(-1)==='PID,UID,NAME')return {stdout:'PID UID NAME\n180 10110 org.example.app'+extra};
+    assert.deepEqual(args,['-s','fixture','shell','cat','/proc/180/stat']);
+    return {stdout:'180 (app) S '+('0 '.repeat(18))+ticks+' 99'};
   });
-  const first=await read(header+main);
-  assert.equal(first,'180 10110 12:34');
-  assert.equal(await read(header+main+'\n181 10110 12:35 org.example.app:web'),first);
-  assert.notEqual(await read(header+main.replace('12:34','12:35')),first);
-  for(const output of [header,header+main+'\n200 110001 12:35 org.example.app',header+main+':web',main])
-    assert.equal(await read(output),undefined);
+  const first=await read('12:34:00','65000');
+  assert.equal(first,'180 10110 ticks 65000');
+  assert.equal(await read('12:34:01','65000','\n181 10110 org.example.app:web'),first);
+  assert.equal(await read('12:34:00','65061'),'180 10110 ticks 65061');
+  assert.equal(await read('12:34:00','65000','\n182 110110 org.example.app'),undefined);
+  assert.equal(await read('12:34:00','?'),undefined);
   let calls=0;
   assert.equal(await androidProcess('-s',target.app,()=>calls++),undefined);
   assert.equal(await androidProcess('test','bad name',()=>calls++),undefined);
@@ -328,13 +329,12 @@ test('real Chromium CDP attributes only new top-level requests in the inspection
     assert.deepEqual(stats,{counts:{...empty,requests:1,httpFailures:1,resourceFailures:1},errors:1});
   });
 
-test('without ps STIME require kernel start ticks and the same unique package before and after',async()=>{
+test('require kernel start ticks and the same unique package before and after',async()=>{
   const binding='PID UID NAME\n42 10000 org.example.app';
   const stat='42 (name with ) space) S '+('0 '.repeat(18))+'4321 99';
   const probe=(last=binding,line=stat)=> {
     let count=0;
     return androidProcess(target.serial,target.app,async(_,args)=>{
-      if(args.at(-1)==='PID,UID,STIME,NAME')throw Error('unsupported');
       if(args.at(-1)==='PID,UID,NAME')return {stdout:count++?last:binding};
       assert.equal(args.at(-1),'/proc/42/stat');
       return {stdout:line};

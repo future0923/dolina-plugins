@@ -19,7 +19,7 @@ if(process.env.TESTLAB_STAGED_PLUGIN){
 }
 const {selectCandidate,compareMembership}=await import(new URL('index.ts',kit));
 const {runRoundTrip}=await import(new URL('roundtrip.mjs',kit));
-const {assessTrip,batchSummary,deviceAudit,pendingTrip,reserveRound,serviceDigest,tripJournal,validateTrip,verifyTarget}=
+const {assessTrip,batchSummary,deviceAudit,pendingTrip,reserveRound,serviceDigest,tripJournal,tripProgress,validateTrip,verifyTarget}=
   await import(new URL('dist/unattended.mjs',plugin));
 
 // The callbacks stand in for a project adapter. Identity reads deliberately
@@ -154,6 +154,57 @@ test('excludes baseline objects, duplicate candidates and per-round exclusions, 
   assert.equal(blocked.writes.length,0);
 });
 
+test('a page with no list blocks just its own checks and is never retried or counted as navigation failure',async()=>{
+  const f=fixture([1,0]);
+  const [empty,ready]=f.groups;
+  const page={arrived:true,fresh:true};
+  let reads=0;
+  empty.candidates=async()=>{
+    reads++;
+    return {group:empty.id,page:{...page,empty:true},rows:[],complete:false};
+  };
+  const candidates=ready.candidates;
+  ready.candidates=async()=>({...await candidates(),page});
+  await assert.rejects(f.run(),/目标页显示空态/);
+  assert.equal(reads,1);
+  assert.equal(f.verified,true);
+  assert.equal(f.preconditions.length,1);
+  assert.deepEqual(f.checks.map(c=>c.label),ready.checks);
+  assert.deepEqual(f.visits.map(v=>v[0]),[ready.id,ready.id]);
+  assert.deepEqual(f.writes.map(v=>v[0]),[ready.id,ready.id]);
+  assert.deepEqual(f.groups.map(g=>g.ids.length),[1,0]);
+});
+
+test('stale rows, unfinished loads, missing evidence and exclusions retain distinct private-safe diagnostics',async()=>{
+  const cases=[
+    [{arrived:false},'其他页面'],
+    [{fresh:false},'证据不足'],
+    [{loading:true},'仍在加载'],
+    [{loadFailed:true},'加载失败'],
+    [{empty:true},'证据不足'],
+    [{},'没有合格候选',false],
+  ];
+  const f=fixture(cases.map(()=>0));
+  for(const [i,g] of f.groups.entries()){
+    const [page,,eligible=true]=cases[i];
+    g.candidates=async()=>({group:g.id,page:{arrived:true,fresh:true,...page},
+      rows:[{id:'private',eligible}],complete:true});
+  }
+  await assert.rejects(f.run(),e=>{
+    assert.equal(e.errors.length,cases.length);
+    assert.doesNotMatch(e.message,/private|group/);
+    for(const [i,[,reason]] of cases.entries()){
+      assert.match(e.errors[i].message,new RegExp(reason));
+      assert.match(e.message,new RegExp('第 '+(i+1)+' 组操作前，[^·]*'+reason));
+    }
+    return true;
+  });
+  assert.equal(f.verified,true);
+  assert.deepEqual(f.visits,[]);
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.checks,[]);
+});
+
 test('same-count substitution or duplicate fails. Recovery touches only independently owned additions',async()=>{
   for(const bad of [['other','alpha'],['original0','alpha','alpha']]) {
     const f=fixture([1]),g=f.groups[0],read=g.read;
@@ -231,6 +282,138 @@ test('journal rejection or abort between durable intent and dispatch prevents an
     assert.equal(f.writes.length,0);
     assert.equal(f.events.filter(e=>e.kind==='intent').length,1);
   }
+});
+
+test('the add deadline stops candidate work as soon as it expires and still verifies every baseline',async t=>{
+  const deadline=Date.now();
+  let now;
+  t.mock.method(Date,'now',()=>now);
+  for(const legacy of [false,true])for(const stop of ['before','identity','candidates','locate']){
+    const f=fixture([1,0]),g=f.groups[0],calls=[];
+    now=stop==='before'?deadline:deadline-1;
+    if(legacy)f.runtime.addDeadlineAt=()=>deadline;
+    else f.runtime.canAdd=async()=>now<deadline;
+    f.runtime.verifyIdentity=async()=>{calls.push('identity');if(stop==='identity')now=deadline;};
+    for(const name of ['candidates','locate']){
+      const read=g[name];
+      g[name]=async(...args)=>{
+        calls.push(name);
+        const result=await read(...args);
+        if(stop===name)now=deadline;
+        return result;
+      };
+    }
+    await assert.rejects(f.run(),/ROUNDTRIP_BUDGET/);
+    const steps=['identity','candidates','locate'];
+    assert.deepEqual(calls,steps.slice(0,steps.indexOf(stop)+1));
+    assert.deepEqual(f.writes,[]);
+    assert.deepEqual(f.events.map(e=>e.kind),['baseline','baseline','verified','verified']);
+    assert.equal(f.verified,true);
+  }
+});
+
+test('only a definite refusal of a late addition permits journal readback after refusal',async()=>{
+  const f=fixture([1,0]);
+  const record=f.runtime.record;
+  f.runtime.record=async event=>{
+    if(event.kind==='intent')throw Object.assign(Error('ROUNDTRIP_BUDGET'),{code:'ROUNDTRIP_BUDGET'});
+    await record(event);
+  };
+  await assert.rejects(f.run(),/ROUNDTRIP_BUDGET/);
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.events.map(e=>e.kind),['baseline','baseline','verified','verified']);
+  assert.equal(f.verified,true);
+});
+
+test('expiry after an add preserves normal removal, compensation and the original error',async t=>{
+  const deadline=Date.now();
+  let now;
+  t.mock.method(Date,'now',()=>now);
+  for(const fail of [false,true]){
+    const f=fixture([1,0]),g=f.groups[0],act=g.act;
+    now=deadline-1;
+    f.runtime.addDeadlineAt=()=>deadline;
+    g.act=async(...args)=>{await act(...args);now=deadline;};
+    if(fail)g.openFromList=async()=>{throw Error('detail failed');};
+    await assert.rejects(f.run(),error=>{
+      assert.match(error.message,/ROUNDTRIP_BUDGET/);
+      if(fail)assert.match(error.errors[0].message,/detail failed/);
+      return true;
+    });
+    assert.deepEqual(f.writes,[[g.id,'add','alpha','business'],[g.id,'remove','alpha',fail?'cleanup':'business']]);
+    assert.deepEqual(f.checks.map(c=>c.label),g.checks.slice(0,fail?1:3));
+    assert.deepEqual(f.reads.slice(-2),[[g.id,'verified'],[f.groups[1].id,'verified']]);
+    assert.equal(f.verified,true);
+  }
+});
+
+test('only new journal milestones extend the run, cleanup can advance but never reopen additions',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let now=0,stops=0;
+  const watch=tripProgress(()=>stops++,()=>now);
+  const tick=ms=>{now+=ms;t.mock.timers.tick(ms);};
+  for(let i=0;i<6;i++){
+    tick(240000);
+    assert.ok(watch.canAdd());
+    watch.advance({kind:'baseline',group:'group'+i});
+  }
+  const event={kind:'verified',group:'group0'};
+  tick(299999);
+  watch.advance({kind:'baseline',group:'group5'});
+  assert.ok(watch.canAdd());
+  tick(1);
+  assert.equal(watch.canAdd(),false);
+  tick(119999);
+  watch.advance(event);
+  assert.equal(watch.canAdd(),false);
+  tick(119999);
+  watch.advance({...event,group:'group1'});
+  tick(119999);
+  watch.advance({...event,group:'group1'});
+  assert.equal(stops,0);
+  tick(1);
+  assert.equal(stops,1);
+  watch.advance({...event,group:'group2'});
+  tick(420000);
+  assert.equal(stops,1);
+  const cancelled=tripProgress(()=>stops++);
+  cancelled.close();
+  tick(420000);
+  assert.equal(stops,1);
+});
+
+test('journal arriving while the hard stop is queued cannot revive the timer',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let now=0,stops=0;
+  const watch=tripProgress(()=>stops++,()=>now);
+  now=420000;
+  watch.advance({group:'late',kind:'baseline'});
+  assert.equal(watch.canAdd(),false);
+  t.mock.timers.tick(now);
+  assert.equal(stops,1);
+});
+
+test('the strict journal independently refuses late additions but accepts outstanding receipts and cleanup',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  const store={db,schema:'main'};
+  let now=0;
+  const progress=tripProgress(undefined,()=>now);
+  const journal=tripJournal(store,'strict','account',{strict:true,progress});
+  assert.equal(journal.context.progressWatch,true);
+  assert.equal(Object.hasOwn(journal.context,'addDeadlineAt'),false);
+  assert.equal(Object.hasOwn(tripJournal(store,'normal','account').context,'progressWatch'),false);
+  for(const {id:group,checks} of fixture([0,0]).groups)
+    journal.record({kind:'baseline',group,checks,empty:true,ids:[]},false);
+  journal.begin();
+  const add={kind:'intent',group:'group0',action:'add',phase:'business',target:'alpha'};
+  journal.record(add,true);
+  now+=300000;
+  journal.record({...add,kind:'receipt',outcome:'returned'},true);
+  assert.throws(()=>journal.record({...add,group:'group1'},true),/ROUNDTRIP_BUDGET/);
+  journal.record({...add,action:'remove',phase:'cleanup'},true);
+  assert.deepEqual(pendingTrip(store,'strict').events.filter(e=>e.kind==='intent').map(e=>e.action),['add','remove']);
 });
 
 test('kit events survive the service journal and pass strict assessment only on the original normal path',async t=>{
@@ -365,6 +548,9 @@ test('one predeclared five-round sequence binds the same service, project, accou
     const args={...evidence,params,inputs:'input',acceptance:{allVerified:true,fullRegression:true},durationMs:100,
       targets:{android:target},cases:[{project:'android',attempts:[{status:'passed',checks:f.checks,code:{state:'matched'}}]}]};
     assert.deepEqual(assessTrip(args).reasons,[]);
+    assert.equal(assessTrip({...args,durationMs:1800000}).eligible,true);
+    for(const durationMs of [-1,NaN,Infinity,undefined])
+      assert.ok(assessTrip({...args,durationMs}).reasons.includes('budget'));
     for(const edit of [x=>x.cases[0].attempts[0].code.state='unknown',x=>x.audit.restarts++,
       x=>x.audit.complete=false,x=>x.assisted=true,x=>x.cases[0].attempts[0].checks[0]=x.cases[0].attempts[0].checks[1],
       x=>delete x.audit.retries,x=>delete x.assisted,x=>delete x.build,x=>delete x.journal.owner,x=>delete x.params.tripService,
@@ -440,7 +626,7 @@ test('device audit detects sequence gaps, unexplained process changes, tap repla
     writeFileSync(path,frames.map(f=>JSON.stringify(f)).join('\n')+'\n');
     return deviceAudit(path);
   };
-  assert.deepEqual(audit(),{complete:true,restarts:0,retries:0,taps:1,mutations:1});
+  assert.deepEqual(audit(),{complete:true,processState:'stable',explicitRestarts:0,restarts:0,retries:0,taps:1,mutations:1});
   for(const change of [f=>f.pop(),f=>f[2].seq++,f=>f[2].deviceSeq++,f=>f[4].taps++,f=>f[5].kind='processUnknown',f=>f[3].phase='unknown'])
     assert.equal(audit(change).complete,false);
   for(const change of [f=>f.splice(4,0,{...f[4]}),f=>f.splice(1,2,f[2],f[1])]){
@@ -450,7 +636,26 @@ test('device audit detects sequence gaps, unexplained process changes, tap repla
       f.forEach((e,i)=>{e.seq=i+1;if(e.kind!=='mutation')e.deviceSeq=++deviceSeq;});
     }).complete,false);
   }
-  assert.equal(audit(f=>f[5].kind='processChanged').restarts,1);
+  for(const [change,issue] of [[f=>f.pop(),'closure'],[f=>f[2].seq++,'sequence'],
+    [f=>f[2].deviceSeq++,'deviceSequence'],[f=>f[4].taps++,'mutation'],
+    [f=>f[3].phase='unknown','unconfirmed'],[f=>f[3].phase='blocked','blocked'],
+    [f=>f[2].kind='private data','action']])
+    assert.deepEqual(audit(change),{complete:false,auditIssue:issue});
+  const changed=audit(f=>f[5].kind='processChanged');
+  assert.equal(changed.restarts,1);
+  assert.equal(changed.processState,'changed');
+  assert.equal(changed.explicitRestarts,0);
+  const unknown=audit(f=>f[5].kind='processUnknown');
+  assert.equal(unknown.processState,'unknown');
+  assert.equal(unknown.restarts,0);
+  const restart=audit(f=>{
+    f.splice(2,0,{kind:'restart',phase:'start'},{kind:'restart',phase:'done'});
+    let deviceSeq=0;
+    f.forEach((e,i)=>{e.seq=i+1;e.session='fixture';if(e.kind!=='mutation')e.deviceSeq=++deviceSeq;});
+    f[7].kind='processChanged';
+  });
+  assert.equal(restart.restarts,1);
+  assert.equal(restart.explicitRestarts,1);
 });
 
 test('independent timeouts retain safe per-group observations in the aggregate failure',async()=>{
@@ -461,4 +666,123 @@ test('independent timeouts retain safe per-group observations in the aggregate f
     e.message.includes('观察 16 次，命中 0 次')&&e.message.includes('仅屏外标记 15 帧')&&!e.message.includes('private'));
   assert.equal(f.verified,true);
   assert.equal(f.writes.length,0);
+});
+
+test('only the guard check immediately before work replaces the first candidate identity read',async()=>{
+  for(const handoff of [false,true]) {
+    const f=fixture([1,0]),order=[];
+    const scope=f.runtime.withTestData;
+    f.runtime.verifyIdentity=async()=>{order.push('identity');};
+    f.runtime.withTestData=(plan,work)=>scope(plan,async()=>{
+      await f.runtime.verifyIdentity();
+      order.push('begin');
+      return work(f.runtime.verifyIdentity,handoff);
+    });
+    for(const g of f.groups){
+      const candidates=g.candidates,locate=g.locate;
+      g.candidates=async()=>{order.push(g.id);return candidates();};
+      g.locate=async(...args)=>{
+        const result=await locate(...args);
+        if(g===f.groups[0]&&args[0]==='add'&&args[1]==='alpha')result.actionable=false;
+        return result;
+      };
+    }
+    await f.run();
+    assert.deepEqual(order,['identity','begin',...(handoff?[]:['identity']),'group0','identity','group0',
+      'identity','identity','group1','identity']);
+    assert.equal(f.writes.length,4);
+    assert.equal(f.verified,true);
+  }
+});
+
+function openedDetail(g,order) {
+  const {locate,openFromList,owns,read}=g;
+  let page;
+  g.read=async(stage,target)=>{
+    order.push(stage);
+    page='list';
+    return read(stage,target);
+  };
+  g.openFromList=async target=>{
+    assert.equal(page,'list');
+    order.push('open');
+    page=target;
+    return openFromList(target);
+  };
+  g.owns=async target=>{
+    order.push('owner');
+    page='list';
+    return owns(target);
+  };
+  g.locate=async(action,target,phase)=>{
+    order.push(action+' '+phase);
+    return locate(action,target,phase);
+  };
+  g.locateOpened=async target=>{
+    order.push('inspect');
+    assert.equal(page,target);
+    return {...await locate('remove',target,'business'),group:g.id,fresh:true};
+  };
+}
+
+test('one verified list opening per group keeps identical assertions, intents and final membership',async()=>{
+  for(let mask=0;mask<16;mask++){
+    const counts=Array.from({length:4},(_,i)=>mask&(1<<i)?2:0);
+    const old=fixture(counts),f=fixture(counts),order=[];
+    for(const group of f.groups)openedDetail(group,order);
+    f.runtime.verifyIdentity=async()=>{order.push('identity');};
+    await old.run();
+    await f.run();
+    assert.deepEqual(f.events,old.events);
+    assert.deepEqual(f.checks,old.checks);
+    assert.deepEqual(f.writes,old.writes);
+    assert.equal(f.verified,true);
+    assert.deepEqual(order,[...counts.map(()=>'baseline'),...counts.flatMap(()=>[
+      'identity','add business','added','identity','owner','open','inspect','removed'
+    ]),...counts.map(()=>'verified')]);
+  }
+});
+
+test('a fresh detail is mandatory and cleanup always checks ownership and locates separately',async()=>{
+  for(const change of [{fresh:false},{fresh:undefined},{group:'other'},{id:'wrong'},{selected:false},{actionable:false}]){
+    const f=fixture([1]),g=f.groups[0],order=[];
+    openedDetail(g,order);
+    const inspect=g.locateOpened;
+    g.locateOpened=async target=>({...await inspect(target),...change});
+    await assert.rejects(f.run(),/ROUNDTRIP_TARGET/);
+    assert.deepEqual(f.writes.map(x=>x[3]),['business','cleanup']);
+    assert.equal(f.checks.length,2);
+    assert.deepEqual(order.slice(-5),['recovery','owner','remove cleanup','recovery','verified']);
+    assert.equal(f.verified,true);
+  }
+});
+
+test('reuse cannot cross a lost receipt, wrong detail, account switch, denial or abort',async()=>{
+  for(const fault of ['unknown','wrong','switch','denied','abort','journal']){
+    const f=fixture([0]),g=f.groups[0],order=[];
+    openedDetail(g,order);
+    const act=g.act,record=f.runtime.record;
+    if(fault==='unknown')g.act=async(...args)=>{await act(...args);if(args[0]==='add')return 'unconfirmed';};
+    if(fault==='wrong')g.openFromList=async()=>({group:g.id,id:'wrong',fromList:true});
+    if(fault==='switch')f.runtime.verifyIdentity=async()=>{if(f.writes.length)throw Error('switched');};
+    if(fault==='denied')g.owns=async()=>false;
+    if(fault==='abort'||fault==='journal')f.runtime.record=async e=>{
+      await record(e);
+      if(e.kind==='detail'){
+        if(fault==='abort')f.stops.abort();
+        else throw Error('journal');
+      }
+    };
+    if(fault==='unknown'){
+      await f.run();
+      assert.ok(order.includes('remove business'));
+    }else await assert.rejects(f.run());
+    assert.ok(!order.includes('inspect'));
+    if(fault==='wrong')assert.deepEqual(f.writes.map(w=>w[3]),['business','cleanup']);
+    else if(fault!=='unknown')assert.equal(f.writes.length,1);
+  }
+  const invalid=fixture([0]);
+  invalid.groups[0].locateOpened=true;
+  await assert.rejects(invalid.run(),/ADAPTER/);
+  assert.equal(invalid.scopes,0);
 });

@@ -1,10 +1,47 @@
 # 数据授权与恢复
 
+## 日常多轮
+
+仅当用户已授权多次日常正式执行，且服务提供 `dailySeries` 时，按本地普通目录用例和单个平台分别登记。首轮 `run_start` 传顶层 `dailySeries: {limit: 5}` 表示至多五次尝试。按实际授权填写 2 到 100，目标连续通过次数与允许尝试次数分别核算。单次、调试、核实、恢复、团队执行、保留现状和严格 `unattended` 不使用。既有单次任务不能在中断后补登记。
+
+每次都单独核对授权与账号，使用当次 `writeScope`。原运行还在进行时只跟进原编号。结果不明时查原报告和恢复凭据，必要时按原编号单独恢复。只有恢复凭据为 `verified`，且同一对话轮次、同一工程与目录、平台、设备、应用、环境、账号、数据范围和执行方式都保持一致，才可在剩余额度内启动下一次。传 `dailySeries: {limit: 5, previousRunId: 上一次正式运行编号}`，不填恢复或调试编号。去重命中只取原结果。排队已占次数，失败也消耗一次并打断连续性。取消、撤回或达到上限立即结束该序列。用户另行继续时重新核对有效范围。历史恢复证明不能替代当前身份与数据回读。
+
+用户允许失败后自主修复再验时，支持固定代码副本的本地命名用例从首轮起传 `dailySeries: {limit: 3, allowRepair: true}`，上限按实际任务填写。前次正式失败且已核实恢复后，保留业务断言和范围，只修测试代码。检查受影响的入口和反例，刷新 `catalogKey`，沿用首轮设置并带上 `previousRunId`。按新摘要独立验收，不跨修订累计连续通过。不能事后开启、重置次数、回退旧版本或改目录、配置和数据文件。遇到 `WRITE_SERIES_CONFLICT` 保留修订并核对冲突，不能为了沿用旧序列撤销修复。仅授权原版复验时不传 `allowRepair`。
+
+## 数据处理
+
+**按目标使用数据。** 普通功能从当前状态选路径。无历史时走正常查找，已有记录时按身份区分目标。空态、恢复能力和三账号稳定性专项分别核对前提，缺少条件只阻塞依赖项，不清历史凑空态，不用其他场景的结果补齐。恢复专项可以独立验收，每次实际写入仍按授权承担相应的核实和清理责任。
+
+复用同一状态下已经核实的证据，不为选路重复导航。身份、对象、页面或授权变化后重新核对，保留写入前复核和必要的结果回读。写入结果不明时，`lab.route` 的读取返回 `{state:'unconfirmed'}`，仅查证原操作，不能切路径重发。
+
+**新任务保留现状。** 默认恢复。用户明确授权保留本次变更时，先确认服务和工程 kit 都支持。本地普通移动用例单次运行时，在 `run_start` 的 `writeScope` 内传 `disposition:'keep-current'`，并在 `lab.withTestData` 使用相同声明，仍需身份绑定和业务断言。
+
+```ts
+await lab.withTestData({
+  device, account: readAccount, label: '保留新建记录', capture: readList,
+  disposition: 'keep-current',
+  verifyCurrent: async before => matchesExpectedChange(before, await readList(), target),
+}, async () => {
+  await createRecord(target)
+  await lab.check({label:'新记录可见', actual:await isVisible(target), expected:true})
+})
+```
+
+`verifyCurrent(before)` 独立只读核对目标和影响范围，身份匹配、业务成功且回读严格为 `true` 才记录 `kept`。已经开始变更后，失败、身份不明或核实未完成就保留待办，不自动还原或重发。单端用 `accountTag` 或 `identityRunId`，多端用不同的 `accountTags`。共享账号或数据、账号池、团队、专项往返、原运行恢复、桌面勾选及旧 kit 均不能沿用此模式。不要同时传 `verify`、`restore`、`owns` 或 `baseline`。缺条件时暂停相关写入，不擅自改为清理。
+
+**已结束的普通写入。** 用户明确要保留现状且有原待办时，仅在原会话针对原设备、应用、环境和账号做本地单端只读核验。在 `writeScope` 同时传原 `verifyRunId` 和 `disposition:'keep-current'`。用 `lab.verifyTestData({device, account, label, disposition:'keep-current', verifyCurrent:async () => checkCurrentState()})`，无参回调独立读取并确认目标现状。不能传恢复方法或 `recoverRunId`。未查清就保留待办。核实为 `kept` 也不能改判原失败或声称原数据已恢复。
+
+以上两种运行都查 `run_report` 的 `acceptance.retention.confirmed`，仅为真才报告已核实并保留现状。业务断言和正式验收结果另查。
+
+**已结束的集合往返。** 用户明确要求保留现状时，停止清理。对已结束且仍有待办的本地单账号无人值守集合往返，在原会话调用 `run_keep_state({runId,decision:"keep-current"})`，使用最初正式运行编号。它不访问设备，核对原应用、设备、账号待办和操作日志。仅在无悬挂的新增、每次增删均有配对且明确返回时登记 kept，允许下次重新授权后重新读取基线。没有增删的组不要求与旧数量相等。已知的清理回执不等于业务取消通过。未知结果、共享数据、换号批次、运行中和未授权时不按此路径处理。不得用它绕过失败、代替恢复证明或重放写入。
+
 新版 kit 的 `withTestData` 可传 `prepare`，定义与 `lab.ensure` 相同的前提。仅在初始写入范围预检通过后、首次绑定身份前调用。可用于已授权的会话准备，不在该阶段修改业务数据。仍须用真实身份通过正式授权和基线核验。后续身份复查、验证和原运行清理都不会重新调用准备方法。若身份变化，停止相关写入。
 
-普通清理的 `verify` 仅在确认原状态不一致且可核实归属时返回 `false`。读不清时抛错或在新版 kit 中返回 `undefined`，保留保护。已恢复返回 `true`，禁止为获取成功结果重复清理。新版 `withTestData` 和 `withRestore` 均可传 `owns(before)` 独立核对本次变更的归属。提供后只有明确返回 `true` 才会调用 `restore`。旧工程继续在恢复方法内核实目标。
+普通清理的 `verify` 仅在确认原状态不一致且可核实归属时返回 `false`。读不清时抛错或在新版 kit 中返回 `undefined`，保留保护。回读确认已恢复才返回 `true`，用户允许保留现状也不能伪造恢复结果。新版 `withTestData` 和 `withRestore` 均可传 `owns(before)` 独立核对本次变更的归属。提供后只有明确返回 `true` 才会调用 `restore`。旧工程继续在恢复方法内核实目标。
 
-- 用户已授权的测试范围内，主动完成新增、编辑、删除、删除确认及测试后的清理。沿用本次任务已有授权，不重复问，不让用户手动删除。优先创建可识别的测试数据，记录原始基线与本次创建的唯一标识，避免按名称或数量批量删除。用 run_start.writeScope 指定 projects 和有效的 identityRunId 或 testAccountTag 生成的 accountTag，选定设备和应用。用 lab.withTestData({device,account,label,capture,restore,verify},work) 执行业务步骤。将删除作为测试目标时，在 work 内实际删除并断言，再独立核对最终状态。清理成功不能代替业务断言。
+详情已显示变更、列表仍与原集合相同时，旧列表可能来自缓存。把这种冲突加入恢复方法的反例。先留证，独立重读同一对象与列表，按业务要求核实[刷新后的真实增量](devices.md#手势回执丢失)。两处仍矛盾时不能返回 `true`。若历史恢复回执与新证据冲突，保留原记录，按新证据报告残留，只在核实归属后清理。不得用刷新后的结果覆盖正常路径的同步失败。
+
+- 用户已授权的测试范围内，主动完成新增、编辑、删除、删除确认及约定的收尾。沿用本次任务已有授权，不重复问，不让用户手动删除。优先创建可识别的测试数据，记录原始基线与本次创建的唯一标识，避免按名称或数量批量删除。用 run_start.writeScope 指定 projects 和有效的 identityRunId 或 testAccountTag 生成的 accountTag，选定设备和应用。用 lab.withTestData({device,account,label,capture,restore,verify},work) 执行业务步骤。将删除作为测试目标时，在 work 内实际删除并断言，再独立核对最终状态。清理成功不能代替业务断言。
 
 - 在耗时导航前调用 withTestData。运行器先核对授权和目标，初始读取后在变更前再次核实身份。account 每次读取当前真实标识。有同等可靠、无需切页的设备会话身份来源时可传 currentAccount，实时读取同一标识，无法读取返回 undefined 回退到 account。不要返回预设账号、上次缓存或独立于设备的接口账号。WRITE_TARGET 核对设备、应用、环境和操作模式，WRITE_ACCOUNT 核对登录身份，WRITE_SCOPE_EXPIRED 先查本次写入与恢复状态。未曾变更时在有效任务范围内重新启动，不按恢复任务处理。
 

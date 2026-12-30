@@ -1212,7 +1212,7 @@ demo-shop/
 
 ### 历史记录说明
 
-以下记录保留当时的测试环境和数据。当前驱动以[最新实测](TEST_LAB_SPIKE.md)为准。
+以下记录保留当时的测试环境和数据。Appium 与 WDA 相关参数仅适用于历史验收。当前移动测试使用 [agent-device](TEST_LAB_DEVICE.md)，结果见[交付台账](TEST_LAB_DELIVERY.md#autonomy-plan)。
 
 ### 设备占用卡实测（2026-12-11）
 

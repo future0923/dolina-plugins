@@ -5,6 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {indexSuite,locatorEdit,publishLocator} from './code-index.mjs';
 import {readSuite,suiteDigest} from './team-files.mjs';
 import {baseline,proof,verified as coversOriginal} from './project-lessons.mjs';
+import {currentDiagnoses} from './workflow.mjs';
 import {readSuiteLease,editSuite} from './resource-lock.mjs';
 
 const scope=()=>Error('REPAIR_SCOPE · 需要原会话、原始失败和可独立只读重跑的单项目完整范围');
@@ -32,7 +33,7 @@ function writeObserved(service,report){
     LIMIT 1`).get(report.run.runId);
 }
 
-function original(service,args,source){
+function original(service,args,source,diagnosisId){
   const {runId,caseId,identity,effect}=args;
   const report=service.report(runId),p=JSON.parse(service.row(runId).params);
   const platform=p.projects[0];
@@ -48,8 +49,12 @@ function original(service,args,source){
   if(writeObserved(service,report))throw Error('REPAIR_WRITE · 检测到变更或恢复记录，请先查证副作用，不在副本重放');
   if(report.diagnoses.some(d=>d.category==='product'&&d.verified?.length))
     throw Error('REPAIR_ASSERTION · 已有产品问题证据，保留原始失败并核实影响');
-  const diagnosis=report.diagnoses.find(d=>d.caseId===caseId&&d.sourceConversation===source&&d.category==='test'&&d.verified.length);
-  if(!diagnosis)throw Error('REPAIR_DIAGNOSIS · 先用 diagnosis_save 记录该用例已核实的测试代码问题');
+  const eligible=currentDiagnoses(report.diagnoses).filter(d=>d.caseId===caseId&&d.sourceConversation===source&&
+    d.category==='test'&&d.verified.length&&!d.missing?.length);
+  if(diagnosisId===undefined&&eligible.length>1)
+    throw Error('REPAIR_DIAGNOSIS · 同一用例有多项测试问题，请用 diagnosisId 指定对应的 diagnosisReview.items[].id');
+  const diagnosis=diagnosisId===undefined?eligible[0]:eligible.find(d=>d.id===diagnosisId);
+  if(!diagnosis)throw Error('REPAIR_DIAGNOSIS · 核对当前证据，用 diagnosis_save 记录该用例已核实且无证据缺口的测试代码问题');
   const required=[...p.requiredChecks??[],...p.requiredChecksByProject?.[platform]??[]];
   if(identity===effect||![identity,effect].every(label=>required.includes(label)))throw Error('REPAIR_CHECKS · 请分别指定原必验项中的对象身份与业务效果');
   return {report,p,diagnosis};
@@ -86,8 +91,7 @@ function unbound(cases){
 
 function refresh(service,record,source){
   const {draft}=record;
-  const {report,p,diagnosis}=original(service,draft,source);
-  if(diagnosis.id!==draft.diagnosis)throw changed();
+  const {report,p}=original(service,draft,source,draft.diagnosis);
   if(record.originalSignature)collect(service,record,report);
   return p;
 }
@@ -95,7 +99,7 @@ function refresh(service,record,source){
 function prepare(service,args,source){
   const {runId,caseId,helper,from,to,identity,effect}=args;
   if(args.id!==undefined||[runId,caseId,helper,from,to,identity,effect].some(v=>typeof v!=='string'||!v.trim()))throw scope();
-  const {report,diagnosis}=original(service,args,source);
+  const {report,diagnosis}=original(service,args,source,args.diagnosisId);
   const lease=readSuiteLease(service,service.tests);
   try{
     const root=lease.root,suite=read(root),before=suiteDigest(suite);
@@ -207,13 +211,17 @@ export function caseRepair(service,args,source,host,project){
       // A lost prepare reply must not create a second runnable copy. Rebuild
       // and validate the current evidence before reusing an existing id.
       const draft=record.draft;
-      const prior=db.prepare(`SELECT id FROM drafts WHERE owner=? AND
+      // Recording another diagnosis must not create a second runnable copy
+      // of exactly the same change, even under a different issue key.
+      const prior=db.prepare(`SELECT id,json_extract(body,'$.draft.diagnosis') AS diagnosis FROM drafts WHERE owner=? AND
         json_extract(body,'$.draft.state')='prepared' AND json_extract(body,'$.draft.runId')=? AND
-        json_extract(body,'$.draft.caseId')=? AND json_extract(body,'$.draft.diagnosis')=? AND
+        json_extract(body,'$.draft.caseId')=? AND
         json_extract(body,'$.draft.before')=? AND json_extract(body,'$.draft.after')=? AND
         json_extract(body,'$.draft.helper')=? AND json_extract(body,'$.draft.identity')=? AND
-        json_extract(body,'$.draft.effect')=? LIMIT 1`).get(owner,draft.runId,draft.caseId,draft.diagnosis,
+        json_extract(body,'$.draft.effect')=? LIMIT 1`).get(owner,draft.runId,draft.caseId,
           draft.before,draft.after,draft.helper,draft.identity,draft.effect);
+      if(prior&&prior.diagnosis!==draft.diagnosis)
+        throw Error('REPAIR_DIAGNOSIS · 相同修改已有候选，请用 status 核实原候选 '+prior.id+'，不要重复安排复验');
       if(prior)draft.id=prior.id;
       else db.prepare('INSERT INTO drafts VALUES(?,?,?)').run(draft.id,owner,JSON.stringify(record));
       db.exec('COMMIT');

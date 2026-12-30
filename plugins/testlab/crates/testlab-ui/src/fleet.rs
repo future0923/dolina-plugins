@@ -27,6 +27,7 @@ type Screenshot = Arc<gpui_kit::Image>;
 #[derive(Default)]
 pub(crate) struct DeviceShots {
     on_entry: bool,
+    visible_phones: Option<HashSet<DeviceKey>>,
     registered: HashSet<DeviceKey>,
     loading: HashMap<DeviceKey, Arc<()>>,
     images: HashMap<DeviceKey, (u64, Option<Screenshot>)>,
@@ -47,8 +48,8 @@ impl DeviceShots {
         self.on_entry = true;
     }
 
-    // Consume explicit visits and successful registrations once. Inventory
-    // polling alone must never initiate a physical screenshot.
+    // Only an explicit visit, registration or new connection on the visible
+    // page can request a phone preview. An unchanged poll never captures.
     pub(crate) fn refresh(&mut self, overview: &Overview) -> Vec<DeviceKey> {
         let online = overview
             .devices
@@ -66,10 +67,20 @@ impl DeviceShots {
         self.loading.retain(|key, _| online.contains_key(key));
         let on_entry = std::mem::take(&mut self.on_entry);
         let registered = std::mem::take(&mut self.registered);
+        let previously_visible = if on_entry || self.visible_phones.is_some() {
+            self.visible_phones
+                .replace(online.keys().cloned().collect())
+        } else {
+            None
+        };
         online
             .into_iter()
             .filter_map(|(key, d)| {
-                (d.live_phone() && (on_entry || registered.contains(&key))).then_some(key)
+                let connected = previously_visible
+                    .as_ref()
+                    .is_some_and(|seen| !seen.contains(&key));
+                (d.live_phone() && (on_entry || registered.contains(&key) || connected))
+                    .then_some(key)
             })
             .collect()
     }
@@ -87,6 +98,14 @@ impl DeviceShots {
 }
 
 impl Device {
+    fn connection_hint(&self) -> Option<&'static str> {
+        match self.state.as_str() {
+            "no-adb" => Some("待调试"),
+            "unauthorized" => Some("待授权"),
+            "no-permissions" => Some("无权限"),
+            _ => None,
+        }
+    }
     fn key(&self) -> DeviceKey {
         (self.platform.clone(), self.id.clone())
     }
@@ -155,7 +174,7 @@ fn decode_shot(reply: Value, physical: bool) -> Option<Screenshot> {
 
 fn phone(d: &Device, shots: &DeviceShots, cx: &mut Context<Dashboard>) -> AnyElement {
     let image = d.shot(shots);
-    let offline = d.state == "offline";
+    let offline = d.state == "offline" || d.connection_hint().is_some();
     let loading = d.capturing(shots);
     let mut screen = div()
         .relative()
@@ -180,7 +199,9 @@ fn phone(d: &Device, shots: &DeviceShots, cx: &mut Context<Dashboard>) -> AnyEle
         );
     } else if offline || image.is_none() {
         let ink = gpui_kit::rgb(0xbdbdc5);
-        let (icon, label) = if offline {
+        let (icon, label) = if let Some(label) = d.connection_hint() {
+            (Lucide::Smartphone, label)
+        } else if offline {
             (Lucide::Monitor, "离线")
         } else if loading {
             (Lucide::RefreshCw, "截图中…")
@@ -311,7 +332,7 @@ fn card(
         "creating" => ("创建中", theme::ACCENT_TEXT),
         "booting" if is_resetting => ("正在重置", theme::ACCENT_TEXT),
         "booting" => ("启动中", theme::ACCENT_TEXT),
-        _ => ("离线", theme::MUTED),
+        _ => (d.connection_hint().unwrap_or("离线"), theme::MUTED),
     };
     let mut acts = h_flex().flex_wrap().gap(px(6.)).pt(px(12.));
     if d.state == "busy" {
@@ -745,7 +766,7 @@ pub(super) fn grid(page: &Page, width: f32, cx: &mut Context<Dashboard>) -> AnyE
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("添加设备"),
             )
-            .child(muted("新建模拟器，或登记一台真机")),
+            .child(muted("新建模拟器，或重新添加设备")),
         Select::Devices,
         cx,
     ));
@@ -806,13 +827,17 @@ impl Dashboard {
         if matches!(d.state.as_str(), "idle" | "busy") {
             add("刷新截图", Lucide::RefreshCw, "refresh");
         }
-        if d.state == "offline" {
+        if d.state == "offline" || d.connection_hint().is_some() {
             add("重新检测", Lucide::RefreshCw, "probe");
-            if d.kind == "simulator" || (d.kind == "emulator" && d.managed) {
+            if d.can_start
+                .unwrap_or(d.kind == "simulator" || (d.kind == "emulator" && d.managed))
+            {
                 add("启动", Lucide::Play, "start");
             }
         }
-        add("网络采集…", Lucide::Server, "network");
+        if d.connection_hint().is_none() {
+            add("网络采集…", Lucide::Server, "network");
+        }
         if d.maintenance_allowed("unregister") {
             add("移除真机", Lucide::Trash, "unregister");
         }
@@ -926,6 +951,9 @@ impl Dashboard {
             {
                 continue;
             }
+            if d.connection_hint().is_some() {
+                continue;
+            }
             if action == "register" || simulator {
                 let eligible = if simulator {
                     matches!(
@@ -956,7 +984,11 @@ impl Dashboard {
             ));
         }
         if lines.is_empty() {
-            let message = if simulator { "没有可登记的模拟器" } else { "没有可选设备或已安装的系统镜像" };
+            let message = match action {
+                "registerSimulator" => "模拟器自动显示，暂无可重新添加的模拟器",
+                "register" => "已连接的真机会自动显示，请检查手机的调试和授权状态",
+                _ => "没有可用的系统镜像",
+            };
             w.push_notification(message, cx);
             return;
         }
@@ -1124,7 +1156,7 @@ impl Dashboard {
         let resetting = args["action"] == "reset";
         let detaching = args["action"] == "detach";
         let removing = detaching || args["action"] == "unregister";
-        if deleting || resetting || removing {
+        let removed = if deleting || resetting || removing {
             let Some(device) = page.overview.devices.iter().find(|d| {
                 args["platform"] == d.platform
                     && args["id"] == d.id
@@ -1137,7 +1169,10 @@ impl Dashboard {
             page.shots.registered.remove(&key);
             page.shots.loading.remove(&key);
             page.shots.images.remove(&key);
-        }
+            (deleting || removing).then_some(key)
+        } else {
+            None
+        };
         if creating {
             if !page.begin_simulator(&args) {
                 cx.notify();
@@ -1152,6 +1187,11 @@ impl Dashboard {
         } else {
             page.device_message = Some("正在处理设备…".into());
         }
+        // Discard all pre-write reads, including pending platform polls.
+        // The completion below always requests an authoritative replacement.
+        page.fleet_request += 1;
+        page.fleet_loading = false;
+        page.reconnecting.remove(&Some(Section::Devices));
         page.device_busy = true;
         let slot = open.slot.clone();
         let target = target.clone();
@@ -1204,6 +1244,14 @@ impl Dashboard {
                 match result {
                     Ok(reply) => {
                         page.device_message = None;
+                        if let Some((platform, id)) = removed {
+                            let data = Arc::make_mut(&mut page.overview);
+                            data.devices.retain(|d| d.platform != platform || d.id != id);
+                            if deleting {
+                                data.candidates.retain(|d| d.platform != platform || d.id != id);
+                            }
+                            cx.notify();
+                        }
                         if creating {
                             page.simulator_created(&reply);
                         } else if let Some(key) = registering
@@ -1394,6 +1442,9 @@ fn polling_never_captures_or_restores_a_disconnected_phone() {
     overview.devices[0].state = "offline".into();
     assert!(shots.refresh(&overview).is_empty());
     assert!(shots.loading.is_empty());
+    overview.devices[0].state = "idle".into();
+    assert_eq!(shots.refresh(&overview), std::slice::from_ref(&key));
+    assert!(shots.refresh(&overview).is_empty());
     let current = Arc::new(());
     shots.loading.insert(key.clone(), current.clone());
     shots.finish(key.clone(), &stale, None);

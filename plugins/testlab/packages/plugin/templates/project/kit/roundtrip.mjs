@@ -1,6 +1,16 @@
+import {classifyCandidatePage} from './pages.mjs';
+
 // One write scope for independent collection groups. Object identities stay in
 // the private sink. Public assertions use fixed labels and comparison outcomes.
 const valid = id => typeof id==='string' && !!id.trim();
+const candidateIssues={
+  'not-arrived':'当前为其他页面，核对导航',
+  unknown:'页面或候选证据不足，重新核实当前状态',
+  loading:'目标页仍在加载，核对加载进度',
+  'load-failed':'目标页加载失败，检查加载错误',
+  empty:'目标页显示空态，核对数据前提',
+  'no-candidate':'当前范围内没有合格候选，核对筛选条件与排除项',
+};
 function requireProof(ok,code) {
   if(!ok)throw Error('ROUNDTRIP_'+code);
 }
@@ -91,6 +101,10 @@ function freezeGroups(groups) {
       requireProof(typeof g[name]==='function','ADAPTER');
       group[name]=g[name].bind(g);
     }
+    if(g.locateOpened!==undefined) {
+      requireProof(typeof g.locateOpened==='function','ADAPTER');
+      group.locateOpened=g.locateOpened.bind(g);
+    }
     return group;
   });
 }
@@ -102,6 +116,24 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
       .every(name=>typeof runtime?.[name]==='function'),'PLAN');
   const {signal,compareMembership,selectCandidate}=runtime;
   const before=new Map();
+  const candidateFailures=new Map();
+  // Avoid spending the recovery window on a group that can no longer
+  // dispatch. The service still enforces the cutoff at each add intent.
+  let budgetFailure;
+  function endAdditions() {
+    budgetFailure=Error('ROUNDTRIP_BUDGET · 服务已停止新增，剩余组未执行，转入恢复核验');
+    throw budgetFailure;
+  }
+  async function checkAddBudget() {
+    active();
+    if(runtime.canAdd) {
+      let allowed;
+      await guarded(async()=>{allowed=await runtime.canAdd();});
+      if(allowed!==true)endAdditions();
+    }
+    const until=runtime.addDeadlineAt?.();
+    if(until!==undefined && (!Number.isFinite(until)||Date.now()>=until))endAdditions();
+  }
   let pending, verifyIdentity, stopped=false;
 
   // Failed identity or journal checks abort the whole scope, even if the
@@ -110,13 +142,17 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     signal?.throwIfAborted();
     requireProof(!stopped,'STOPPED');
   };
-  async function guarded(operation) {
+  async function guarded(operation,adding=false) {
     active();
     try {await operation();}
-    catch(error) {stopped=true;throw error;}
+    catch(error) {
+      if(adding && error?.code==='ROUNDTRIP_BUDGET')endAdditions();
+      stopped=true;
+      throw error;
+    }
     active();
   }
-  const record=event=>guarded(()=>runtime.record(event));
+  const record=event=>guarded(()=>runtime.record(event),event.kind==='intent'&&event.action==='add');
   const identity=()=>guarded(()=>verifyIdentity());
 
   async function read(g,stage,target) {
@@ -148,15 +184,32 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     requireProof(actual==='match','MISMATCH');
   }
 
-  async function select(g) {
+  async function select(g,justVerified) {
     const exclude=[...before.get(g.id),...g.excludeIds];
+    const blocked=async(status)=>{
+      const reason=candidateIssues[status];
+      if(reason)candidateFailures.set(g,reason);
+      const label='存在唯一可操作的候选对象'+(reason?'（'+reason+'）':'');
+      await runtime.precondition({label,expected:true,actual:false});
+      throw Error('ROUNDTRIP_CANDIDATES'+(reason?' · '+reason:''));
+    };
     for(let i=0;i<3;i++) {
-      await identity();
-      active();
+      await checkAddBudget();
+      // The real write guard checked the account after baseline capture.
+      // Share that boundary only with the very first candidate read. Never
+      // carry it over a project callback, failed group or candidate retry.
+      if(!justVerified||i>0) {
+        await identity();
+        await checkAddBudget();
+      }
       // Visiting a detail invalidates the candidate frame. Reacquire it.
       const batch=await g.candidates();
-      active();
+      await checkAddBudget();
       requireProof(batch?.group===g.id,'CANDIDATES');
+      if(batch.page!==undefined) {
+        const state=classifyCandidatePage(batch);
+        if(state.action!=='select')return blocked(state.status);
+      }
       const pick=selectCandidate({complete:batch.complete,rows:batch.rows,exclude,
         key:r=>r?.id,eligible:r=>{
           if(runtime.exclude) {
@@ -166,6 +219,10 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
           }
           return r.eligible;
         }});
+      if(batch.page!==undefined) {
+        const state=classifyCandidatePage(batch,pick);
+        if(state.action!=='verify')return blocked(state.status);
+      }
       if(pick.status!=='selected')break;
       const target=pick.id;
       const detail=await g.locate('add',target,'business');
@@ -174,8 +231,7 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
       if(!detail.selected&&detail.actionable)return target;
       exclude.push(target);
     }
-    await runtime.precondition({label:'存在唯一可操作的候选对象',expected:true,actual:false});
-    throw Error('ROUNDTRIP_CANDIDATES');
+    return blocked();
   }
 
   async function dispatch(g,target,action,phase) {
@@ -198,7 +254,7 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     if(failure)throw failure;
   }
 
-  async function remove(phase) {
+  async function confirmOwner() {
     requireProof(pending?.action==='add','REMOVE_REPLAY');
     const {g,target}=pending;
     await identity();
@@ -206,8 +262,14 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     const owned=await g.owns(target);
     active();
     requireProof(owned===true,'OWNERSHIP');
-    const detail=await g.locate('remove',target,phase);
+  }
+
+  async function remove(phase,opened=false) {
+    if(!opened)await confirmOwner();
+    const {g,target}=pending;
+    const detail=opened?await g.locateOpened(target):await g.locate('remove',target,phase);
     active();
+    if(opened)requireProof(detail?.group===g.id&&detail.fresh===true,'TARGET');
     requireProof(detail?.id===target&&detail.selected===true&&detail.actionable===true,'TARGET');
     await dispatch(g,target,'remove',phase);
   }
@@ -219,18 +281,24 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     await check(label,matches(g,ids,kind==='added'?[target]:[]));
   }
 
-  async function execute(g) {
-    const target=await select(g);
+  async function execute(g,justVerified) {
+    const target=await select(g,justVerified);
+    await checkAddBudget();
     const [added,opened,removed]=g.checks;
     await dispatch(g,target,'add','business');
     await membership(g,target,'added',added);
     active();
+    // Observe the normal return before any identity navigation. A capable
+    // adapter can recheck ownership on the list, open once, then validate
+    // the live detail again without leaving it. Never reuse the old frame.
+    const openedForRemoval=!!g.locateOpened&&!pending.unknown;
+    if(openedForRemoval)await confirmOwner();
     const detail=await g.openFromList(target);
     active();
     requireProof(detail?.group===g.id&&detail.fromList===true&&valid(detail.id),'DETAIL');
     await record({kind:'detail',group:g.id,label:opened,target:detail.id,expectedTarget:target});
     await check(opened,detail.id===target?'match':'mismatch');
-    await remove('business');
+    await remove('business',openedForRemoval);
     await membership(g,target,'removed',removed);
     pending=undefined;
   }
@@ -257,7 +325,7 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     return true;
   }
 
-  async function work(verify) {
+  async function work(verify,verifiedAtBegin=false) {
     active();
     verifyIdentity=verify??runtime.verifyIdentity;
     requireProof(typeof verifyIdentity==='function','IDENTITY');
@@ -267,6 +335,8 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
     // card titles, method parameters or identifiers from a private scope.
     function failed(error,index,cleanup=false) {
       failures.push(error);
+      const issue=candidateFailures.get(groups[index]);
+      if(issue)observations.push('第 '+(index+1)+' 组操作前，'+issue);
       const p=error?.waitProgress;
       const count=n=>Number.isSafeInteger(n)&&n>=0&&n<=1000000;
       if(!p||!count(p.completed)||!count(p.matched)||p.matched>p.completed)return;
@@ -276,9 +346,13 @@ export async function runRoundTrip({groups:input,requireEmpty=false,...scope},ru
       observations.push('第 '+(index+1)+' 组'+stage+'，观察 '+p.completed+' 次，命中 '+p.matched+' 次'+extra);
     }
     for(const [index,g] of groups.entries()) {
-      try {await execute(g);}
+      try {await execute(g,index===0&&verifiedAtBegin===true);}
       catch(error) {
         failed(error,index);
+        if(budgetFailure && error===budgetFailure) {
+          observations.unshift('第 '+(index+1)+' 组操作前，'+error.message);
+          break;
+        }
         if(stopped||signal?.aborted)break;
         if(pending) {
           try {if(!await reconcile())break;}

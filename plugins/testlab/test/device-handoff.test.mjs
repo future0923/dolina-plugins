@@ -22,7 +22,7 @@ const iosId='00000000-1234567890ABCDEF';
 const android={androidDevice:'one',appId:target.app,projects:['android']};
 const clean={stopped:true,mode:'graceful',cleanupConfidence:'known',providerReleases:{status:'completed',pending:[]},
   claimsOrphaned:[],claimsUnattributable:[],claimsSuperseded:[]};
-function fixture(t) {
+function fixture(t,driver) {
   const root=mkdtempSync(join(tmpdir(),'tl-handoff-')),project=join(root,'suite'),data=join(root,'data');
   mkdirSync(project);
   symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
@@ -35,23 +35,25 @@ function fixture(t) {
   service.inventory=async()=>({devices});
   service.probeInstallation=async()=>({state:'installed'});
   service.ensureAndroidScreen=async()=>{};
+  service.androidState={androidForeground:async()=>true,androidNetwork:async()=>undefined};
   service.iosDriver=async()=>({state:'matched',path:'/mock/driver.xctestrun'});
   service.verifyIOSSnapshot=async()=>{};
   const entry=stageDeviceStub(data);
-  writeFileSync(entry,`
+  writeFileSync(entry,driver??`
     export const state={calls:[],stop:${JSON.stringify(clean)},page:'original'};
     export const ensureDaemon=async({stateDir})=>{
       state.dirs??=[]; state.dirs.push(stateDir);
       return {started:true,stateDir,daemon:{pid:process.pid}};
     };
     export const stopDaemon=async c=>state.shutdown?state.shutdown(c):state.stop;
-    export const createAgentDeviceClient=()=>({
-      apps:{open:async()=>{}},sessions:{close:async()=>{}},
+    export const createAgentDeviceClient=options=>({
+      apps:{open:async target=>{state.onOpen?.(options,target);}},
+      sessions:{close:async()=>state.onClose?.()},
       capture:{snapshot:async()=>{
         await state.beforeRead?.();
         return {nodes:[{identifier:'go',ref:'n1',label:state.page}]};
       },screenshot:async()=>{throw Error('SENSITIVE_SCREEN');}},
-      command:{back:async()=>{state.calls.push('back');await state.back?.();}},
+      command:{appState:async()=>state.appState,back:async()=>{state.calls.push('back');await state.back?.();}},
       interactions:{scroll:async()=>state.calls.push('scroll'),press:async()=>state.calls.push('tap')}
     });
   `);
@@ -300,6 +302,246 @@ for(const fault of ['throw','forced','pending'])test('handoff isolates a failed 
   lockDevice(service,'ios',iosId)();
 });
 
+for(const initial of [true,false])test('Android exploration releases a '+(initial?'foreground':'background')+' app without stopping it',async t=>{
+  const {service,sdk,claim}=fixture(t);
+  const {state}=await sdk;
+  let front=initial,owned=false;
+  const log=[];
+  const check=(serial,app)=>{
+    assert.equal(serial,target.device);
+    assert.equal(app,target.app);
+  };
+  service.androidState={
+    androidForeground:async(serial,app)=>{check(serial,app);log.push('foreground');return front;},
+    androidBringToFront:async(serial,app)=>{check(serial,app);log.push('bring');return front=true;},
+    androidNetwork:async()=>undefined,
+  };
+  state.onOpen=(_,request)=>{
+    assert.equal(request.platform,'android');
+    assert.equal(request.serial,target.device);
+    assert.equal(request.snapshot,false);
+    owned=!!request.app;
+    log.push(owned?'launch':'attach');
+  };
+  // Match agent-device: closing a session launched with an app stops it.
+  state.onClose=()=>{log.push('close');if(owned)front=false;};
+  state.beforeRead=()=>log.push('snapshot');
+  const {sessionId}=await explore.start(service,target,'owner');
+  assert.throws(claim,/设备已被占用/);
+  await explore.manage(service,{sessionId,action:'end'},'owner');
+  claim();
+  assert.equal(front,true);
+  assert.deepEqual(log,['foreground',...initial?[]:['bring'],'attach','foreground','snapshot','close']);
+});
+
+test('Android exploration never falls back to an owned launch on uncertain foreground or attach failure',async t=>{
+  const {service,sdk,claim}=fixture(t);
+  const {state}=await sdk;
+  for(const fault of ['missing-probe','unknown','bring-failed','attach-failed','changed']){
+    let reads=0;
+    const log=[];
+    service.androidState=fault==='missing-probe'?undefined:{
+      androidForeground:async()=>fault==='unknown'?undefined:fault!=='bring-failed'&&++reads===1,
+      androidBringToFront:async()=>false,
+      androidNetwork:async()=>undefined,
+    };
+    state.onOpen=(_,request)=>{
+      log.push(request.app?'launch':'attach');
+      if(fault==='attach-failed')throw Error('attach failed');
+    };
+    state.onClose=()=>log.push('close');
+    state.beforeRead=()=>log.push('snapshot');
+    await assert.rejects(explore.start(service,target,'owner'),
+      fault==='attach-failed'?/attach failed/:/ANDROID_FOREGROUND_UNVERIFIED/);
+    assert.deepEqual(log,['attach-failed','changed'].includes(fault)?['attach','close']:[]);
+    assert.equal(explore.exploring(service,'android',target.device),undefined);
+    claim();
+  }
+});
+
+test('explicit Android exploration activities retain their requested launch target',async t=>{
+  const {service,sdk}=fixture(t);
+  const {state}=await sdk;
+  const opened=[];
+  state.onOpen=(_,request)=>opened.push([request.app,request.activity]);
+  const {sessionId}=await explore.start(service,{...target,activity:'.Details'},'owner');
+  await explore.manage(service,{sessionId,action:'end'},'owner');
+  assert.deepEqual(opened,[[target.app,'.Details']]);
+});
+
+// The preflight runs in the service. The kit runs in a separate Playwright
+// worker. Simulate the app process outside both so that a session close has
+// the same observable effect as on an owned agent-device iPhone session.
+function iphoneFixture(t) {
+  const ctx=fixture(t,`
+    import {appendFileSync,existsSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+    export const state={dirs:[]};
+    const running=new URL('./running',import.meta.url);
+    const log=(action,session)=>appendFileSync(new URL('./events',import.meta.url),
+      JSON.stringify({action,session,pid:process.pid})+'\\n');
+    export const ensureDaemon=async({stateDir})=>{
+      state.dirs.push(stateDir);
+      return {started:true,stateDir,daemon:{pid:process.pid}};
+    };
+    export const stopDaemon=async()=>{log('stop');return ${JSON.stringify(clean)};};
+    export const createAgentDeviceClient=({session})=>{
+      const appBundleId=${JSON.stringify(target.app)};
+      const device_udid=${JSON.stringify(iosId)};
+      const check=()=>{
+        if(!existsSync(running)||readFileSync(running,'utf8')!==session)throw Error('no live app session');
+      };
+      return {
+        apps:{open:async request=>{
+          if(request.app!==appBundleId||request.udid!==device_udid)throw Error('wrong target');
+          log('open',session);
+          writeFileSync(running,session);
+          return {appBundleId};
+        }},
+        command:{appState:async()=>{
+          check();
+          log('state',session);
+          return {platform:'ios',device_udid,appBundleId,source:'runner',state:'runningForeground'};
+        }},
+        capture:{snapshot:async()=>{
+          check();
+          log('snapshot',session);
+          if(state.failRead)throw Error('read failed');
+          return {appBundleId,nodes:[{identifier:'go',ref:'n1',label:'original'}]};
+        },screenshot:async()=>{throw Error('SENSITIVE_SCREEN');}},
+        sessions:{close:async()=>{log('close',session);rmSync(running,{force:true});}}
+      };
+    };
+  `);
+  delete ctx.service.verifyIOSSnapshot;
+  const dir=new URL('.',pathToFileURL(ctx.entry));
+  return {...ctx,assertRetained(worker){
+    const events=readFileSync(new URL('events',dir),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+    assert.deepEqual(events.filter(e=>!['state','snapshot'].includes(e.action)).map(e=>e.action),['open','stop']);
+    const session=readFileSync(new URL('running',dir),'utf8');
+    assert.ok(session);
+    assert.ok(events.filter(e=>e.action!=='stop').every(e=>e.session===session));
+    const reads=events.filter(e=>e.action==='snapshot');
+    assert.ok(reads.some(e=>e.pid===process.pid),'service read the app');
+    if(worker)assert.ok(reads.filter(e=>e.pid!==process.pid).length>=2,'both worker reads reached the app');
+    lockDevice(ctx.other,'ios',iosId)();
+  }};
+}
+
+test('iPhone preflight and successive kit handles share one app session until daemon release',{timeout:25000},async t=>{
+  const {project,service,start,assertRetained}=iphoneFixture(t);
+  cpSync(join(pkg,'templates/project/kit'),join(project,'kit'),{recursive:true});
+  writeFileSync(join(project,'demo.spec.ts'),`
+    import {test,openDevice} from './kit/index.ts';
+    test('read twice',async({lab})=>{
+      for(let i=0;i<2;i++){
+        const d=await openDevice({platform:'ios',app:${JSON.stringify(target.app)},screenshots:false});
+        try{
+          await lab.check({label:'read '+i,actual:(await d.snapshot()).nodes[0].label,expected:'original'});
+        }finally{await d.close();}
+      }
+    });
+  `);
+  const {runId}=start({iosDevice:iosId,appId:target.app,projects:['ios']});
+  await service.status({runId,waitFor:'completion',waitMs:15000});
+  const report=service.report(runId);
+  assert.equal(report.run.state,'passed',JSON.stringify([report.errors,report.cases]));
+  assertRetained(true);
+});
+
+test('iPhone exploration releases its daemon without closing the app',async t=>{
+  const {service,assertRetained}=iphoneFixture(t);
+  const {sessionId}=await explore.start(service,{...target,platform:'ios',device:iosId},'owner');
+  await explore.manage(service,{sessionId,action:'end'},'owner');
+  assertRetained(false);
+});
+
+test('iPhone worker refuses a stale, foreign or concurrent handoff without another launch',async t=>{
+  const {entry,project}=fixture(t);
+  const session='testlab-'+crypto.randomUUID();
+  const config={session:'original',stateDir:project};
+  const request={platform:'ios',udid:iosId,app:target.app,relaunch:false};
+  const foreground={platform:'ios',device_udid:iosId,appBundleId:target.app,source:'runner',state:'runningForeground'};
+  const env=process.env;
+  let create;
+  try{
+    process.env={...env,TESTLAB_HANDOFF_SDK:pathToFileURL(entry).href,TESTLAB_IOS_SESSION:session,
+      TESTLAB_DEVICE_STATE_DIR:project,TESTLAB_IOS_UDID:iosId,TESTLAB_IOS_APP_ID:target.app};
+    create=(await import(pathToFileURL(join(pkg,'dist/ios-worker.mjs')).href+'?'+crypto.randomUUID())).createAgentDeviceClient;
+  }finally{process.env=env;}
+  const {state}=await import(pathToFileURL(entry));
+  state.onOpen=({session},o)=>state.calls.push([session,o.platform,o.relaunch]);
+  state.onClose=()=>state.calls.push('close');
+  const fresh=()=>create(config);
+  assert.throws(()=>create({...config,stateDir:'other'}),/DEVICE_SCOPE/);
+  for(const mismatch of [{source:'session'},{device_udid:'foreign'},{appBundleId:'foreign'},{state:'runningBackground'},{state:'notRunning'}]){
+    const d=fresh();
+    state.appState={...foreground,...mismatch};
+    await assert.rejects(d.apps.open(request),/IOS_SESSION_CHANGED/);
+    await d.sessions.close();
+  }
+  state.appState=foreground;
+  const owner=fresh(),other=fresh();
+  await assert.rejects(owner.apps.open({...request,app:'other'}),/DEVICE_SCOPE/);
+  await owner.apps.open(request);
+  await assert.rejects(other.apps.open(request),/DEVICE_BUSY/);
+  await other.sessions.close();
+  assert.deepEqual(state.calls,[]);
+  await owner.apps.open({...request,relaunch:true});
+  await owner.sessions.close();
+  await assert.rejects(owner.apps.open(request),/DEVICE_CLOSED/);
+  const android=fresh();
+  await android.apps.open({platform:'android'});
+  await android.sessions.close();
+  assert.deepEqual(state.calls,[[session,'ios',true],['original','android',undefined],'close']);
+});
+
+test('failed iPhone preflight releases the lease without closing or reopening the app',async t=>{
+  const {sdk,service,start,assertRetained}=iphoneFixture(t);
+  (await sdk).state.failRead=true;
+  const {runId}=start({iosDevice:iosId,appId:target.app,projects:['ios']});
+  await service.status({runId,waitFor:'completion',waitMs:15000});
+  const report=service.report(runId);
+  assert.equal(report.cases.length,0);
+  assert.match(report.errors.join(' '),/IOS_SNAPSHOT_FAILED/);
+  assertRetained(false);
+});
+
+test('exploration pins only the verified iPhone runner to its SDK client',async t=>{
+  const {service,sdk}=fixture(t);
+  const {state}=await sdk;
+  const phone={...target,platform:'ios',device:iosId,iosXctestrunFile:'/caller.xctestrun'};
+  const runner='/mock/verified.xctestrun';
+  const clients=[],checked=[];
+  state.onOpen=options=>{clients.push(options.iosXctestrunFile);};
+  const start=async args=>{
+    const {sessionId}=await explore.start(service,args,'owner');
+    try {
+      assert.doesNotMatch(JSON.stringify(explore.status(service,{sessionId})),/\.xctestrun/);
+    } finally {await explore.manage(service,{sessionId,action:'end'},'owner');}
+  };
+  for(const status of ['matched','missing','ambiguous','unverified']){
+    service.iosDriver=async id=>{checked.push(id);return {state:status,path:runner};};
+    await start(phone);
+    assert.equal(clients.at(-1),status==='matched'?runner:undefined);
+  }
+  await start({...target,iosXctestrunFile:runner});
+  const sim={platform:'ios',kind:'simulator',id:'sim',state:'Booted'};
+  service.db.prepare('INSERT INTO devices(key,model,managed) VALUES(?,?,0)').run('ios:sim',JSON.stringify(sim));
+  service.inventory=async()=>({devices:[sim]});
+  await start({...phone,device:sim.id});
+  assert.deepEqual(checked,[iosId,iosId,iosId,iosId]);
+  assert.deepEqual(clients,[runner,undefined,undefined,undefined,undefined,undefined]);
+});
+
+test('exploration releases its iPhone lease if driver selection fails',async t=>{
+  const {service,sdk,other}=fixture(t);
+  service.iosDriver=async()=>{throw Error('interrupted');};
+  await assert.rejects(explore.start(service,{...target,platform:'ios',device:iosId},'owner'),/interrupted/);
+  assert.equal(explore.exploring(service,'ios',iosId),undefined);
+  assert.equal((await sdk).state.dirs,undefined);
+  lockDevice(other,'ios',iosId)();
+});
+
 test('handoff rejects stale scroll, back, changed page, expired lease and foreign owners',async t=>{
   const {service,sdk,claim}=fixture(t);
   const {state}=await sdk;
@@ -514,3 +756,98 @@ test('run impact keeps per-platform assertions, baselines and actual callers acr
     if(option.conflict)assert.equal(service.report(id).acceptance.fullRegression,false);
   }
 });
+
+for(const mode of ['confirmed','changed','declined','arrived','sensitive','cancelled']){
+  test('entry suggestion with a real worker · '+mode,{timeout:25000},async t=>{
+    const {service,start,call,file,project,entry,sdk,other}=await navigationFixture(t,'entry');
+    // Keep the fixture daemon and MCP service. Only the Playwright worker
+    // loads this driver. A different ref on every read detects stale taps.
+    await sdk;
+    writeFileSync(entry,`
+      import {appendFileSync,existsSync,readFileSync} from 'node:fs';
+      export function createAgentDeviceClient(){
+        let frame=0;
+        const gesture=kind=>{
+          appendFileSync('trace','T');
+          appendFileSync('actions',kind+' ');
+        };
+        return {
+          apps:{open:async()=>appendFileSync('opens','1')},
+          sessions:{close:async()=>{}},
+          command:{back:async()=>gesture('back')},
+          interactions:{
+            scroll:async()=>gesture('scroll'),
+            press:async({ref})=>gesture(ref==='@n'+frame?'tap':'stale')
+          },
+          capture:{snapshot:async()=>{
+            const change=existsSync('answer')?readFileSync('answer','utf8'):'';
+            const label=change==='arrived'||existsSync('actions')?'goal':change==='changed'?'other':'original';
+            appendFileSync('trace',change?'R':'r');
+            return {appBundleId:${JSON.stringify(target.app)},viewport:{width:320,height:640},
+              nodes:[{type:'Button',identifier:'go',index:0,ref:'n'+(++frame),label,
+                visible:true,enabled:true,hittable:true,rect:{x:10,y:40,width:64,height:44}}]};
+          }}
+        };
+      }
+    `);
+    writeFileSync(join(project,'demo.spec.ts'),`
+      import {test,openDevice} from './kit/index.ts';
+      import {appendFileSync} from 'node:fs';
+      test('recognize entry',async({lab})=>{
+        const d=await openDevice({platform:'ios',app:${JSON.stringify(target.app)},screenshots:false});
+        const goal=tree=>tree.nodes[0].label==='goal';
+        const isSafe=tree=>tree.nodes[0].label==='original';
+        try{
+          const recognize=()=>d.ensurePage(goal,{
+            entry:(tree,suggestion)=>{
+              if(suggestion!=='inspect'||!isSafe(tree))return 'unknown';
+              appendFileSync('trace','C');
+              return {tap:'go'};
+            },
+            assist:{label:'recognize',rule:'Only the original entry is valid',observed:'Unknown page',options:['inspect']},
+            intervalMs:10,timeoutMs:9000
+          });
+          const result=await (${JSON.stringify(mode)}==='sensitive'?lab.sensitive(recognize):recognize());
+          await lab.check({label:'destination',actual:goal(result),expected:true});
+        }finally{await d.close();}
+      });
+    `);
+    const {runId}=start({projects:['ios'],iosDevice:iosId,appId:target.app,assistance:true});
+    const response=await call('run_status',{runId,waitFor:'completion',waitMs:12000});
+    const {assistance:item}=JSON.parse(response.content[0].text);
+    if(mode==='sensitive'){
+      assert.equal(item,undefined);
+      assert.equal(service.report(runId).run.state,'failed');
+      assert.equal(file('actions'),'');
+      lockDevice(other,'ios',iosId)();
+      return;
+    }
+    assert.deepEqual(item?.options,['inspect'],JSON.stringify([item,service.report(runId).errors]));
+    assert.equal(item.action,undefined);
+    assert.throws(()=>lockDevice(other,'ios',iosId),/设备已被占用/);
+    const args={runId,request:item.request,option:0};
+    assert.equal((await call('run_navigate',args)).isError,true);
+    assert.equal((await call('run_assist',args,{'dolina/sourceConversation':'other'})).isError,true);
+    assert.equal(file('actions'),'');
+    if(mode==='cancelled'){
+      service.cancel(runId);
+      await service.status({runId,waitFor:'completion',waitMs:10000});
+      assert.equal((await call('run_assist',args)).isError,true);
+      assert.equal(file('actions'),'');
+      lockDevice(other,'ios',iosId)();
+      return;
+    }
+    writeFileSync(join(project,'answer'),mode);
+    const answer=await call('run_assist',{...args,option:mode==='declined'?-1:0});
+    assert.equal(JSON.parse(answer.content[0].text).state,'delivered');
+    assert.equal((await call('run_assist',args)).isError,true);
+    await service.status({runId,waitFor:'completion',waitMs:10000});
+    const report=service.report(runId);
+    assert.equal(file('opens'),'1');
+    assert.equal(file('actions'),mode==='confirmed'?'tap ':'',JSON.stringify(report.errors));
+    if(mode==='confirmed')assert.match(file('trace'),/RC.*T.*R/);
+    if(mode==='changed'||mode==='arrived')assert.match(file('trace'),/R/);
+    assert.equal(report.run.state==='passed',mode==='confirmed'||mode==='arrived',JSON.stringify(report.errors));
+    lockDevice(other,'ios',iosId)();
+  });
+}

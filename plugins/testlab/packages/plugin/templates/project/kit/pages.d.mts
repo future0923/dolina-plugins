@@ -1,3 +1,30 @@
+export interface CandidatePage {
+  /** Match page-specific landmarks independently of result rows. False means a different page was identified. */
+  arrived: boolean | 'unknown';
+  /** Current, trustworthy observation. Never set for stale, obscured or truncated evidence. */
+  fresh: boolean;
+  loading?: boolean;
+  loadFailed?: boolean;
+  /** An explicit visible empty state for this scope, not a missing list or a server diagnosis. */
+  empty?: boolean;
+}
+
+export type CandidatePageDecision =
+  | {status:'not-arrived';action:'check-navigation'}
+  | {status:'unknown';action:'inspect'}
+  | {status:'loading';action:'wait'}
+  | {status:'load-failed';action:'diagnose'}
+  | {status:'empty'|'no-candidate';action:'block'}
+  | {status:'candidates';action:'select'}
+  | {status:'ready';action:'verify'};
+
+/** Pass the selectCandidate result from the same rows to distinguish ready from no-candidate. */
+export function classifyCandidatePage<T>(batch:{
+  page:CandidatePage;
+  rows:readonly T[];
+  complete:boolean;
+},selection?:{status:'selected';id:string;row:T}|{status:'incomplete'|'ambiguous'|'none'}):CandidatePageDecision;
+
 export interface PageFrame<T> {
   rows: readonly T[];
   /** True only when the whole frame was read without gaps. */

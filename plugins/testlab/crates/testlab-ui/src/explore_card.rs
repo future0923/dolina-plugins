@@ -272,7 +272,83 @@ fn lease_label(label: String, left: i64, previous: Option<i64>, ended: bool) -> 
                 })),
         )
 }
+// The preview and the loading placeholder use the same geometry. Place the
+// action column below the phone through flex layout, without first painting a
+// wide row and switching it on the next frame.
+#[derive(Clone, Copy)]
+struct Preview {
+    aspect: f32,
+    width: f32,
+}
+impl Preview {
+    fn new([width, height]: [u32; 2]) -> Self {
+        let aspect = width as f32 / height as f32;
+        let aspect = if (0.1..=10.).contains(&aspect) {
+            aspect
+        } else {
+            9. / 19.5
+        };
+        Self {
+            aspect,
+            width: 10.5 + (139.5 * aspect.max(1.)).min(340.),
+        }
+    }
+    fn receipt(output: &str) -> Option<Self> {
+        let payload = run_card::payload(output)?;
+        match payload.get("screenSize") {
+            Some(Value::Null) => None,
+            value => Some(Self::new(
+                value
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or([18, 39]),
+            )),
+        }
+    }
+    fn phone(self) -> gpui_kit::Div {
+        div().w(px(self.width)).max_w_full().flex_none().p(px(5.25))
+    }
+    fn basis(self) -> gpui_kit::Pixels {
+        // First width above the 620 px breakpoint, less padding and gap.
+        px(621. - 28. - 16. - self.width)
+    }
+}
+
+fn columns() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_start()
+        .gap(px(16.))
+        .px(px(14.))
+        .pt(px(12.))
+        .pb(px(6.))
+}
+
+fn reserve(preview: Option<Preview>, window: &Window) -> gpui_kit::Div {
+    // Match the three summary rows under the current chat's line height.
+    let mut text = window.text_style();
+    text.font_size = px(12.5).into();
+    let line = text.line_height_in_pixels(window.rem_size()).max(px(13.));
+    // Folded trace and gap, header, then footer with its 26 px action button.
+    columns()
+        .mt(px(28. + 6. + 38.))
+        .mb(px(10. + 26. + 12.))
+        .when_some(preview, |el, p| {
+            el.child(p.phone().child(div().w_full().aspect_ratio(p.aspect)))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .h(line * 3. + px(2. * 6.))
+                .when_some(preview, |el, p| el.flex_basis(p.basis())),
+        )
+}
+
 struct Card {
+    size: run_card::CardSize,
+    preview: Option<Preview>,
     disclosure: replay::Disclosure,
     target: Target,
     id: String,
@@ -284,7 +360,6 @@ struct Card {
     error: Option<String>,
     generation: u64,
     busy: bool,
-    compact: bool,
     focus: FocusHandle,
 }
 impl Card {
@@ -478,15 +553,25 @@ impl Card {
 impl Render for Card {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(t) = &self.trace else {
-            return frame()
-                .p(px(12.))
-                .child(detail(
-                    self.error
-                        .clone()
-                        .unwrap_or_else(|| "正在读取探索轨迹…".into()),
-                ))
-                .when(self.error.is_some(), |el| el.child(Self::retry(cx)))
-                .into_any_element();
+            let placeholder = if let Some(err) = &self.error {
+                frame()
+                    .p(px(12.))
+                    .child(detail(err.clone()))
+                    .child(Self::retry(cx))
+            } else {
+                let el = frame().relative().child(
+                    detail("正在读取探索轨迹…")
+                        .absolute()
+                        .left(px(12.))
+                        .top(px(12.)),
+                );
+                if let Some(height) = self.size.height() {
+                    el.h(height)
+                } else {
+                    el.child(reserve(self.preview, window))
+                }
+            };
+            return self.size.slot("tl-explore-slot", false, placeholder);
         };
         let remaining = ((t.expires - chrono::Utc::now().timestamp_millis() + 999) / 1000).max(0);
         let ended = t.state != "active";
@@ -721,7 +806,10 @@ impl Render for Card {
                     ),
                 );
             }
-            actions = actions.child(list);
+            actions = actions.child(
+                gpui_kit::base::ScrollBounce::new("tl-explore-scroll", &self.actions_scroll, list)
+                    .enabled(false),
+            );
             if remaining <= 60 {
                 let warning = h_flex()
                     .flex_wrap()
@@ -771,25 +859,15 @@ impl Render for Card {
                 .child(detail(error.clone()).text_color(color(theme::RED)))
                 .child(Self::retry(cx));
         }
-        let compact = self.compact;
         let last_tap = t
             .actions
             .last()
             .filter(|a| !ended && a.outcome == "done" && a.action == "tap")
             .and_then(|a| a.point);
-        let body = div()
-            .flex()
-            .when(compact, |el| el.flex_col().items_center())
-            .when(!compact, |el| el.items_start())
-            .gap(px(16.))
-            .px(px(14.))
-            .pt(px(12.))
-            .pb(px(6.))
+        let preview = Preview::new(t.screen_size.unwrap_or([18, 39]));
+        let body = columns()
             .when_some(t.image.clone(), |el, image| {
-                let [width, height] = t.screen_size.unwrap_or([9, 20]);
-                let aspect = width.max(1) as f32 / height.max(1) as f32;
-                // Rotating the device exchanges its edges at the same preview scale.
-                let inner_w = (139.5 * aspect.max(1.)).min(340.);
+                let aspect = preview.aspect;
                 let island = t.frame.as_deref() == Some("island");
                 let display = div()
                     .id("tl-explore-screen")
@@ -875,11 +953,8 @@ impl Render for Card {
                         )
                     });
                 el.child(
-                    div()
-                        .w(px(10.5 + inner_w))
-                        .max_w_full()
-                        .flex_none()
-                        .p(px(5.25))
+                    preview
+                        .phone()
                         .rounded(px(25.5))
                         .bg(gpui_kit::linear_gradient(
                             155.,
@@ -911,7 +986,7 @@ impl Render for Card {
                         .child(display),
                 )
             })
-            .child(actions.when(compact, |a| a.flex_none().w_full()));
+            .child(actions.when(t.image.is_some(), |a| a.flex_basis(preview.basis())));
         let op = if ended { "export" } else { "end" };
         let foot = h_flex()
             .flex_wrap()
@@ -955,24 +1030,7 @@ impl Render for Card {
                     .text_size(px(11.5)),
                 )
             });
-        let owner = cx.entity().downgrade();
         let frame = frame()
-            .on_children_prepainted(move |children, w, _| {
-                if let Some(head) = children.first() {
-                    let next = head.size.width <= px(620.);
-                    if next != compact {
-                        let owner = owner.clone();
-                        w.on_next_frame(move |_, cx| {
-                            let _ = owner.update(cx, |card, cx| {
-                                if card.compact != next {
-                                    card.compact = next;
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }
-                }
-            })
             .track_focus(&self.focus)
             .child(head)
             .child(body)
@@ -1076,13 +1134,17 @@ impl Render for Card {
             &self.disclosure,
             cx,
         );
-        run_card::enter(
-            v_flex()
-                .gap(px(6.))
-                .child(trace)
-                .child(frame)
-                .into_any_element(),
-            "tl-explore-enter",
+        self.size.slot(
+            "tl-explore-slot",
+            true,
+            run_card::enter(
+                v_flex()
+                    .gap(px(6.))
+                    .child(trace)
+                    .child(frame)
+                    .into_any_element(),
+                "tl-explore-enter",
+            ),
         )
     }
 }
@@ -1090,17 +1152,19 @@ pub(super) fn render_card(
     target: Target,
     id: String,
     key: String,
+    output: &str,
     w: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    run_card::recent(key, 8, w, cx, |w, cx| {
+    run_card::recent(key.clone(), 8, w, cx, |w, cx| {
         let mut s = Card {
+            size: run_card::CardSize::for_key(&key, cx),
+            preview: Preview::receipt(output),
             disclosure: Default::default(),
             target,
             id,
             generation: 0,
             busy: false,
-            compact: false,
             focus: cx.focus_handle(),
             trace: None,
             last_data: None,
@@ -1126,6 +1190,25 @@ pub(super) fn render_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_receipt_preview_in_both_orientations_without_an_image() {
+        let legacy = Preview::receipt(r#"{"sessionId":"id"}"#).unwrap();
+        let phone = Preview::receipt(r#"{"screenSize":[390,844]}"#).unwrap();
+        let wide = Preview::receipt(r#"{"structuredContent":{"screenSize":[844,390]}}"#).unwrap();
+        assert_eq!(legacy.width, phone.width);
+        assert!((139.5 / legacy.aspect - 139.5 / phone.aspect).abs() < 1.);
+        assert_eq!(phone.width, 150.);
+        for p in [wide, phone] {
+            assert!((p.width + f32::from(p.basis()) + 28. + 16. - 621.).abs() < 0.001);
+        }
+        assert!(wide.width > phone.width);
+        assert!(Preview::receipt(r#"{"screenSize":null}"#).is_none());
+        for malformed in ["[0,0]", "[100,0]", "[1]", "false", "[1,4294967295]"] {
+            let p = Preview::receipt(&format!(r#"{{"screenSize":{malformed}}}"#)).unwrap();
+            assert_eq!(p.aspect, legacy.aspect);
+        }
+    }
 
     #[test]
     fn repaint_during_the_same_second_keeps_the_warning_transition_origin() {

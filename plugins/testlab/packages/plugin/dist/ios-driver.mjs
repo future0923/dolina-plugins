@@ -77,24 +77,50 @@ export async function iosDriver(id,root=cache,run=exec) {
   } catch(error) {return {state:error.code==='ENOENT'?'missing':'unverified'};}
 }
 
+// Keep the phase and a bounded exit status. The launcher diagnostics can
+// contain app content, local paths and signing identities, never forward them.
+function snapshotFailure(error,phase){
+  const message=String(error?.message??'');
+  const details=error?.details;
+  if(details?.reason==='IOS_RUNNER_DEVICE_NOT_PROVISIONED'||/provisioning|development team|signing|codesign|build-for-testing/i.test(message))
+    return Error('IOS_DRIVER_SIGNING · 未能使用匹配当前设备的签名驱动，请检查 Xcode 签名及设备授权后再试。');
+  const exit=details?.xcodebuild?.exitCode;
+  const early=/Runner did not accept connection \((xcodebuild|launcher) exited early\)/i.exec(message);
+  if(early||Number.isInteger(exit)&&exit>0&&exit<=255){
+    const code=Number.isInteger(exit)&&exit>0&&exit<=255?'，退出码 '+exit:'';
+    const process=early?.[1].toLowerCase()==='launcher'?'启动器':'xcodebuild';
+    return Error('IOS_SNAPSHOT_FAILED · '+process+' 在 XCTest 驱动连接前退出'+code+'。先核对驱动启动日志和设备连接，尚不能确定是否锁屏。');
+  }
+  if(details?.reason==='IOS_RUNNER_OWNED_BY_OTHER_DAEMON')
+    return Error('IOS_SNAPSHOT_FAILED · 其他服务仍占用 XCTest 驱动，请先核实原会话和设备释放情况。');
+  if(details?.reason==='IOS_RUNNER_CONNECT_TIMEOUT'||/Runner did not accept connection/i.test(message))
+    return Error('IOS_SNAPSHOT_FAILED · XCTest 驱动未建立连接，请核对设备连接和驱动启动状态。');
+  if(/xctestrun/i.test(message))return Error('IOS_DRIVER_SIGNING · 请核对 XCTest 驱动文件、签名及设备授权。');
+  return Error('IOS_SNAPSHOT_FAILED · '+phase+'。请检查设备状态和应用前台，恢复后先核对快照。');
+}
+
 // Verify one real accessibility tree in the already isolated daemon. Do not
 // retain page text, screenshots or the signing profile in reports.
 export async function verifyIOSSnapshot(sdk,{stateDir,host},udid,app,iosXctestrunFile,signal) {
-  const client=sdk.createAgentDeviceClient({session:'testlab-preflight-'+randomUUID(),stateDir},{host});
+  const session='testlab-'+randomUUID();
+  const client=sdk.createAgentDeviceClient({session,stateDir},{host});
   const options={noRecord:true,...(iosXctestrunFile&&{iosXctestrunFile}),
     signal:AbortSignal.any([signal,AbortSignal.timeout(95000)])};
+  let phase='未能打开目标应用';
   try {
     const launch=await client.apps.open({...options,platform:'ios',udid,app,snapshot:false,relaunch:false});
+    phase='打开应用后未读取到真机页面';
     const tree=await client.capture.snapshot(options);
     if(!Array.isArray(tree?.nodes)||!tree.nodes.length)throw Error('empty snapshot');
+    phase='读取到的前台应用与目标不一致';
     if([launch?.appBundleId,tree.appBundleId,tree.attachedAppBundleId].some(id=>id&&id!==app))
       throw Error('unexpected foreground app');
+    // A plain sessions.close() also terminates a named iOS application.
+    // Keep this session in the run's exclusive daemon. Its owner drains and
+    // stops the daemon on every exit, including failed and aborted probes.
+    return session;
   } catch(error) {
-    const signing=/provisioning|development team|signing|codesign|xctestrun|build-for-testing/i.test(error.message);
-    throw Error(signing?'IOS_DRIVER_SIGNING · 未能使用匹配当前设备的签名驱动，请检查 Xcode 签名及设备授权后再试。':
-      'IOS_SNAPSHOT_FAILED · 无法读取 iOS 真机页面，请检查解锁、设备信任和开发者模式。恢复后先核对快照。');
-  } finally {
-    await client.sessions.close({noRecord:true,signal:AbortSignal.timeout(10000)}).catch(()=>{});
+    throw snapshotFailure(error,phase);
   }
 }
 
@@ -114,7 +140,12 @@ export async function probeSnapshot(service,{sdk,runtime,phone,env,record,signal
     throw Error(previous.reason+' · 同一设备刚刚预检失败，请排查并用 app_check 复核后再运行。');
   }
   try {
-    await (service.verifyIOSSnapshot??verifyIOSSnapshot)(sdk,runtime,phone.device,phone.appId,env.TESTLAB_IOS_XCTESTRUN,signal);
+    const session=await (service.verifyIOSSnapshot??verifyIOSSnapshot)(sdk,runtime,phone.device,phone.appId,env.TESTLAB_IOS_XCTESTRUN,signal);
+    if(session){
+      env.TESTLAB_IOS_SESSION=session;
+      env.TESTLAB_HANDOFF_SDK=env.TESTLAB_DEVICE_SDK;
+      env.TESTLAB_DEVICE_SDK=new URL('./ios-worker.mjs',import.meta.url).href;
+    }
     resetSnapshotFailure(service,phone.device,phone.appId);
     record({...phone,snapshot:'verified'});
   } catch(error) {

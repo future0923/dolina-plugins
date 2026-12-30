@@ -101,14 +101,20 @@ pub(super) fn render_card(
     let key = run_card::card_key(&target, "project", &key);
     let editable = card.action.is_some() || card.dirs.iter().any(|dir| dir.action.is_some());
     // A directory picker or binding can outlive the expanded row.
-    let key = if editable {
-        format!(
-            "{:?}:{:p}:{key}",
-            w.window_handle().window_id(),
-            Arc::as_ptr(&target.backend)
-        )
+    let key = format!(
+        "{:?}:{:p}:{key}",
+        w.window_handle().window_id(),
+        Arc::as_ptr(&target.backend)
+    );
+    // A recycled table used to start with a zero width, stacking every
+    // directory for one frame even when the wide layout had been measured.
+    let geometry = if card.dirs.is_empty() {
+        None
     } else {
-        key
+        Some((
+            run_card::CardSize::for_key(&key, cx),
+            run_card::CardSize::for_key(&format!("{key}:action"), cx),
+        ))
     };
     let create = |_: &mut Window, _: &mut Context<ProjectCard>| ProjectCard {
         target,
@@ -116,8 +122,9 @@ pub(super) fn render_card(
         generation: 0,
         busy: false,
         error: None,
-        width: 0.,
-        act_width: 0.,
+        width: geometry.as_ref().and_then(|(t, _)| t.width()).map_or(0., f32::from),
+        act_width: geometry.as_ref().and_then(|(_, a)| a.width()).map_or(0., f32::from),
+        geometry,
     };
     if editable {
         return Some(run_card::recent(key, 16, w, cx, create));
@@ -135,6 +142,7 @@ struct ProjectCard {
     /// Measured outer width of the directory table and of its widest action button.
     width: f32,
     act_width: f32,
+    geometry: Option<(run_card::CardSize, run_card::CardSize)>,
 }
 
 impl ProjectCard {
@@ -460,6 +468,7 @@ impl Render for ProjectCard {
             }
             let owner = cx.entity().downgrade();
             let measured = self.width;
+            let geometry = self.geometry.clone();
             let table = div()
                 .w_full()
                 .child(table)
@@ -467,6 +476,8 @@ impl Render for ProjectCard {
                     let Some(width) = tables.first().map(|t| f32::from(t.size.width)) else {
                         return;
                     };
+                    if let Some((size, _)) = &geometry { size.record(tables[0].size); }
+                    if width <= 0. { return; }
                     if (width - measured).abs() > 0.5 {
                         let owner = owner.clone();
                         w.on_next_frame(move |_, cx| {
@@ -478,7 +489,7 @@ impl Render for ProjectCard {
                     }
                 });
             body = body.child(table);
-            if has_action && self.act_width == 0. {
+            if has_action {
                 // Measure the widest action button once, so every row reserves the same last column.
                 let label = card
                     .dirs
@@ -488,6 +499,8 @@ impl Render for ProjectCard {
                     .map(|a| a.label.clone())
                     .unwrap_or_default();
                 let owner = cx.entity().downgrade();
+                let geometry = self.geometry.clone();
+                let measured = self.act_width;
                 body = body.child(
                     div()
                         .absolute()
@@ -501,7 +514,8 @@ impl Render for ProjectCard {
                         .on_children_prepainted(move |buttons, w, _| {
                             if let Some(button) = buttons.first() {
                                 let width = f32::from(button.size.width);
-                                if width <= 0. {
+                                if let Some((_, size)) = &geometry { size.record(button.size); }
+                                if width <= 0. || (width - measured).abs() <= 0.5 {
                                     return;
                                 }
                                 let owner = owner.clone();
