@@ -111,6 +111,7 @@ fn replay(trace: Vec<Value>, calls: &[(&str, Value)], expected_writes: usize) ->
         .env_clear()
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("PATH", env::var_os("PATH").unwrap())
+        .envs(["SystemRoot", "TEMP", "TMP"].into_iter().filter_map(|k| env::var_os(k).map(|v| (k, v))))
         .env("REPLAY_RESPONSES", serde_json::to_string(&trace).unwrap())
         .args(["--import", "./tests/offline-fetch.mjs", "./tests/legacy-worker/main.mjs"])
         .stdin(Stdio::piped())

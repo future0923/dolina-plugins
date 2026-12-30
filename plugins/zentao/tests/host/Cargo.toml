@@ -9,5 +9,6 @@ resolver = "3"
 
 [dependencies]
 dolina = {path="../../../../../Dolina/crates/dolina", features=["ui-test"]}
+dolina_sandbox = {path="../../../../../Dolina/crates/dolina_sandbox"}
 dolina-zentao = {path="../.."}
 serde_json = "1"

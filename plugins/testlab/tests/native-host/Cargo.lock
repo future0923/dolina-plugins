@@ -211,6 +211,7 @@ dependencies = [
  "log",
  "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -235,6 +236,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit 0.22.27",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -252,6 +254,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2031,6 +2034,7 @@ dependencies = [
  "dolina_plugin_sdk",
  "dolina_sandbox",
  "dolina_update",
+ "embed-resource",
  "env_logger",
  "fastembed",
  "flate2",
@@ -2043,6 +2047,7 @@ dependencies = [
  "hyper-util",
  "ignore",
  "image",
+ "jiff",
  "libloading",
  "log",
  "lopdf",

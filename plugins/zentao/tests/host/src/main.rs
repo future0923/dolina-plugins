@@ -6,12 +6,21 @@ use std::{fs, path::PathBuf, process::Command};
 
 const SOURCE: &str = "zentao";
 fn main() -> Result<(), String> {
+    // Windows and Linux relaunch the current executable to confine the Worker.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == dolina_sandbox::FLAG) {
+        let rules = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(dolina_sandbox::run(&rules));
+    }
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap();
     let port = args.next().unwrap().parse::<u16>().unwrap();
     let base = format!("http://127.0.0.1:{port}");
     let control = |verb: &str, path: &str| {
-        let output = Command::new("/usr/bin/curl")
+        #[cfg(windows)]
+        let curl = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\curl.exe");
+        #[cfg(not(windows))]
+        let curl = "/usr/bin/curl";
+        let output = Command::new(curl)
             .args([
                 "-q",
                 "--max-time",
