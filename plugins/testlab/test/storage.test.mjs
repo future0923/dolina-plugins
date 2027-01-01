@@ -73,6 +73,17 @@ test('daily startup skips attachment scans and preview shares one size summary a
  assert.equal(row(trace).files,27);
  assert.equal(call().token,view.token);
 });
+test('retention protects both interrupted baselines while unrelated reports still expire',t=>{
+ const {call,file,guard,addWrite}=mobileFixture(t);
+ const original=addWrite(),latest=addWrite(),other=addWrite();
+ guard('a',original);
+ const db=new DatabaseSync(file('a'));
+ try{db.prepare('INSERT INTO pending(rowid,run,target) VALUES(0,?,?)').run(latest,'fixture');}
+ finally{db.close();}
+ const view=call();
+ for(const id of [original,latest])assert.ok(view.items.find(r=>r.id===id).recoveryPending);
+ assert.ok(view.items.find(r=>r.id===other).expired);
+});
 test('retention waits for account and data claims even without a final runner event',t=>{
  const {s,now,call,root,file,guard,addWrite}=mobileFixture(t);
  const original=addWrite(),recovery=addWrite(8,'debug',original),other=addWrite();

@@ -685,6 +685,7 @@ impl RunCard {
             .map(|(i, r)| (&r.key, (i, r)))
             .collect();
         for (i, &state) in steps.cells.iter().enumerate() {
+            let cursor = steps.check_activity == Some(CheckActivity::Cursor(i));
             let (name, key) = &steps.links[i];
             let link = key.as_ref().and_then(|key| indices.get(key).copied());
             let mut tip = if steps.checks {
@@ -696,7 +697,9 @@ impl RunCard {
                 tip.push_str(&format!(" · {name}"))
             }
             tip.push_str(" · ");
-            tip.push_str(if state == StepState::Pending {
+            tip.push_str(if cursor {
+                "用例执行中，此项待核对"
+            } else if state == StepState::Pending {
                 "未开始"
             } else {
                 status(state.phase()).0
@@ -749,16 +752,17 @@ impl RunCard {
                         }
                     }));
             }
+            let ink = if cursor { StepState::Running } else { state };
             let bar = div()
                 .w_full()
                 .h(px(7.))
                 .rounded(px(2.))
-                .bg(step_ink(state))
-                .when(!theme::is_dark() && state == StepState::Pending, |b| {
+                .bg(step_ink(ink))
+                .when(!theme::is_dark() && ink == StepState::Pending, |b| {
                     b.border_1().border_color(alpha(0u32, 0.065))
                 });
-            strip = strip.child(cell.child(
-                if state == StepState::Running && !cx.reduce_motion() {
+            strip = strip.child(
+                cell.child(if ink == StepState::Running && !cx.reduce_motion() {
                     bar.with_animation(
                         format!("tl-blink-{project}-{i}"),
                         Animation::new(Duration::from_secs(1)).repeat(),
@@ -770,8 +774,44 @@ impl RunCard {
                     .into_any_element()
                 } else {
                     bar.into_any_element()
-                },
-            ));
+                }),
+            );
+        }
+        // During recovery or out-of-order checks, show activity without
+        // recoloring a result or assigning the work to an arbitrary check.
+        if steps.check_activity == Some(CheckActivity::Sweep) {
+            strip = strip.relative().child(
+                gpui_kit::canvas(
+                    |_, _, _| {},
+                    |bounds, _, w, cx| {
+                        if !w.content_mask().bounds.intersects(&bounds) {
+                            return;
+                        }
+                        let progress = if cx.reduce_motion() {
+                            0.5
+                        } else {
+                            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                            w.request_animation_frame();
+                            let t = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+                            0.5 - 0.5 * (t * std::f32::consts::PI / 1.6).cos()
+                        };
+                        let width = (bounds.size.width * 0.2).min(px(80.));
+                        let x = bounds.left() + (bounds.size.width - width) * progress;
+                        let mark = gpui_kit::Bounds::new(
+                            point(x, bounds.top()),
+                            gpui_kit::size(width, bounds.size.height),
+                        );
+                        w.paint_quad(
+                            gpui_kit::fill(mark, color(theme::ACCENT)).corner_radii(px(1.5)),
+                        );
+                    },
+                )
+                .absolute()
+                .left_0()
+                .top(px(11.))
+                .w_full()
+                .h(px(3.)),
+            );
         }
         Some(strip)
     }

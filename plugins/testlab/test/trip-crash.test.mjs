@@ -30,7 +30,7 @@ const checks=['added','opened','removed'];
 // Only the device and its backing collection are synthetic. Use the selected
 // kit in a real Playwright worker. The action log lives outside the worker's
 // execution copy and counts dispatches even when no receipt can be recorded.
-function suite() {
+function suite(tag='trip',wrongTarget=false) {
   return `
 import {test,openDevice} from './kit/index';
 import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
@@ -78,13 +78,30 @@ const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>(
     if(action==='remove')crash('late-remove');
   }}
 })};
-test('collection @trip',async({lab})=>{
+test('collection @${tag}',async({lab})=>{
   const device=await openDevice({platform:'android',sdk,app:${JSON.stringify(appId)},screenshots:false});
   const scope={device,label:'collection',account:async()=>fault==='wrong-account'?'changed-user':'fixture-user',
     baseline:{encode:before=>JSON.stringify([...before]),decode:text=>new Map(JSON.parse(text))}};
   const tap=async operation=>{action=operation;await device.tap('toggle');};
   try{
     if(mode==='write'){
+      if(fault==='second-identity'||fault==='lost-before-begin'){
+        let reads=0;
+        await lab.withTestData({...scope,
+          account:async()=>{
+            log('identity');
+            if(++reads===2){
+              crash('lost-before-begin');
+              throw Error('IDENTITY_MISSING');
+            }
+            return 'fixture-user';
+          },
+          capture:async()=>{log('baseline');return new Map([[group,read('data').rows]]);},
+          restore:async()=>tap('cleanup'),
+          verify:async()=>false
+        },()=>tap('add'));
+        return;
+      }
       if(fault==='manual'){
         writeFileSync(file('waiting'),'');
         await lab.waitForUser('Confirm test precondition',async()=>existsSync(file('ready')),
@@ -100,7 +117,7 @@ test('collection @trip',async({lab})=>{
           await tap(phase==='cleanup'?'cleanup':op);
         },
         owns:async()=>read('data').owner===process.env.TESTLAB_RUN_ID,
-        openFromList:async id=>({id:fault==='sent-cleanup'?'other':id,group,fromList:true})
+        openFromList:async id=>({id:${wrongTarget?"'other'":"['sent-cleanup','wrong-target'].includes(fault)?'other':id"},group,fromList:true})
       }]});
     }else{
       const plan={...scope,
@@ -227,13 +244,13 @@ function fixture(t,{unattended=true}={}) {
     };
   }
   let original;
-  const proof=()=>readRecoveryProof(service,original,query,source);
+  const proof=(id=original,scope=query)=>readRecoveryProof(service,id,scope,source);
   const lock=(key,inspect)=>{
     const db=new DatabaseSync(join(storage,'test-data-locks',createHash('sha256').update(key).digest('hex')+'.sqlite'),{readOnly:true});
     try{return inspect(db);}finally{db.close();}
   };
   function pending(intents){
-    assert.deepEqual(proof(),{state:'pending'});
+    assert.deepEqual(proof(),{state:'pending',materials:{baseline:true,journal:true}});
     for(const key of [accountTag,'data:'+dataTag]){
       assert.equal(lock(key,db=>db.prepare('SELECT run FROM pending').get()?.run),original);
     }
@@ -264,7 +281,7 @@ function fixture(t,{unattended=true}={}) {
     await service.status({runId,waitFor:'completion',waitMs:20000});
     const report=service.report(runId);
     for(const value of [...initial,target,accountTag,dataTag])assert.ok(!JSON.stringify(report).includes(value));
-    if(fault==='intent'||fault.startsWith('sent-')||fault==='late-remove'||fault==='offline-add')
+    if(fault==='intent'||fault.startsWith('sent-')||fault==='late-remove'||fault==='offline-add'||fault==='lost-before-begin')
       assert.equal(existsSync(file('exit'))&&readFileSync(file('exit'),'utf8'),fault,JSON.stringify(report));
     if(mode==='write'&&unattended){
       assert.notEqual(report.run.state,'passed');
@@ -291,8 +308,8 @@ function fixture(t,{unattended=true}={}) {
     });
     reserveApi(storage,query)();
   }
-  return {run,verified,pending,actions,writes,data,save,initial,target,storage,start,recoveryRequest,originalRequest,connect,
-    project,key:()=>selections(service)[0].catalogKey,
+  return {run,verified,pending,proof,actions,writes,data,save,initial,target,storage,start,recoveryRequest,originalRequest,connect,
+    project,key:(id='trip')=>selections(service).find(item=>item.flow.id===id).catalogKey,
     nextTurn(){turn=randomUUID();},get db(){return service.db;}};
 }
 
@@ -471,6 +488,49 @@ test('daily series binds successful rounds too, including after restart and a du
   assert.deepEqual(f.data().rows,f.initial);
 });
 
+test('daily series keeps a failed second identity check and continues only after explicit release before begin',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  const dailySeries={limit:2,allowRepair:true};
+  Object.assign(f.originalRequest,{purpose:'regression',dailySeries});
+  const next=previousRunId=>({...f.originalRequest,requestId:randomUUID(),dailySeries:{...dailySeries,previousRunId}});
+  const failed=await f.run('write','second-identity');
+  const first=failed.run.runId;
+  assert.equal(failed.run.state,'failed',JSON.stringify(failed.errors));
+  assert.equal(failed.acceptance.fullRegression,false);
+  assert.deepEqual(f.actions(),['launch','identity','baseline','identity']);
+  assert.deepEqual(f.data().rows,f.initial);
+  assert.equal(f.proof().state,'not-started');
+  assert.equal(f.proof(first,{...query,dataTag:testAccountTag('other')}).state,'unknown');
+  assert.equal(f.start(f.originalRequest).runId,first);
+  for(const mode of ['verify','recover']){
+    const reply=f.start(f.recoveryRequest(mode));
+    assert.equal(reply.started,false);
+    assert.equal(reply.originalRunId,first);
+    assert.deepEqual(reply.recoveryProof,f.proof());
+  }
+  assert.equal(f.db.prepare('SELECT count(*) n FROM runs').get().n,1);
+  const second=await f.run('write','',undefined,next(first));
+  assert.equal(second.acceptance.fullRegression,true,JSON.stringify(second.errors));
+  assert.equal(f.proof().state,'verified');
+  assert.equal(f.proof(first).state,'not-started');
+  assert.equal(f.db.prepare('SELECT state FROM runs WHERE id=?').get(first).state,'failed');
+  assert.throws(()=>f.start(next(second.run.runId)),/WRITE_SERIES_LIMIT/);
+  assert.deepEqual(f.writes(),['add','remove']);
+  assert.deepEqual(f.data().rows,f.initial);
+});
+
+test('daily series rejects a lost guard connection before begin even when no pending marker exists',timeout,async t=>{
+  const f=fixture(t,{unattended:false});
+  Object.assign(f.originalRequest,{purpose:'regression',dailySeries:{limit:2}});
+  const first=await f.run('write','lost-before-begin');
+  assert.deepEqual(f.actions(),['launch','identity','baseline','identity']);
+  assert.equal(f.proof().state,'unknown');
+  assert.throws(()=>f.start({...f.originalRequest,requestId:randomUUID(),
+    dailySeries:{limit:2,previousRunId:first.run.runId}}),/WRITE_SERIES_RECOVERY/);
+  assert.deepEqual(f.writes(),[]);
+  assert.deepEqual(f.data().rows,f.initial);
+});
+
 test('daily series pins each authorized repair, preserves the failure, scope and remaining budget',timeout,async t=>{
   const f=fixture(t,{unattended:false});
   const dailySeries={limit:3,allowRepair:true};
@@ -523,6 +583,140 @@ test('daily series cannot switch code after a pass or upgrade a fixed plan',time
     assert.throws(()=>f.start(second),allowRepair?/WRITE_SERIES_REVISION/:/WRITE_SERIES_CONFLICT/);
     assert.deepEqual(f.writes(),['add','remove']);
   }
+});
+
+function siblingSeries(t,wrongTarget,{catalog=projects,limit=3}={}){
+  const f=fixture(t,{unattended:false});
+  const flows=['trip','peer'].map(id=>({id,title:id,projects:catalog,grep:'@'+id+'$',requiredChecks:checks}));
+  writeFileSync(join(f.project,'testlab.flows.json'),JSON.stringify(flows));
+  const edit=code=>writeFileSync(join(f.project,'peer.spec.ts'),code);
+  edit(suite('peer',wrongTarget));
+  const request=(id,previousRunId)=>({...f.originalRequest,requestId:randomUUID(),purpose:'regression',
+    catalogKey:f.key(id),dailySeries:{limit,allowRepair:true,...(previousRunId&&{previousRunId})}});
+  const runFlow=(id,previousRunId)=>f.run('write','',undefined,request(id,previousRunId));
+  return Object.assign(f,{edit,request,runFlow});
+}
+
+test('a verified sibling repair advances only the exact pinned revision within the original series budget',timeout,async t=>{
+  const f=siblingSeries(t,true);
+  const first=await f.runFlow('trip');
+  assert.equal(first.acceptance.fullRegression,true);
+  const failed=await f.runFlow('peer');
+  assert.equal(failed.run.state,'failed');
+  assert.equal(failed.run.codePinned,true);
+  assert.equal(failed.run.inputDigest,first.run.inputDigest);
+  assert.deepEqual(failed.acceptance.unresolved,[]);
+  assert.deepEqual(f.data().rows,f.initial);
+  const next=()=>f.request('trip',first.run.runId);
+  const reject=()=>assert.throws(()=>f.start(next()),/WRITE_SERIES_REVISION/);
+  f.edit(suite('peer'));
+  reject(); // A source edit alone does not prove the repair.
+  const repaired=await f.runFlow('peer',failed.run.runId);
+  assert.equal(repaired.acceptance.fullRegression,true);
+  assert.equal(repaired.run.codePinned,true);
+  assert.notEqual(repaired.run.inputDigest,first.run.inputDigest);
+  const repeat=await f.runFlow('peer',repaired.run.runId);
+  assert.equal(repeat.acceptance.fullRegression,true);
+  assert.equal(repeat.run.inputDigest,repaired.run.inputDigest);
+  f.edit(suite('peer')+'\n// unverified revision');
+  reject();
+  f.edit(suite('peer'));
+  const archived='archived:'+repaired.run.runId;
+  f.db.prepare('INSERT INTO runtime_options VALUES (?,1)').run(archived);
+  reject();
+  f.db.prepare('DELETE FROM runtime_options WHERE name=?').run(archived);
+  const expanded=next();
+  expanded.dailySeries.limit++;
+  assert.throws(()=>f.start(expanded),/WRITE_SERIES_CONFLICT/);
+  assert.throws(()=>f.start(f.request('trip',repaired.run.runId)),/WRITE_SERIES_ORDER/);
+  const follow=await f.runFlow('trip',first.run.runId);
+  assert.equal(follow.acceptance.fullRegression,true);
+  assert.equal(follow.run.inputDigest,repaired.run.inputDigest);
+  f.edit(suite('peer',true));
+  assert.throws(()=>f.start(f.request('trip',follow.run.runId)),/WRITE_SERIES_REVISION/);
+  f.edit(suite('peer'));
+  const last=await f.runFlow('trip',follow.run.runId);
+  assert.equal(last.acceptance.fullRegression,true);
+  assert.throws(()=>f.start(f.request('trip',last.run.runId)),/WRITE_SERIES_LIMIT/);
+  assert.deepEqual(f.data().rows,f.initial);
+  assert.deepEqual(f.writes(),['add','remove','add','cleanup','add','remove','add','remove','add','remove','add','remove']);
+});
+
+test('a sibling can follow multiple verified failed revisions only after the final pass',timeout,async t=>{
+  const f=siblingSeries(t,true);
+  const own=await f.runFlow('trip');
+  const original=await f.runFlow('peer');
+  assert.equal(original.run.state,'failed');
+  f.edit(suite('peer',true)+'\n// partial repair');
+  const middle=await f.runFlow('peer',original.run.runId);
+  assert.equal(middle.run.state,'failed');
+  assert.notEqual(original.run.inputDigest,middle.run.inputDigest);
+  const next=()=>f.request('trip',own.run.runId);
+  const reject=()=>assert.throws(()=>f.start(next()),/WRITE_SERIES_REVISION/);
+  reject();
+  f.edit(suite('peer'));
+  const final=await f.runFlow('peer',middle.run.runId);
+  assert.equal(final.acceptance.fullRegression,true);
+  const archived='archived:'+middle.run.runId;
+  f.db.prepare('INSERT INTO runtime_options VALUES (?,1)').run(archived);
+  reject();
+  f.db.prepare('DELETE FROM runtime_options WHERE name=?').run(archived);
+  const follow=await f.runFlow('trip',own.run.runId);
+  assert.equal(follow.acceptance.fullRegression,true);
+  assert.equal(follow.run.inputDigest,final.run.inputDigest);
+  assert.deepEqual(f.data().rows,f.initial);
+});
+
+test('a selected platform follows an intermediate repair that first passed then failed',timeout,async t=>{
+  const f=siblingSeries(t,true,{catalog:['android','ios'],limit:4});
+  const first=await f.runFlow('trip');
+  assert.equal(first.acceptance.selectedRegression,true);
+  assert.equal(first.acceptance.fullRegression,false);
+  const failed=await f.runFlow('peer');
+  assert.equal(failed.run.state,'failed');
+  f.edit(suite('peer'));
+  const passing=await f.runFlow('peer',failed.run.runId);
+  assert.equal(passing.acceptance.selectedRegression,true);
+  const broken=await f.run('write','wrong-target',undefined,f.request('peer',passing.run.runId));
+  assert.equal(broken.run.state,'failed');
+  assert.equal(broken.run.inputDigest,passing.run.inputDigest);
+  f.edit(suite('peer')+'\n// final repair');
+  const fixed=await f.runFlow('peer',broken.run.runId);
+  assert.equal(fixed.acceptance.selectedRegression,true);
+  const archived='archived:'+passing.run.runId;
+  f.db.prepare('INSERT INTO runtime_options VALUES (?,1)').run(archived);
+  assert.throws(()=>f.start(f.request('trip',first.run.runId)),/WRITE_SERIES_REVISION/);
+  f.db.prepare('DELETE FROM runtime_options WHERE name=?').run(archived);
+  const follow=await f.runFlow('trip',first.run.runId);
+  assert.equal(follow.acceptance.selectedRegression,true);
+  assert.equal(follow.run.inputDigest,fixed.run.inputDigest);
+  assert.deepEqual(f.data().rows,f.initial);
+});
+
+test('a sibling with different explicit isolation cannot authorize a revision',timeout,async t=>{
+  const f=siblingSeries(t,true);
+  const own=previous=>({...f.request('trip',previous),independentDevices:false});
+  const peer=previous=>({...f.request('peer',previous),independentDevices:true});
+  const first=await f.run('write','',undefined,own());
+  const failed=await f.run('write','',undefined,peer());
+  assert.equal(failed.run.state,'failed');
+  f.edit(suite('peer'));
+  const repaired=await f.run('write','',undefined,peer(failed.run.runId));
+  assert.equal(repaired.acceptance.fullRegression,true);
+  assert.throws(()=>f.start(own(first.run.runId)),/WRITE_SERIES_REVISION/);
+});
+
+test('a first ordinary pass on another revision is not a sibling repair',timeout,async t=>{
+  const f=siblingSeries(t,false);
+  const first=await f.runFlow('trip');
+  assert.equal(first.acceptance.fullRegression,true);
+  f.edit(suite('peer')+'\n// unrelated change');
+  const unrelated=await f.runFlow('peer');
+  assert.equal(unrelated.acceptance.fullRegression,true);
+  assert.notEqual(unrelated.run.inputDigest,first.run.inputDigest);
+  assert.throws(()=>f.start(f.request('trip',first.run.runId)),/WRITE_SERIES_REVISION/);
+  assert.deepEqual(f.writes(),['add','remove','add','remove']);
+  assert.deepEqual(f.data().rows,f.initial);
 });
 
 test('daily series spends a failed attempt, waits for its own recovery, and continues without replay or forks',timeout,async t=>{

@@ -132,8 +132,21 @@ fn size(n: u64) -> String {
         0 => "0 MB".into(),
         1..=1023 => format!("{n} B"),
         1024..=1048575 => format!("{:.1} KB", n as f64 / 1024.),
-        _ => format!("{:.1} MB", n as f64 / 1048576.),
+        1048576..=1073741823 => format!("{:.1} MB", n as f64 / 1048576.),
+        _ => format!("{:.1} GB", n as f64 / 1073741824.),
     }
+}
+
+#[test]
+fn storage_units_follow_binary_boundaries() {
+    const MB: u64 = 1024 * 1024;
+    assert_eq!(size(0), "0 MB");
+    assert_eq!(size(1023), "1023 B");
+    assert_eq!(size(1024), "1.0 KB");
+    assert_eq!(size(MB), "1.0 MB");
+    assert_eq!(size(1023 * MB), "1023.0 MB");
+    assert_eq!(size(1024 * MB), "1.0 GB");
+    assert_eq!(size(17412 * MB + MB / 2), "17.0 GB");
 }
 fn write(target: &Target, args: Value) -> Result<Value, String> {
     let method = target
@@ -272,7 +285,7 @@ pub(super) fn open(
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, w, cx| {
                 let _ = escape.update(cx, |p, cx| {
-                    if p.screen == Screen::Settings {
+                    if p.screen == Screen::Settings || p.cleaning() {
                         p.act(Op::Close, w, cx)
                     } else {
                         p.act(Op::Back, w, cx)
@@ -293,6 +306,9 @@ pub(super) fn open(
     focus.focus(w, cx);
 }
 impl Panel {
+    fn cleaning(&self) -> bool {
+        self.busy && self.screen == Screen::Preview
+    }
     fn set(&self, days: Days, w: &mut Window, cx: &mut Context<Self>) {
         for (input, n) in self.fields.iter().zip(days.values()) {
             input.update(cx, |s, cx| s.set_value(n.to_string(), w, cx));
@@ -452,7 +468,7 @@ impl Panel {
             .text_size(px(12.5))
             .h(px(30.))
             .rounded(px(8.))
-            .disabled(self.busy && !matches!(op, Op::Close))
+            .disabled(self.busy && !matches!(op, Op::Close | Op::Confirm))
             .on_click(cx.listener(move |s, _, w, cx| s.act(op.clone(), w, cx)))
     }
     fn link(&self, id: &'static str, label: &'static str, op: Op, cx: &Context<Self>) -> Button {
@@ -773,9 +789,23 @@ impl Panel {
                     .child(detail(format!("{n} 份已保留，跳过运行中任务")).flex_1())
                     .child(self.button("ts-cancel", "取消", Op::Back, cx))
                     .child(
-                        self.button("ts-confirm", "确认清理", Op::Confirm, cx)
-                            .bg(color(theme::RED))
-                            .text_color(color(0xffffff)),
+                        self.button(
+                            "ts-confirm",
+                            if self.cleaning() {
+                                "清理中"
+                            } else {
+                                "确认清理"
+                            },
+                            Op::Confirm,
+                            cx,
+                        )
+                        .w(px(96.))
+                        .h(px(32.))
+                        .px(px(6.))
+                        .loading(self.cleaning())
+                        .loading_icon(Icon::new(Lucide::LoaderCircle))
+                        .bg(color(theme::RED))
+                        .text_color(color(0xffffff)),
                     ),
             )
         } else {
@@ -807,7 +837,7 @@ impl Render for Panel {
                     .child(detail(error.clone()).flex_1().text_color(color(theme::RED)))
                     .child(self.link("ts-reload", "重新读取", Op::Load, cx)),
             );
-        } else if self.busy {
+        } else if self.busy && !self.cleaning() {
             body = body.child(detail(if self.data.is_some() {
                 "正在更新存储状态…"
             } else {

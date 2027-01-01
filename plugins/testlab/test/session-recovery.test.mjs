@@ -129,3 +129,47 @@ test('an actual recovery error remains visible alongside the failed session chec
   assert.equal(attempt.observations.at(-1).reason,'timeout');
   assert.doesNotMatch(JSON.stringify(report),/private recovery details/);
 });
+
+const stalled=Array(4).fill('stalled');
+for(const [name,states,dispatchAfter,reason,receipt] of [
+  ['pending does not count as stalled',['pending','pending','pending','pending','ready']],
+  ['loading breaks the consecutive window',['stalled','stalled','pending','stalled','stalled','ready']],
+  ['confirmed stall re-enters once',[...stalled,'ready'],4],
+  ['persistent stall blocks after one re-entry',[...stalled,'stalled'],4,'not-restored'],
+  ['unknown state never authorizes re-entry',['stalled','stalled','stalled','unknown'],undefined,'unknown'],
+  ['lost receipt only reads back',[...stalled,'pending','ready'],4,undefined,'unconfirmed']
+])test('packaged read-only prerequisite · '+name,async t=>{
+  const {readFile}=await import('node:fs/promises');
+  const guide=await readFile(join(plugin,'skills/testlab/references/authoring.md'),'utf8');
+  const example=guide.match(/```ts\n(const readPrerequisite = async [\s\S]*?)\n```/);
+  assert.ok(example,'missing readPrerequisite example');
+  const report=await run(t,`
+    const states=${JSON.stringify(states)},dispatches:number[]=[];
+    let reads=0,ready=false;
+    const readState=async(signal:AbortSignal)=>{
+      signal.throwIfAborted();
+      return states[reads++]??'unknown';
+    };
+    const reenterOnce=async(signal:AbortSignal)=>{
+      signal.throwIfAborted();
+      dispatches.push(reads);
+      return ${JSON.stringify(receipt)};
+    };
+    ${example[1]}
+    try{await readPrerequisite();ready=true;}catch{}
+    await lab.check({label:'independent',actual:[ready,dispatches,reads],expected:[
+      ${!reason},${JSON.stringify(dispatchAfter?[dispatchAfter]:[])},${states.length}
+    ]});
+  `);
+  const attempt=report.cases[0].attempts[0];
+  assert.equal(attempt.status,'passed',attempt.error);
+  const facts=attempt.observations.filter(o=>o.kind==='prerequisite');
+  assert.equal(new Set(facts.map(o=>o.id)).size,1);
+  assert.equal(facts.filter(o=>o.value==='dispatch').length,dispatchAfter?1:0);
+  assert.equal(facts.filter(o=>o.value==='unconfirmed').length,receipt?1:0);
+  assert.equal(facts.at(-1).phase,dispatchAfter?'verify':'read');
+  assert.equal(facts.at(-1).value,reason?'blocked':'ready');
+  assert.equal(facts.at(-1).reason,reason);
+  assert.equal(report.run.outcome,reason?'blocked':'passed');
+  assert.equal(report.acceptance.fullRegression,!reason);
+});

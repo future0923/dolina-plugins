@@ -1293,7 +1293,7 @@ fn catalog_view(page: &Page, target: &Target, cx: &mut Context<Dashboard>) -> An
 pub(super) fn body(
     page: &Page,
     target: &Target,
-    project_name: String,
+    _project_name: String,
     width: f32,
     window: &Window,
     cx: &mut Context<Dashboard>,
@@ -1307,7 +1307,7 @@ pub(super) fn body(
             ),
             1 => rules(&page.overview, &target.source.platforms, width, cx),
             2 => fleet::grid(page, width, cx),
-            3 => page.overview.experience.render(project_name.clone(), &target.source.platforms, cx),
+            3 => page.overview.experience.render(page, &target.source.platforms, window, cx),
             4 => catalog_view(page, target, cx),
             _ if page.overview.runs.is_empty() => v_flex()
                 .child(h_flex().justify_end().child(button("tl-storage", "存储与清理", Lucide::Archive, false, true, Select::Storage, cx)))
@@ -1692,7 +1692,14 @@ struct ExperienceRow {
     problem: String,
     solution: String,
     reason: Option<String>,
+    #[serde(default)]
+    manual: bool,
 }
+pub(super) const MEMO_STATES: [(&str, &str, &str); 3] = [
+    ("ready", "已验证", "Agent 直接照着做"),
+    ("recheck", "待复核", "Agent 先在现场核实再用"),
+    ("finding", "排查记录", "Agent 只当线索参考"),
+];
 impl ExperienceRow {
     fn group(&self) -> &'static str {
         match self.category.as_str() {
@@ -1703,68 +1710,164 @@ impl ExperienceRow {
         }
     }
     fn condition(&self) -> String {
-        if self.reason.as_deref() == Some("revision_unknown") {
-            format!("{}（使用前先核对应用版本）", self.problem)
-        } else {
-            self.problem.clone()
+        self.problem.clone()
+    }
+    fn finding(&self) -> bool {
+        self.reason.as_deref() == Some("finding")
+    }
+    fn state(&self) -> &'static str {
+        match self.reason.as_deref() {
+            None => "ready",
+            Some("finding") => "finding",
+            Some(_) => "recheck",
         }
     }
-    fn render(&self, platforms: &Platforms, cx: &mut Context<Dashboard>) -> gpui_kit::Div {
-        let platform = self
-            .projects
+    fn rank(&self) -> usize {
+        MEMO_STATES.iter().position(|(s, ..)| *s == self.state()).unwrap_or(0)
+    }
+    fn label(&self) -> &'static str {
+        MEMO_STATES[self.rank()].1
+    }
+    fn note(&self) -> &'static str {
+        if self.manual {
+            return "你手动设置的状态";
+        }
+        match self.reason.as_deref() {
+            None => "Agent 写用例和排查时会直接参考",
+            Some("finding") => "还没复验，Agent 只当线索参考",
+            Some("code_changed") => "相关工程代码改过了，Agent 使用前会先在现场复核",
+            Some("evidence_expired") => "验证记录已较早，Agent 使用前会先在现场复核",
+            Some("helper_changed" | "helper_unverified") => "相关公共方法改过了，Agent 使用前会先在现场复核",
+            Some("diagnosis_unverified") => "相关诊断还没验证，Agent 使用前会先在现场复核",
+            Some(_) => "之后的运行或诊断与这条做法对不上，Agent 使用前会先在现场复核",
+        }
+    }
+    fn platform(&self, platforms: &Platforms) -> String {
+        self.projects
             .iter()
             .map(|p| platform_label(platforms, p))
             .collect::<Vec<_>>()
-            .join("、");
-        h_flex()
-            .group("memo-row")
+            .join("、")
+    }
+    fn matches(&self, platforms: &Platforms, query: &str) -> bool {
+        query.is_empty()
+            || [self.platform(platforms), self.group().to_owned(), self.problem.clone(), self.solution.clone()]
+                .join(" ")
+                .to_lowercase()
+                .contains(query)
+    }
+    fn render(
+        &self,
+        open: bool,
+        first: bool,
+        anchor: ScrollHandle,
+        platforms: &Platforms,
+        cx: &mut Context<Dashboard>,
+    ) -> AnyElement {
+        let finding = self.finding();
+        let line = |el: gpui_kit::Div| if open { el } else { el.truncate() };
+        let main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(line(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(20.))
+                    .text_color(color(theme::TEXT)),
+            ).child(self.problem.clone()))
+            .child(line(
+                div()
+                    .mt(px(2.))
+                    .text_size(px(12.5))
+                    .line_height(px(19.))
+                    .text_color(color(theme::MUTED)),
+            ).child(if finding { format!("复核方法：{}", self.solution) } else { self.solution.clone() }))
+            .when(open, |m| {
+                m.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(color(theme::FAINT))
+                        .child(format!("{} · {}", self.group(), self.note())),
+                )
+            });
+        let summary = h_flex()
+            .id(format!("tl-memo-row-{}", self.id))
+            .aria_label(self.problem.clone())
+            .aria_expanded(open)
+            .w_full()
             .items_start()
             .gap(px(12.))
-            .mt(px(12.))
+            .pl(px(16.))
+            .pr(px(150.))
+            .py(px(12.))
             .child(
-                detail(platform)
-                    .w(px(68.))
-                    .flex_none()
-                    .line_height(px(20.))
-                    .id(format!("tl-memo-platform-{}", self.id))
-                    .test_support(),
+                div().w(px(62.)).flex_none().child(
+                    h_flex()
+                        .id(format!("tl-memo-platform-{}", self.id))
+                        .test_support()
+                        .mt(px(1.))
+                        .h(px(19.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .bg(color(theme::RAISED))
+                        .text_size(px(11.))
+                        .text_color(color(theme::MUTED))
+                        .child(self.platform(platforms)),
+                ),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        detail(self.condition())
-                            .text_size(px(13.))
-                            .line_height(px(20.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(22.))
-                            .child(self.solution.clone()),
-                    ),
-            )
-            .child(trigger(
-                h_flex()
-                    .id(format!("tl-memo-delete-{}", self.id))
-                    .aria_label("删除这条经验")
-                    .size(px(26.))
-                    .justify_center()
-                    .flex_none()
-                    .rounded(px(7.))
-                    .text_color(color(theme::MUTED))
-                    .opacity(0.)
-                    .group_hover("memo-row", |s| s.opacity(1.))
-                    .focus_visible(|s| s.opacity(1.))
-                    .tooltip(|w, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("删除这条经验").build(w, cx)
-                    })
-                    .child(Icon::new(Lucide::Trash).size(px(14.))),
-                Select::ClearExperience(Some(self.id.clone())),
+            .child(main);
+        let state_id = format!("tl-memo-state-{}", self.id);
+        let menu_open = dolina_gpui::menu::is_outlined(&state_id.clone().into(), cx);
+        let label = self.label();
+        let state = h_flex()
+            .id(state_id)
+            .track_scroll(&anchor)
+            .aria_label(format!("状态：{label}，点击修改"))
+            .h(px(24.))
+            .pl(px(9.))
+            .pr(px(6.))
+            .gap(px(3.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .text_color(color(match self.state() {
+                "ready" => theme::GREEN,
+                "recheck" => theme::ACCENT_TEXT,
+                _ => theme::MUTED,
+            }))
+            .when(menu_open, |el| el.bg(color(theme::RAISED)).text_color(color(theme::TEXT)))
+            .child(label)
+            .child(div().opacity(0.7).child(Icon::new(Lucide::ChevronDown).size(px(11.))));
+        div()
+            .relative()
+            .group("memo-row")
+            .when(!first, |d| d.border_t_1().border_color(color(theme::LINE_SOFT)))
+            .child(trigger(summary, Select::MemoOpen(self.id.clone()), cx))
+            .child(div().absolute().right(px(44.)).top(px(10.)).child(trigger(
+                state,
+                Select::MemoState(self.id.clone()),
                 cx,
-            ))
+            )))
+            .child(
+                div().absolute().right(px(10.)).top(px(9.)).child(trigger(
+                    h_flex()
+                        .id(format!("tl-memo-delete-{}", self.id))
+                        .aria_label("删除这条")
+                        .size(px(26.))
+                        .justify_center()
+                        .rounded(px(7.))
+                        .text_color(color(theme::MUTED))
+                        .opacity(0.)
+                        .group_hover("memo-row", |s| s.opacity(1.))
+                        .focus_visible(|s| s.opacity(1.))
+                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("删除这条").build(w, cx))
+                        .child(Icon::new(Lucide::Trash).size(px(14.))),
+                    Select::ClearExperience(Some(self.id.clone())),
+                    cx,
+                )),
+            )
+            .into_any_element()
     }
 }
 impl Experience {
@@ -1780,84 +1883,210 @@ impl Experience {
     }
     fn render(
         &self,
-        name: String,
+        page: &Page,
         platforms: &Platforms,
+        window: &Window,
         cx: &mut Context<Dashboard>,
     ) -> AnyElement {
-        let title = h_flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .px(px(18.))
-            .py(px(14.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("项目经验"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(color(theme::MUTED))
-                    .child(format!("{} · 仅保存在本机", self.scope(name))),
-            )
-            .when(!self.rows.is_empty(), |h| {
-                h.child(button(
-                    "tl-experience-clear",
-                    "清空经验",
-                    Lucide::Trash,
-                    false,
-                    true,
-                    Select::ClearExperience(None),
-                    cx,
-                ))
-            });
-        let section = || {
-            v_flex()
-                .border_t_1()
-                .border_color(color(theme::LINE))
-                .px(px(18.))
-        };
-        let mut card = frame()
-            .bg(color(theme::RAISED))
-            .text_size(px(13.))
-            .child(title);
         if self.rows.is_empty() {
-            card = card.child(
-                section()
-                    .py(px(36.))
-                    .gap(px(6.))
-                    .text_center()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("还没有验证过的做法"),
-                    )
-                    .child(div().text_color(color(theme::MUTED)).child(
-                        "解决问题并复验通过后，Agent 会在这里记下做法。同项目的新对话会按需使用。",
-                    )),
+            return frame()
+                .text_size(px(13.))
+                .child(
+                    v_flex()
+                        .py(px(36.))
+                        .px(px(18.))
+                        .gap(px(6.))
+                        .items_center()
+                        .text_center()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("还没有验证过的做法"))
+                        .child(div().text_color(color(theme::MUTED)).child(
+                            "解决问题并复验通过后，Agent 会在这里记下做法，只保存在本机。同项目的新对话会按需使用。",
+                        )),
+                )
+                .into_any_element();
+        }
+        let query = page
+            .memo_query
+            .as_ref()
+            .map(|q| q.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
+        let count = |state: &str| self.rows.iter().filter(|r| r.state() == state).count();
+        let (ready, stale, findings) = (count("ready"), count("recheck"), count("finding"));
+        let bold = |n: usize| div().text_color(color(theme::TEXT)).child(format!("{n} 条"));
+        let mut sum = h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .text_size(px(12.5))
+            .text_color(color(theme::MUTED))
+            .child(bold(ready))
+            .child("已验证");
+        if stale > 0 {
+            sum = sum.child("，").child(bold(stale)).child("待复核");
+        }
+        if findings > 0 {
+            sum = sum.child("，").child(bold(findings)).child("排查记录");
+        }
+        let sum = sum.child("。只保存在本机。");
+        let top = h_flex()
+            .gap(px(10.))
+            .child(sum)
+            .when_some(page.memo_query.as_ref(), |bar, q| {
+                use gpui_kit::{Focusable as _, component::input::Input};
+                let focused = q.read(cx).focus_handle(cx).is_focused(window);
+                bar.child(
+                    div().id("tl-memo-search").test_support().w(px(200.)).flex_none().child(
+                        Styled::h(Input::new(q).appearance(false), px(30.))
+                            .w_full()
+                            .px(px(10.))
+                            .text_size(px(12.5))
+                            .rounded(px(8.))
+                            .bg(color(theme::FIELD))
+                            .border_1()
+                            .border_color(color(if focused { theme::ACCENT } else { theme::LINE }))
+                            .aria_label("搜索项目经验"),
+                    ),
+                )
+            })
+            .child(trigger(
+                h_flex()
+                    .id("tl-experience-clear")
+                    .aria_label("清空经验")
+                    .size(px(30.))
+                    .flex_none()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_color(color(theme::MUTED))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("清空经验").build(w, cx))
+                    .child(Icon::new(Lucide::Trash).size(px(14.))),
+                Select::ClearExperience(None),
+                cx,
+            ));
+        let mut shown: Vec<_> = self.rows.iter().filter(|r| r.matches(platforms, &query)).collect();
+        shown.sort_by_key(|r| r.rank());
+        let mut body = v_flex().w_full().gap(px(0.)).child(top.mb(px(14.)));
+        if !shown.is_empty() {
+            let rows: Vec<_> = shown
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let anchor = page.memo_anchors.borrow_mut().entry(r.id.clone()).or_default().clone();
+                    r.render(page.memo_open.contains(&r.id), i == 0, anchor, platforms, cx)
+                })
+                .collect();
+            body = body.child(frame().text_size(px(13.)).children(rows).mb(px(18.)));
+        } else {
+            body = body.child(
+                frame().child(
+                    v_flex()
+                        .id("tl-memo-empty")
+                        .test_support()
+                        .py(px(36.))
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("没有符合条件的经验"))
+                        .child(div().text_color(color(theme::MUTED)).child("换个搜索词看看。")),
+                ),
             );
         }
-        for group in ["页面操作", "设备与环境", "数据处理", "其他"] {
-            let rows = self
-                .rows
-                .iter()
-                .filter(|r| r.group() == group)
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                card = card.child(
-                    section()
-                        .py(px(16.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(group),
-                        )
-                        .children(rows.into_iter().map(|r| r.render(platforms, cx))),
-                );
-            }
-        }
-        card.into_any_element()
+        body.into_any_element()
     }
 }
 impl Dashboard {
+    pub(super) fn memo_state_menu(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self
+            .plugin_surface
+            .open
+            .as_ref()
+            .and_then(|o| o.reports.as_ref())
+            .filter(|p| p.tab == 3)
+        else {
+            return;
+        };
+        let Some(row) = page.overview.experience.rows.iter().find(|r| r.id == id) else {
+            return;
+        };
+        let Some(anchor) = page.memo_anchors.borrow().get(&id).map(|a| a.bounds()) else {
+            return;
+        };
+        let now = row.state();
+        let lines = MEMO_STATES
+            .iter()
+            .map(|&(state, label, desc)| {
+                let id = id.clone();
+                Line::Item(
+                    MenuItem::new(
+                        label,
+                        if state == now {
+                            Lucide::Check
+                        } else {
+                            match state {
+                                "ready" => Lucide::CircleCheck,
+                                "recheck" => Lucide::Eye,
+                                _ => Lucide::Search,
+                            }
+                        },
+                        move |ws, w, cx| ws.set_experience_state(id.clone(), state, w, cx),
+                    )
+                    .note(Some(desc)),
+                )
+            })
+            .collect();
+        self.host.menu.open(
+            lines,
+            "经验状态",
+            Some(format!("tl-memo-state-{id}").into()),
+            MenuPlace::DropdownEnd(anchor),
+            w,
+            cx,
+        );
+    }
+    fn set_experience_state(
+        &mut self,
+        id: String,
+        state: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.plugin_surface.open.as_ref() else {
+            return;
+        };
+        let Some(page) = open.reports.as_ref().filter(|p| p.tab == 3) else {
+            return;
+        };
+        let exp = &page.overview.experience;
+        let Some(row) = exp.rows.iter().find(|r| r.id == id) else {
+            return;
+        };
+        if exp.token.is_empty() || row.state() == state {
+            return;
+        }
+        let label = MEMO_STATES.iter().find(|(s, ..)| *s == state).map(|s| s.1).unwrap_or(state);
+        let target = open.target.clone();
+        let slot = open.slot.clone();
+        let args = json!({"token": exp.token, "id": id, "state": state});
+        cx.spawn_in(w, async move |ws, cx| {
+            let result = cx
+                .background_spawn(async move { target.call("experience_state", args) })
+                .await;
+            let _ = ws.update_in(cx, |ws, w, cx| {
+                if !ws
+                    .plugin_surface
+                    .open
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&slot, &p.slot))
+                {
+                    return;
+                }
+                w.push_notification(
+                    result.map(|_| format!("已改为「{label}」")).unwrap_or_else(|e| e),
+                    cx,
+                );
+                ws.load_test_reports(None, w, cx);
+            });
+        })
+        .detach();
+    }
     pub(super) fn confirm_experience(
         &self,
         id: Option<String>,

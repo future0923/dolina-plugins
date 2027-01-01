@@ -715,11 +715,13 @@ test('run impact keeps per-platform assertions, baselines and actual callers acr
   assert.deepEqual(advice.focus,['android'],JSON.stringify(advice));
   assert.deepEqual(advice.deferDuringDebug,['ios'],JSON.stringify(advice));
   assert.equal(advice.code,'same');
+  assert.match(advice.next,/需要单步验证时才考虑 select.step/);
   assert.ok(advice.candidates?.[0].methods.some(m=>m.helper==='helpers/android.ts#price'&&!m.changed&&m.step==='android-price'),JSON.stringify(advice));
   assert.equal(await plan(original,'outsider'),undefined);
   put('helpers/android.ts','export function price(){return 11;}');
   const revised=await plan(original);
   assert.equal(revised.code,'changed');
+  assert.doesNotMatch(revised.next,/select.step/);
   assert.ok(revised.candidates[0].methods.some(m=>m.helper==='helpers/android.ts#price'&&m.changed&&!m.step));
   assert.deepEqual(revised.deferDuringDebug,['ios']);
   const one=await run(['android']);

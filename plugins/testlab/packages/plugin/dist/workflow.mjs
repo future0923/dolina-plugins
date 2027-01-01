@@ -80,7 +80,7 @@ export function probePlan(files,quality) {
   };
 }
 
-export const authoringPolicy='新建或修改自动化用例先做只读预检。'+reuseGuide+actionGuide+'先按原目标确定什么不能变、什么能随现场变化。常规功能回归从当前状态开始。编写时按目标设计多条本地路径，双端共用业务规则，用平台方法读状态和执行。新 kit 可用 lab.route，旧 kit 先查实际导出。'+entryGuide+'已知状态本地选路，未知页重读后才考虑原会话协助。写入结果不明只回读，不重发。不要为普通功能测试要求清空、换号或多轮专项。明确的空态、上限和恢复目标仍要实测。写完按目标向 project_inspect 传 quality.flowId 或 quality.helper，查 preflight.quality 和缺口。将适用的选择、比对或恢复判断写成用例实际复用的纯函数。在获准执行的可信工程中，首次运行前按 preflight.probes 用 probeHelper 实测适用分支，保留 support/ 下的验证脚本并核对结果。签名不符用本地反例，不为凑调用另写算法。用户明确允许保留变更时，普通任务按数据指引用 keep-current 核实当前结果，保留与恢复分开记录。要求还原的临时写入须验证业务断言失败后的恢复路径。仅当需还原、已确认本次变更且仍获授权、无冲突、可精确撤销时，在 finally 撤销本次增量并回读，保留原失败。别用业务断言通过或整份数据完全符合预期作为清理条件。结果不明先核实，冲突时不覆盖。新 kit 可用 planRecovery。viewport-filter 提示复核可滚动列表是否被整页排除，按编写指引用仅屏外标记的快照验证当前可见候选。复查 preflight.authoring.executionInputs，离线脚本放 support/。新写用例或调整导入后，在获准加载工程时用 case_discover 按目标平台核实模块能加载、标签能选中。核实成功再开始正式运行。独立场景分开调试，只有正式验收才全量跑。先区分业务约束与现场样本。非指定对象按条件动态选择，绑定身份再操作，按原基线核对增量，按用户决定保留或恢复。写完再用 draft:true 和原查询复查 preflight.reuse.review，检查 branch-check、顺序依赖、吞错、固定等待和自证断言。明确要求集合增删并恢复原数据时优先复用 lab.roundTrip，检查 duplicate-check 和 count-only，按随包指引核对每组固定三项及空态前提。分别核实到页、加载结果和可选性。明确空态不能报导航失败，缺少候选也不能证明空态。新 kit 可用 classifyCandidatePage 区分状态，用 selectCandidate 选目标、compareMembership 核对增量与恢复。app-restart 提示核实是否用重启代替正常返回或刷新。核对清单与各分支断言，复核空列表前提、固定候选和节点缺失断言。账号读取与返回导航分开，新 kit 用 accountNavigation。视觉检查核对同一步截图，能定位不证明可见或可点。提示不等于缺陷，无提示也要推演换数据的情况，保留真正的必验条件。viaHelper 是同方法已核验的经验，先对照适用范围和反例。遇到 recheck 先核实，stepEvidence 只作局部线索。中断后用 run_list 传 resume:true 只读续查，复验用 run_report 传 compareRunId 查缺端、缺项和未命中调用者。共享前核实依赖，修改后复测受影响用例。只读公共定位查询失效时按编写指南用 case_repair 在副本复验，保留对象和业务断言。沿用已有授权，不重复问。保存固定用例时用 planSteps 或 testlab.steps 声明顶层业务步骤，动态流程只声明稳定阶段。编写期一律 debug，先用 debugStep 和 select.step 单独验证不稳定步骤，失败先查恢复和 executionReview 的诊断再看 localPlan，独立场景用 select.caseTag，复用已有页面和公共方法。修复后按完整范围复验，明确正式运行才用 regression。最新正式报告已满足原目标时无需补调试记录或重复正式回归。';
+export const authoringPolicy='新建或修改自动化用例先做只读预检。'+reuseGuide+actionGuide+'先按原目标确定什么不能变、什么能随现场变化。常规功能回归从当前状态开始。编写时按目标设计多条本地路径，双端共用业务规则，用平台方法读状态和执行。新 kit 可用 lab.route，旧 kit 先查实际导出。'+entryGuide+'已知状态本地选路，未知页重读后才考虑原会话协助。写入结果不明只回读，不重发。不要为普通功能测试要求清空、换号或多轮专项。明确的空态、上限和恢复目标仍要实测。写完按目标向 project_inspect 传 quality.flowId 或 quality.helper，查 preflight.quality 和缺口。将适用的选择、比对或恢复判断写成用例实际复用的纯函数。在获准执行的可信工程中，首次运行前按 preflight.probes 用 probeHelper 实测适用分支，保留 support/ 下的验证脚本并核对结果。签名不符用本地反例，不为凑调用另写算法。用户明确允许保留变更时，普通任务按数据指引用 keep-current 核实当前结果，保留与恢复分开记录。要求还原的临时写入须验证业务断言失败后的恢复路径。仅当需还原、已确认本次变更且仍获授权、无冲突、可精确撤销时，在 finally 撤销本次增量并回读，保留原失败。别用业务断言通过或整份数据完全符合预期作为清理条件。结果不明先核实，冲突时不覆盖。新 kit 可用 planRecovery。viewport-filter 提示复核可滚动列表是否被整页排除，按编写指引用仅屏外标记的快照验证当前可见候选。复查 preflight.authoring.executionInputs，离线脚本放 support/。新写用例或调整导入后，在获准加载工程时用 case_discover 按目标平台核实模块能加载、标签能选中。核实成功再开始正式运行。调试只验证具体疑点，正式验收覆盖原范围。先区分业务约束与现场样本。非指定对象按条件动态选择，绑定身份再操作，按原基线核对增量，按用户决定保留或恢复。写完再用 draft:true 和原查询复查 preflight.reuse.review，检查 branch-check、顺序依赖、吞错、固定等待和自证断言。明确要求集合增删并恢复原数据时优先复用 lab.roundTrip，检查 duplicate-check 和 count-only，按随包指引核对每组固定三项及空态前提。分别核实到页、加载结果和可选性。明确空态不能报导航失败，缺少候选也不能证明空态。新 kit 可用 classifyCandidatePage 区分状态，用 selectCandidate 选目标、compareMembership 核对增量与恢复。app-restart 提示核实是否用重启代替正常返回或刷新。核对清单与各分支断言，复核空列表前提、固定候选和节点缺失断言。账号读取与返回导航分开，新 kit 用 accountNavigation。视觉检查核对同一步截图，能定位不证明可见或可点。提示不等于缺陷，无提示也要推演换数据的情况，保留真正的必验条件。viaHelper 是同方法已核验的经验，先对照适用范围和反例。遇到 recheck 先核实，stepEvidence 只作局部线索。中断后用 run_list 传 resume:true 只读续查，复验用 run_report 传 compareRunId 查缺端、缺项和未命中调用者。共享前核实依赖，修改后复测受影响用例。只读公共定位查询失效时按编写指南用 case_repair 在副本复验，保留对象和业务断言。沿用已有授权，不重复问。保存固定用例时用 planSteps 或 testlab.steps 声明顶层业务步骤，动态流程只声明稳定阶段。编写期用 debug，单步疑点用 debugStep 和 select.step，独立场景用 select.caseTag。失败后按 localPlan 并行核实恢复、检查 executionReview 和公共方法，修复并离线验证。原因明确且复验条件满足时直接按原目标正式复验。修复后按完整范围复验，明确正式运行才用 regression。最新正式报告已满足原目标时无需补调试记录或重复正式回归。';
 const startWriting='只有用户要求先审，或目标、范围、验收、数据影响需要用户决定时才提一次方案。目标明确且权限足够时直接';
 
 // Report the next safe authoring step without initializing, opening a
@@ -351,6 +351,7 @@ const nextByKind=new Map([
   ['LOCATOR_DISABLED','核实控件启用条件和当前状态。'],
   ['ACTION_UNCERTAIN','回执不明，先只读核实原对象和操作结果，不重放。'],
   ['ACTION_BLOCKED','核对驱动是否确认未发送，并重新核实前提。'],
+  ['READ_FAILED','核实读屏阶段、驱动和前台。缺帧不能证明动作未发出。'],
   ['READ_CANCELLED','核查本次读屏取消原因和设备连接。'],
   ['DIALOG_BLOCKED','核对当前弹窗归属、业务目标和已有授权。'],
   ['ACCOUNT_NAVIGATION','身份读取后未确认返回目标，先查实际所在页面。'],
@@ -524,16 +525,32 @@ function requestClues(network,c,attempt,step){
 
 // A gesture and its subsequent read-only wait may be separate operations
 // within one step. The reply alone cannot establish whether content moved.
-function scrollClue(facts,evidence){
-  if(evidence.route!=='viewport'||evidence.matched!==0)return;
+function scrollClue(facts,evidence,helperError){
   const scrolls=facts.filter(r=>r?.kind==='pageScroll');
   const ends=facts.filter(r=>r?.kind==='pageWait'&&r.phase==='timeout');
-  if(scrolls.length!==1||ends.length!==1||ends[0].route!==evidence.route||
-     ends[0].frames!==evidence.sameFrames)return;
+  if(scrolls.length!==1)return;
   const row=scrolls[0];
   if(row.outcome!=='unconfirmed'||!['received','unknown','not-sent'].includes(row.receipt)||
      !['up','down'].includes(row.direction)||!Number.isSafeInteger(row.frames)||row.frames<5||row.frames>1000000)return;
-  return {receipt:row.receipt,direction:row.direction,outcome:'unconfirmed'};
+  const scroll={receipt:row.receipt,direction:row.direction,outcome:'unconfirmed'};
+  if(helperError){
+    const {dispatch,reply}=row.helper??{};
+    if(!['no','unknown','unspecified'].includes(dispatch)||
+       !['unavailable','empty','crash','aborted','failed','truncated','protocol','result','other'].includes(reply)||
+       row.receipt!==(dispatch==='no'?'not-sent':'unknown')||row.receipt!==helperError)return;
+    return {...scroll,helper:{dispatch,reply}};
+  }
+  if(evidence.route!=='viewport'||evidence.matched!==0||ends.length!==1||ends[0].route!==evidence.route||
+     ends[0].frames!==evidence.sameFrames)return;
+  return scroll;
+}
+
+// The helper can wrap a missing ADB target during either snapshot or
+// installation. Match only its first line and never copy the device ID.
+function missingAdbTarget(raw){
+  if(typeof raw!=='string')return false;
+  const line=raw.split(/\r?\n/,1)[0].replace(/^Error: /,'');
+  return /^Android snapshot helper failed: (?:Android snapshot helper failed before returning parseable output: |Failed to install Android snapshot helper: device '[^'\r\n]{1,256}' not found: )?adb: device '[^'\r\n]{1,256}' not found$/.test(line);
 }
 
 function mobileDiagnostic(report,c,attemptIndex,issue,hold,assertion){
@@ -551,13 +568,38 @@ function mobileDiagnostic(report,c,attemptIndex,issue,hold,assertion){
     last.route===evidence.route&&facts.filter(r=>r?.kind==='pageWait'&&r.phase==='timeout').length<=1
     ?last.value:undefined;
   const requests=requestClues(report.network,c,attemptIndex,step);
-  const scroll=waiting&&scrollClue(facts,evidence);
+  const error=c.project==='android'&&typeof step?.error==='string'?step.error.replace(/^Error:\s*/,''):'';
+  const helperError=error.startsWith('ACTION_UNCERTAIN · 滚动结果未确认，请先回读，勿重复操作 [helper-parse]')?'unknown':
+    error.startsWith('ACTION_BLOCKED · 驱动未发送滚动操作 [helper-parse]')?'not-sent':undefined;
+  const scroll=(waiting||helperError)&&scrollClue(facts,evidence,helperError);
   const result={...(step&&{stepIndex}),...(offline&&{deviceOffline:true}),...(hint&&{page:hint}),
     ...(requests&&{requests}),...(scroll&&{scroll})};
   const finish=(focus,next)=>({...result,focus,next});
-  if(hold)return finish('readback',nextByKind.get('ACTION_UNCERTAIN'));
+  // A failed account read or cleanup can mask the leaf. Keep its bounded
+  // evidence separate: a rejected gesture never settles an earlier write.
+  const attempt=c.attempts[attemptIndex];
+  const leaf=failedLeaf(attempt.steps);
+  const cause=errorSymptom(leaf?.error);
+  if(c.project==='android'&&missingAdbTarget(leaf?.error)){
+    result.stepSignal={stepIndex:attempt.steps.indexOf(leaf),kind:'adb',reason:'device-not-found',
+      next:'读屏时 ADB 找不到目标设备。核对原设备连接与授权，重新识别后只读核实原状态，不重放操作。'};
+  }else if(hold&&cause?.kind==='unmet'&&cause.facts.sameFrames>=4){
+    const {completed,matched,sameFrames,route}=cause.facts;
+    result.stepSignal={stepIndex:attempt.steps.indexOf(leaf),kind:'unmet',completed,matched,sameFrames,route,
+      next:'多次读到相同画面但条件未命中。核对该步骤的页面、数据和判断条件，不能据此重发动作。'};
+  }else if(cause&&['ACTION_BLOCKED','ACTION_UNCERTAIN','READ_FAILED'].includes(cause.kind)){
+    const rejected=cause.kind==='ACTION_BLOCKED'&&/^(?:Error: )?ACTION_BLOCKED · 目标(?:当前不可点击|被遮挡)(?:$|，| · )/.test(leaf.error);
+    result.stepSignal={stepIndex:attempt.steps.indexOf(leaf),kind:cause.kind,
+      next:rejected?'查同一步遮挡和命中状态。只有驱动确认未派发的可逆导航才可在用例内复核同页同目标后再试一次。':nextByKind.get(cause.kind)};
+  }
+  if(hold&&typeof attempt.error==='string'&&/^(?:Error: )?WRITE_RECOVERY_BASELINE · 原运行保存了恢复基线，但本次没有提供解码方法(?:\r?\n|$)/.test(attempt.error))
+    return finish('readback','恢复入口缺少原基线解码方法。核实原运行的编码方案和本次 baseline.decode，保留原号，不以当前数据替换基线。');
+  if(hold)return finish('readback',kind==='ACTION_UNCERTAIN'?nextByKind.get(kind):
+    '先只读核对原号数据与恢复凭据，不重放。同步核查失败步骤和独立原因。');
   if(kind==='assertion'||assertion&&!kind)return finish('assertion',nextByKind.get('assertion'));
+  if(result.stepSignal?.kind==='adb')return finish('driver',result.stepSignal.next);
   if(['adb','accessibility','no-frame'].includes(kind))return finish('driver',nextByKind.get(kind));
+  if(kind==='READ_FAILED')return finish('driver',nextByKind.get(kind));
   if(offline)return finish('device-network','同一步检测到设备无默认网络。恢复后重新核实当前状态，保留原断言。');
   if(scroll){
     const receipt={unknown:'滚动回执不明',received:'收到滚动回执','not-sent':'驱动未发送滚动'}[scroll.receipt];
@@ -565,7 +607,14 @@ function mobileDiagnostic(report,c,attemptIndex,issue,hold,assertion){
   }
   if(requests)return finish('request','核实同时段异常请求是否属于目标服务和本次操作。无响应也可能是代理转发失败，401 与 403 分别核实认证和权限。');
   if(hint)return finish(hint==='auth-required'?'auth':hint==='ready'?'condition':'data',pageAdvice.get(hint));
+  if(kind==='ACTION_BLOCKED')return finish('target',result.stepSignal?.next??nextByKind.get(kind));
   if(kind?.startsWith('LOCATOR_'))return finish('locator',nextByKind.get(kind));
+  // This is authoring advice for a verified prerequisite, never permission
+  // to replay the triggering gesture or to replace a first-load assertion.
+  if(!assertion&&kind==='unmet'&&evidence.phase==='identity'&&evidence.route==='native'&&
+     evidence.sameFrames>=4&&evidence.matched===0&&!terminal.length&&
+     !c.attempts[attemptIndex].restoration?.length)
+    return finish('insufficient','核身连续读到相同页面，先核实数据加载、页面和原账号线索。仅在确认无待处理写入且可安全返回时，用 lab.ensure 在原期限内只读重进一次，重新完整核身。保留首次异常，不重放原操作。');
   if(waiting&&evidence.completed>=4&&evidence.matched===0)
     return finish('insufficient','连续读屏未命中。先核对页面数据是否到齐、目标请求与服务状态，不能推断掉线或定位错误。');
   if(waiting)return finish('condition',nextByKind.get(kind));
@@ -622,7 +671,7 @@ export function executionReview(report,params,receipts=[]){
       const diagnostic=mobileDiagnostic(report,c,attemptIndex,issue,hold,assertion);
       const offline=diagnostic?.deviceOffline;
       const obstacle=offline?'network':prerequisite?'prerequisite':blocked?'dependency':
-        ['adb','accessibility','no-frame'].includes(issue?.kind)?'driver':
+        diagnostic?.stepSignal?.kind==='adb'||['adb','accessibility','no-frame'].includes(issue?.kind)?'driver':
         issue?.kind?.startsWith('LOCATOR_')?'locator':timeout||['unmet','unstable','wait'].includes(issue?.kind)?'wait':'unknown';
       items.push({caseIndex,attemptIndex,project:c.project,mismatches,failed,blocked,pending,
         business:assertion?'preserve-evidence':'undetermined',obstacle,
@@ -678,7 +727,7 @@ export function failureReview(cases,previous=[]) {
     items.push({caseId:c.caseId,project:c.project,...details,next,...(repeated&&{repeated}),
       ...(first&&{first:{kind:first.kind,evidence:first.evidence,...(first.cleanup&&{cleanup:first.cleanup})}})});
   }
-  if(items.length)return {items,total,truncated:total>items.length,next:'写入结果不明先只读回查。evidence 按尝试、步骤或观察的零起始下标查原报告。首轮症状见 first，回读与恢复异常见 cleanup。用 compareRunId 对照上轮，repeated 仅表示同一步同类症状。没有新证据或变化不原样重跑，先局部验证，再按原范围验收。'};
+  if(items.length)return {items,total,truncated:total>items.length,next:'写入结果不明先只读回查。evidence 按尝试、步骤或观察的零起始下标查原报告。首轮症状见 first，回读与恢复异常见 cleanup。用 compareRunId 对照上轮，repeated 仅表示同一步同类症状。没有新证据或变化不原样重跑。核实数据时同步排查独立原因。修复已验证且允许再次运行时按原范围复验，无需例行局部试跑。'};
 }
 
 // The report keeps the append-only history. Only a revision of the same
@@ -705,7 +754,7 @@ export function diagnosisReview(history){
     items.some(i=>i.action==='repair_offline')
       ?'即使现场受阻，在已有修改授权内也要独立修复用例或公共方法，用离线反例验证并核对调用者。可用 task_checkpoint 时将这项工作随 plan 一起登记到 followups，附验证证据或具体阻塞原因。'
       :'核对是否还有能独立修复的用例问题，有证据时另用 diagnosis_save 记录。缺证据先查证。',
-    '离线验证与正式复验分开，诊断不授予重跑权限。'
+    '离线验证与正式复验分开，诊断不授予重跑权限。可与原号核验并行查修，明确修复并排除阻塞后可直接按原授权正式复验。'
   ].join('');
   return {items,next};
 }

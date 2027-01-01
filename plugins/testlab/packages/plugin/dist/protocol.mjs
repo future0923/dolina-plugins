@@ -5,7 +5,7 @@ import {catalog} from './catalog.mjs';
 import {discover} from './discovery.mjs';
 import {authoring,authoringPolicy,probePlan,stateReview,gettingStarted,purposes,briefReport,checkAlignment,failureReview,restartReview,networkReview,diagnosisReview,efficiencyReview,executionReview,waitSummary} from './workflow.mjs';
 import {appCheck,discoverDevices,readiness} from './readiness.mjs';
-import {categories,watermark,projectLessons,lessonRegression,lessonReview,firstPassReview,findingReviews,saveLesson,clearExperience} from './project-lessons.mjs';
+import {categories,watermark,projectLessons,lessonRegression,lessonReview,firstPassReview,renewalReview,findingReviews,saveLesson,clearExperience,setExperienceState} from './project-lessons.mjs';
 import {guardTeam,mysqlAction} from './mysql-team.mjs';
 import {reserveApi,readRecoveryProof,keepTripState} from './write-guard.mjs';
 import {apiContext,apiOperation,checkOperation} from './api-operation.mjs';
@@ -63,6 +63,7 @@ const descriptors = [
   ['storage_status','查看当前项目的本地保留设置和清理预览。',object({})],
   ['storage_manage','设置本机保留期限、标记保留或确认清理已预览的到期记录。',object({action:{enum:['save','pin','clean']},runId:string,keep:{type:'boolean'},token:string,days:object({debug:integer,regression:integer,files:integer})},['action'])],
   ['experience_clear','用户确认后删除指定经验或清空当前工作副本的经验。',object({token:string,id:string},['token'])],
+  ['experience_state','用户在项目经验页把一条经验设为已验证、待复核或排查记录。',object({token:string,id:string,state:{enum:['ready','recheck','finding']}},['token','id','state'])],
   ['app_check','按 Bundle ID 或包名检查目标设备的安装状态。不会启动、安装或验证版本。',object({platform:{enum:['ios','android']},app:string,device:string},['platform','app'])],
   ['device_unregister','仅限用户在设备页确认后移除当前项目的设备登记。模拟器须指定 kind，保留设备、应用数据及历史报告。',object({platform:{enum:['ios','android']},id:string,kind:{enum:['device','simulator','emulator']}},['platform','id'])],
   ['simulator_delete','仅限用户在设备页确认后删除 Test Lab 创建的 iOS 模拟器。',object({id:string})],
@@ -78,7 +79,7 @@ const descriptors = [
     diagnosisId:{type:'string',description:'prepare 有多个已核实的 test 原因时，传对应的 diagnosisReview.items[].id。'}
   },['action'])],
   ['helper_extract','仅在授权编写的测试工程内使用。传 preflight.reuse.matches 中的方法 helper 和 extract.key，将完全相同且无外部依赖的函数移到共享文件并改原调用。先核对文件范围，工程占用时保留独立工作。中断后核对整组文件和并发编辑，完成后复测受影响用例。',object({helper:string,key:string})],
-  ['project_inspect', '仅在检查现状或有具体任务时调用。关联项目询问当前能否写、跑或支持测试时传 draft:true 和 readiness:true，一次返回项目、工具、环境、设备和团队状态，不要求用户确认。涉及实际工程时按 platformStatus、platforms 和 directories 核对相关目标。源码缺失或歧义只影响依赖该源码的工作，已装应用可独立验证。先看 preflight.gettingStarted 和 preflight.kitReview。源码查询优先按 targets 中各平台的 ref 和 commit，缺省跟随本地，issue 未解决前不要退回本地。只看编写条件时传 draft:true，不能把 draft 检查当成环境检查。识别与工程文件不符时先核实模块及配置，不以未识别断定工程不存在。按 preflight.readiness 核实所需测试途径和缺口。识别发起对话的项目：每个目录的 Git 仓库、分支、提交、标签和 iOS、Android 工程，测试代码位置和已记住的选择。点击调用行可展开项目卡片，需要选目录、选工程或确认分支时卡片直接显示。编写前和改完后按目标传 lessons.query，查 preflight.reuse 的公共方法及 review 中待核实的初始条件、固定候选、位置依赖、读失败兜底和自证断言。stepEvidence 只证明局部步骤，先复核，保留原失败。精确传 reuse.helper 查 preflight.reuse.impact 的调用、仅导入、相似实现及结果使用风险。observed 只证明进入方法。传同一 helper、impactOffset=next 和 impactDigest=inputDigest 查下页。reuse.query 搜索，reuse.offset 翻方法列表。具体编写、接手或排障时首次检查就传目标名称 lessons.query 或确切 lessons.caseId，可和 draft:true 同传。用已知平台与环境筛选，先完整读取 preflight.lessons 和 preflight.findings，不按字符截断。核实适用条件后复用，recheck 须先复验。聚焦静态复查传 quality，flowId、helper、scope=suite 三选一。核对 preflight.quality 的 coverage、gaps、truncated 和 probe，提示不能代替实际验证。', object({draft:{type:'boolean'},readiness:{type:'boolean'},quality:object({flowId:string,helper:string,scope:{enum:['suite']},platform:string},[]),reuse:object({query:string,helper:string,offset:integer,impactOffset:integer,impactDigest:string,platform:string,environment:string,app:string,revision:string},[]),lessons:object({query:string,caseId:string,platform:string,environment:string,app:string,revision:string,category:{enum:categories}},[])},[])],
+  ['project_inspect', '仅在检查现状或有具体任务时调用。关联项目询问当前能否写、跑或支持测试时传 draft:true 和 readiness:true，一次返回项目、工具、环境、设备和团队状态，不要求用户确认。涉及实际工程时按 platformStatus、platforms 和 directories 核对相关目标。源码缺失或歧义只影响依赖该源码的工作，已装应用可独立验证。先看 preflight.gettingStarted 和 preflight.kitReview。源码查询优先按 targets 中各平台的 ref 和 commit，缺省跟随本地，issue 未解决前不要退回本地。只看编写条件时传 draft:true，不能把 draft 检查当成环境检查。识别与工程文件不符时先核实模块及配置，不以未识别断定工程不存在。按 preflight.readiness 核实所需测试途径和缺口。识别发起对话的项目：每个目录的 Git 仓库、分支、提交、标签和 iOS、Android 工程，测试代码位置和已记住的选择。点击调用行可展开项目卡片，需要选目录、选工程或确认分支时卡片直接显示。编写前和改完后按目标传 lessons.query，查 preflight.reuse 的公共方法及 review 中待核实的初始条件、固定候选、位置依赖、读失败兜底和自证断言。stepEvidence 只证明局部步骤，先复核，保留原失败。精确传 reuse.helper 查 preflight.reuse.impact 的调用、仅导入、相似实现及结果使用风险。observed 只证明进入方法。传同一 helper、impactOffset=next 和 impactDigest=inputDigest 查下页。reuse.query 搜索，reuse.offset 翻方法列表。具体编写、接手或排障时首次检查就传目标名称 lessons.query 或确切 lessons.caseId，可和 draft:true 同传。用已知平台与环境筛选，先完整读取 preflight.lessons 和 preflight.findings，不按字符截断。核实适用条件后复用，recheck 须先复验。聚焦静态复查传 quality，flowId、helper、scope=suite 三选一。核对 preflight.quality 的 coverage、gaps、truncated 和 probe，提示不能代替实际验证。', object({draft:{type:'boolean'},readiness:{type:'boolean'},quality:object({flowId:string,helper:string,scope:{enum:['suite']},platform:string},[]),reuse:object({query:string,helper:string,offset:integer,impactOffset:integer,impactDigest:string,platform:string,environment:string,app:string,revision:string},[]),lessons:object({query:string,caseId:string,platform:string,environment:string,app:string,category:{enum:categories}},[])},[])],
   ['project_list', '列出 Test Lab 记住的项目。', object({})],
   ['project_forget', '忘记一个项目的源码目录和平台选择，运行记录保留。只能由用户点击触发。', object({root:string})],
   ['team_bind','连接团队、成员管理、更新和发布。只能由用户在测试页操作，不能由对话发起。',object({
@@ -90,10 +91,10 @@ const descriptors = [
   ['team_preview','查看指定团队版本的文件清单，指定 file 则返回该文件源码，均不执行。',object({version:integer,file:string},['version'])],
   ['team_reports','团队最近的运行，游标为上页最后一条的 seq。',object({before:integer},[])],
   ['team_report','查看团队运行的结构化断言、步骤、版本与诊断摘要。',object({runId:string})],
-  ['run_start', '目标设备占用时，已获准且准备好的用例可提交一次排队。queued 已受理，释放后自动复核设备再执行，沿用 nextForResult 等待，不要另发。只跑一次时，写入中断后只核实和恢复原操作，不得换请求编号再次写入。started:false 表示本次没有新运行。返回 kitReview 时先核实项目工具包和依赖副本，按 next 处理。有 inFlight 时按 nextForResult 等已有任务，verify 只核验不清理。有 recoveryProof 时仅返回历史凭据，不再等待。编写、排错、试跑一律 debug。用户要求正式运行才传 regression。必验项分为各端都要的 requiredChecks 和各端独有的 requiredChecksByProject。优先用 select.step 指定 debugStep 的 ID 复用现场单步验证，select.caseTag（不含 @）只算局部，不能完成正式验收。同一目标复用一条用例，先查 workspace_snapshot 的 overview，专项用 special。按 catalogKey 和本次所需 projects 正式复验。普通用例只选一端看 selectedRegression，不另存单端副本。单步只用 debug，涉及写入用独立的 withTestData 和本次 writeScope。运行用例条目时传 catalogKey、environment、purpose、projects、设备和 appId，涉及已授权的测试账号变更时加 writeScope。筛选、必验项和重试取自条目，不要再传 flow、select 或 requiredChecks。flow 只用于团队编排。已装应用用 appId 或按端 appIds。已授权的增删改与清理使用 writeScope。新写入可传本次可用别名 accountPool 自动分配，或按平台传 accountTags，单账号用 accountTag。也可在本地单平台只读 debug 用例调用 lab.bindTestIdentity 并核验身份，成功后用原会话 run_report 返回的 identityRunId 代替 accountTag，30 分钟内仅供同一设备、应用、环境的一次新写入，仍需本次授权。dataTags 标记共享数据。各端账号和数据摘要均独立时自动并行，否则核实设备、账号和数据独立后才传 independentDevices:true，冲突时传 false。接口项目可用 apiAccount 指定独立本机别名。恢复失败后单平台指定原运行 recoverRunId 配合 lab.recoverTestData 清理并复核，仅核对用 verifyRunId。进度自动更新到运行卡。codePinned 为真表示本轮测试代码已固定，原工程修复不影响本轮，新请求读取最新代码。按最新回执的 nextForResult 调用，同一请求 ID 和参数只启动一次。', object({
+  ['run_start', '目标设备占用时，已获准且准备好的用例可提交一次排队。queued 已受理，释放后自动复核设备再执行，沿用 nextForResult 等待，不要另发。只跑一次时，写入中断后只核实和恢复原操作，不得换请求编号再次写入。started:false 表示本次没有新运行。返回 kitReview 时先核实项目工具包和依赖副本，按 next 处理。有 inFlight 时按 nextForResult 等已有任务，verify 只核验不清理。有 recoveryProof 时仅返回历史凭据，不再等待。编写、排错、试跑一律 debug。用户要求正式运行才传 regression。必验项分为各端都要的 requiredChecks 和各端独有的 requiredChecksByProject。需要单步验证时用 select.step 指定 debugStep 的 ID，select.caseTag（不含 @）只算局部，不能完成正式验收。同一目标复用一条用例，先查 workspace_snapshot 的 overview，专项用 special。按 catalogKey 和本次所需 projects 正式复验。普通用例只选一端看 selectedRegression，不另存单端副本。单步只用 debug，涉及写入用独立的 withTestData 和本次 writeScope。运行用例条目时传 catalogKey、environment、purpose、projects、设备和 appId，涉及已授权的测试账号变更时加 writeScope。筛选、必验项和重试取自条目，不要再传 flow、select 或 requiredChecks。flow 只用于团队编排。已装应用用 appId 或按端 appIds。已授权的增删改与清理使用 writeScope。新写入可传本次可用别名 accountPool 自动分配，或按平台传 accountTags，单账号用 accountTag。也可在本地单平台只读 debug 用例调用 lab.bindTestIdentity 并核验身份，成功后用原会话 run_report 返回的 identityRunId 代替 accountTag，30 分钟内仅供同一设备、应用、环境的一次新写入，仍需本次授权。dataTags 标记共享数据。各端账号和数据摘要均独立时自动并行，否则核实设备、账号和数据独立后才传 independentDevices:true，冲突时传 false。接口项目可用 apiAccount 指定独立本机别名。恢复失败后单平台指定原运行 recoverRunId 配合 lab.recoverTestData 清理并复核，仅核对用 verifyRunId。进度自动更新到运行卡。codePinned 为真表示本轮测试代码已固定，原工程修复不影响本轮，新请求读取最新代码。按最新回执的 nextForResult 调用，同一请求 ID 和参数只启动一次。', object({
     unattended:{type:'boolean',description:'单台 Android 真机的 lab.roundTrip 正式目录回归，核实每组固定三项、原集合恢复、实际版本和无重启。单次运行传 true。'},
     dailySeries:{...object({limit:{type:'integer',minimum:2,maximum:100},previousRunId:string,allowRepair:{type:'boolean'}},['limit']),
-      description:'已授权多次日常正式运行时，首轮前按本地用例和平台登记上限 limit。已授权自主修复再验时从首轮起传 allowRepair:true。失败计次数，先核实恢复。后续沿用原登记并传上一正式 previousRunId，修复后刷新 catalogKey。不得为续跑回退代码。单次、调试、恢复和 unattended 不传。'},
+      description:'已授权多次日常正式运行时，首轮前按本地用例和平台登记上限 limit。已授权自主修复再验时从首轮起传 allowRepair:true。失败计次数，先核实恢复。仅失败轮可凭 not-started 确认未进入受保护写入，重新核实身份与基线后再续。后续沿用原登记并传上一正式 previousRunId，修复后刷新 catalogKey。同轮其他已登记修复的用例可在失败用例换版正式通过且核实恢复后沿用新摘要，仍用各自的编号和额度，连续次数重算。不得为续跑回退代码。单次、调试、恢复和 unattended 不传。'},
     stability:{...object({id:string,round:{type:'integer',minimum:1,maximum:5}}),description:'仅明确授权五轮稳定性验收时随 unattended:true 逐轮传相同批次标识和序号，标识用 8 到 80 位字母、数字、下划线或连字符。普通任务省略。每轮仍需本次独立授权。'},
     purpose:{enum:purposes}, requiredChecks:checks,requiredChecksByProject:{type:'object',additionalProperties:checks},
     reviewedKit:{type:'string',description:'已核实定制或明确保留原版时，传当前 kitReview.digest。工程或插件改变后重新核对。此参数不修改文件或授予写入权限。'},
@@ -111,7 +112,7 @@ const descriptors = [
   }, ['requestId', 'projects', 'environment'])],
   ['run_wait_any','同时跟进多条原会话运行，传各 runId 及最新 afterSeq，省略 waitMs。任一运行有变化就处理 results。needsInput 先按该项 nextForResult 单独调用 run_status，unavailable 重新核查来源。waitReview 仅供原会话复核已有证据，不能接管设备或判失败。其余按顶层 nextForResult 续等，终态查 run_report。',object({
     runs:{type:'array',minItems:1,maxItems:16,items:object({runId:string,afterSeq:integer},['runId'])},waitMs:{...integer,maximum:30000}},['runs'])],
-  ['run_status', '等待最终结果时沿用启动回执中的参数。用户询问进度时，progress.checkProgress.byProject 统计已观测的必验项，与用例数分开。先推进独立工作，再用 completion 等待宿主通知，省略 waitMs，勿反复轮询。waitReview 提示连续未命中的页面状态或可见范围，只读核实。原运行继续等待，勿据此操作设备或判失败。收到 assistance 后只在原会话按原规则核实候选，action 为 scroll 时用 run_navigate 选择一次滚动，普通建议或放弃用 run_assist，再继续等待。人工步骤会提前返回。收到 userAnswer 先核实或排查，暂停时先协助用户，准备恢复时再查状态。收到 caseFailures 时先查原报告，确认定位方法失效可先用 case_repair 准备并排队复验。继续等待原运行时按 nextForResult 原样传 afterSeq。多端正式运行和调试都保留 afterSeq。changes 是尝试或分端事件，提前查报告，不代表整轮结束。多条运行用 run_wait_any。projectResults 是分端结果，失败立即查 run_report，codePinned 为真时可直接修原工程中的测试方法。released 为真且数据已恢复、资源独立时立即用新请求单端调试，不等其他端。继续按最新 nextForResult 等待 remainingProjects，直到整轮结束。', object({runId: string, assistanceRequest:{type:'string',description:'断线或答复结果未知时仅传 runId 和原请求号，只读查询 assistanceReceipt。只有 verified 表示已复核前提。'}, waitFor:{enum:['completion','events','progress']}, afterSeq: integer, waitMs: {...integer, maximum: 30000}}, ['runId'])],
+  ['run_status', '等待最终结果时沿用启动回执中的参数。用户询问进度时，progress.checkProgress.byProject 统计已观测的必验项，与用例数分开。先推进独立工作，再用 completion 等待宿主通知，省略 waitMs，勿反复轮询。waitReview 提示连续未命中的页面状态或可见范围，只读核实。原运行继续等待，勿据此操作设备或判失败。收到 assistance 后只在原会话按原规则核实候选，action 为 scroll 时用 run_navigate 选择一次滚动，普通建议或放弃用 run_assist，再继续等待。人工步骤会提前返回。收到 userAnswer 先核实或排查，暂停时先协助用户，准备恢复时再查状态。收到 caseFailures 时先查原报告，确认定位方法失效可先用 case_repair 准备并排队复验。继续等待原运行时按 nextForResult 原样传 afterSeq。多端正式运行和调试都保留 afterSeq。changes 是尝试或分端事件，提前查报告，不代表整轮结束。多条运行用 run_wait_any。projectResults 是分端结果，失败立即查 run_report，codePinned 为真时可直接修原工程中的测试方法。released 为真且数据已恢复、资源独立时按原授权复验，不等其他端。只为具体疑点单端调试。继续按最新 nextForResult 等待 remainingProjects，直到整轮结束。', object({runId: string, assistanceRequest:{type:'string',description:'断线或答复结果未知时仅传 runId 和原请求号，只读查询 assistanceReceipt。只有 verified 表示已复核前提。'}, waitFor:{enum:['completion','events','progress']}, afterSeq: integer, waitMs: {...integer, maximum: 30000}}, ['runId'])],
   ['runtime_configure','选择本项目的运行能否在 Dolina 退出后继续。',object({background:{type:'boolean'}})],
   ['environment_check','检查运行环境及后台修复状态。optional 不阻塞普通真机运行，写草稿无需调用。',object({})],
   ['environment_repair','安装 agent-device 或 Android 系统镜像。真机无需镜像。action 为 start 或 cancel。',object({id:string,action:string})],
@@ -124,7 +125,7 @@ const descriptors = [
     issueKey:{type:'string',pattern:'^[a-z][a-z0-9_-]{0,38}$'},
     ...Object.fromEntries(['verified','inferred','missing'].map(key=>[key,{type:'array',maxItems:12,items:{type:'string',minLength:1,maxLength:1000}}])),
   },['runId','category','verified'])],
-  ['run_report', 'selectedRegression 仅验收所选平台，unselectedProjects 未验，不能替代全端 fullRegression。有 efficiencyReview 时按完整报告复核时间与缺口，firstPassReview 仅提示核实项目经验。失败先查恢复和 executionReview.items 的 diagnostic。先核实数据加载、同一步请求及目标服务，再看 localPlan 的命中方法和局部调试候选。分别核实现场阻塞和用例缺陷，按原因调用 diagnosis_save。按 diagnosisReview 离线修复可独立处理的部分。正式复验后有 lessonReview 时核对修复，按适用条件保存可复用的项目经验。已恢复再查用原运行 runId 和 recoveryProof 传原 platform、accountTag（或同会话有效的 identityRunId）及原有 dataTag，只读历史证明，不重放 verifyRunId 或 recoverRunId。历史不代表当前状态。跨会话分别读报告，只有同一会话可用新 runId 和原 compareRunId 查看 impact.priority、缺端、缺项和未复验调用者。byProject 的 helperRecheck 按原用例与方法对统计，changed 表示再次命中时方法或依赖摘要变化，不证明业务采用。仅用于安排复测，不能跨轮拼通过。先传 brief:true 看 run.codeSummary、逐平台验收和缺口，完整报告 attempts[].code 记录工作进程加载摘要。changed 需独立复验，unknown 不能证明代码版本。异常项的 firstIncident 提供首次异常线索，省略 brief 查看 observations、步骤和断言。前提受阻和业务失败分别判断。webView 中的 targets 对应最近一次尝试的具体步骤，诊断计数不能单独证明根因。集合往返正式验收看 acceptance.roundTrip 的 reasons、recovered 和 device，eligible 只代表运行证据，另核实宿主无外部协助。五轮任务查 acceptance.stability 的 status、completed、rounds，stopped 时先核实原失败与恢复，不再发下一轮。configuredRevision 仅为保存的构建偏好。已装应用功能通过不能证明源码分支通过，unverifiedRevisions 表示本次要求的版本未核实。按 checkProgress.byProject 分开报告匹配、不符、证据不全、尚未观测的必验项。matched 不能证明整轮通过。acceptance.fullRegression 只覆盖声明的断言，missingChecks 表示尚未由通过的用例核实，不能按未执行项计数。unresolved 表示待核实。acceptance.retention.confirmed 为真表示按用户授权核实并保留现状，无恢复证明，业务断言单独核对。按 acceptance 和 verification 核对本次所选范围，另查原要求中未覆盖的场景。', object({runId:string,recoveryProof:object({platform:{enum:['ios','android']},accountTag:string,identityRunId:string,dataTag:string},['platform']),compareRunId:string,compareHelper:{type:'string',description:'与 compareRunId 同传原方法标识 文件#方法。查 impact.byProject 各端 requestedHelper 的原调用者命中、版本和正式通过，签名含依赖。'},brief:{type:'boolean'},card:{type:'boolean'},historyOnly:{type:'boolean'}},['runId'])],
+  ['run_report', 'selectedRegression 仅验收所选平台，unselectedProjects 未验，不能替代全端 fullRegression。有 efficiencyReview 时按完整报告复核时间与缺口，firstPassReview 仅提示核实项目经验。lessonRenewal 列出本次同一用例，或原用例改名移出后命中同一公共方法的用例干净通过、可按原 issueKey 重新保存的待复核做法，核实仍适用再保存。失败时按 localPlan 并行核对恢复、查看 executionReview.items 的 diagnostic 和排查命中方法。核实数据加载、同一步请求及目标服务。修复明确且授权和恢复条件满足时直接正式复验，不例行加跑局部用例。分别核实现场阻塞和用例缺陷，按原因调用 diagnosis_save。按 diagnosisReview 离线修复可独立处理的部分。正式复验后有 lessonReview 时核对修复，按适用条件保存可复用的项目经验。日常失败时 not-started 只证明本次未登记写入，不计恢复或通过。已恢复再查用原运行 runId 和 recoveryProof 传原 platform、accountTag（或同会话有效的 identityRunId）及原有 dataTag，只读历史证明，不重放 verifyRunId 或 recoverRunId。历史不代表当前状态。跨会话分别读报告，只有同一会话可用新 runId 和原 compareRunId 查看 impact.priority、缺端、缺项和未复验调用者。byProject 的 helperRecheck 按原用例与方法对统计，changed 表示再次命中时方法或依赖摘要变化，不证明业务采用。仅用于安排复测，不能跨轮拼通过。先传 brief:true 看 run.codeSummary、逐平台验收和缺口，完整报告 attempts[].code 记录工作进程加载摘要。changed 需独立复验，unknown 不能证明代码版本。异常项的 firstIncident 提供首次异常线索，省略 brief 查看 observations、步骤和断言。前提受阻和业务失败分别判断。webView 中的 targets 对应最近一次尝试的具体步骤，诊断计数不能单独证明根因。集合往返正式验收看 acceptance.roundTrip 的 reasons、recovered 和 device，eligible 只代表运行证据，另核实宿主无外部协助。五轮任务查 acceptance.stability 的 status、completed、rounds，stopped 时先核实原失败与恢复，不再发下一轮。configuredRevision 仅为保存的构建偏好。已装应用功能通过不能证明源码分支通过，unverifiedRevisions 表示本次要求的版本未核实。按 checkProgress.byProject 分开报告匹配、不符、证据不全、尚未观测的必验项。matched 不能证明整轮通过。acceptance.fullRegression 只覆盖声明的断言，missingChecks 表示尚未由通过的用例核实，不能按未执行项计数。unresolved 表示待核实。acceptance.retention.confirmed 为真表示按用户授权核实并保留现状，无恢复证明，业务断言单独核对。按 acceptance 和 verification 核对本次所选范围，另查原要求中未覆盖的场景。', object({runId:string,recoveryProof:object({platform:{enum:['ios','android']},accountTag:string,identityRunId:string,dataTag:string},['platform']),compareRunId:string,compareHelper:{type:'string',description:'与 compareRunId 同传原方法标识 文件#方法。查 impact.byProject 各端 requestedHelper 的原调用者命中、版本和正式通过，签名含依赖。'},brief:{type:'boolean'},card:{type:'boolean'},historyOnly:{type:'boolean'}},['runId'])],
   ['run_list', '查看本项目最近 100 次运行，可按用途筛选。探索记录单独通过 explore_status 查看。模型或连接中断后原会话用 resume:true 只读查回任务、核验和待查计数。byProject 分端记录进展，reviewWrite 为真先核对操作和恢复结果，不重放。按 nextForResult 续查，不重复发起。', object({purpose:{enum:purposes},resume:{type:'boolean'},beforeRunId:string},[])],
   ['explore_start','使用 agent-device 在已登记设备的已安装应用上开始探索。',object({
     platform:string,device:string,app:string,activity:string,budget:object({maxMinutes:integer,maxActions:integer},[])
@@ -356,6 +357,7 @@ export function serveClient(socket, service, admission) {
     storage_status:()=>storage(service),
     storage_manage:(args,_s,_b,gesture)=>storage(service,args,gesture),
     experience_clear:({token,id},_s,_b,gesture)=>clearExperience(service,token,gesture,id),
+    experience_state:({token,id,state},_s,_b,gesture)=>setExperienceState(service,token,gesture,id,state),
     app_check:(args,source)=>appCheck(service,args,source),
     device_unregister:(args,_source,_binding,gesture)=>unregisterDevice(service,args,gesture),
     simulator_delete:({id},_source,_binding,gesture)=>deleteSimulator(service,id,gesture),
@@ -435,7 +437,7 @@ export function serveClient(socket, service, admission) {
       const stepEvidence=reuse?.matches.flatMap(({helper,evidence})=>
         evidence.filter(e=>e.local).map(e=>({helper,...e}))).slice(0,8);
       const filter={...args.lessons};
-      for(const k of ['environment','platform','app','revision'])if(args.reuse?.[k]&&!filter[k])filter[k]=args.reuse[k];
+      for(const k of ['environment','platform','app'])if(args.reuse?.[k]&&!filter[k])filter[k]=args.reuse[k];
       if(!filter.query&&!filter.caseId&&args.reuse?.query)filter.query=args.reuse.query;
       const exact=args.reuse?.helper;
       const methods=(reuse?.matches??[]).filter(m=>exact?m.helper===exact:
@@ -573,9 +575,9 @@ export function serveClient(socket, service, admission) {
         if(review)guidance.failureReview=review;
         // No parser or history reads on dashboard polls. Broken, moved or
         // older workspaces must still be able to retrieve the original report.
-        if(!compare&&report.sourceConversation===source){
+        if(!args.historyOnly&&!compare&&report.sourceConversation===source){
           try{
-            const plan=localPlan(service,report,source);
+            const plan=localPlan(service,report,source,guidance);
             if(plan)guidance.localPlan=plan;
             if(review&&plan?.code==='same'&&!plan.reviewWrite)
               guidance.failureReview=repeatedFailure(service,report,source)??review;
@@ -586,8 +588,6 @@ export function serveClient(socket, service, admission) {
             const review=checks.find(i=>report.cases[i.caseIndex].caseId===item.caseId&&i.project===item.project);
             if(review)item.next=review.diagnostic.next;
           }
-          if(guidance.localPlan?.mode==='inspect'&&checks.some(i=>['data','device-network','request','auth','insufficient'].includes(i.diagnostic.focus)))
-            guidance.localPlan.next='先核实原操作、恢复和 executionReview 的现场线索。仅对有独立证据的用例问题继续局部调试。'+guidance.localPlan.next;
         }
         const alignment=checkAlignment(original,report.cases);
         if(alignment)guidance.checkAlignment=alignment;
@@ -606,6 +606,12 @@ export function serveClient(socket, service, admission) {
           try {
             const first=firstPassReview(service,report,source);
             if(first)guidance.firstPassReview=first;
+          } catch { /* No advice without verifiable evidence. */ }
+        }
+        if(!compare&&!args.historyOnly){
+          try {
+            const renewal=renewalReview(service,report,source);
+            if(renewal)guidance.lessonRenewal=renewal;
           } catch { /* No advice without verifiable evidence. */ }
         }
       }
@@ -726,6 +732,9 @@ export function serveClient(socket, service, admission) {
           return send({id,result:{content:[frame]}});
         }
       }
+      // A longer wait than one call allows means "until something changes".
+      // Hand it to the host follow-up instead of failing the call.
+      if(['run_wait_any','run_status'].includes(params.name)&&Number.isInteger(args.waitMs)&&args.waitMs>30000)delete args.waitMs;
       if(params.name==='run_wait_any'){
         const source=meta['dolina/managedRead']||meta['dolina/userGesture']?undefined:meta['dolina/sourceConversation'];
         const budget=meta['dolina/completionWaitMs'];
@@ -801,7 +810,7 @@ export function serveClient(socket, service, admission) {
       const value = params.name==='workspace_snapshot'
         ? await readWorkspace(service,args,meta['dolina/managedRead']===true)
         : await handlers[params.name](args, meta["dolina/sourceConversation"], meta["dolina/environmentDigest"], meta["dolina/userGesture"], meta["dolina/hostProcess"], meta["dolina/project"], meta["dolina/managedRead"]===true, meta["dolina/sourceTurn"]);
-      if(['project_lesson_save','experience_clear','diagnosis_save','diagnosis_delete'].includes(params.name))invalidateExperience(service);
+      if(['project_lesson_save','experience_clear','experience_state','diagnosis_save','diagnosis_delete'].includes(params.name))invalidateExperience(service);
       // Only the desktop page may browse the whole local notebook.
       // Agents use project_inspect with task terms, even after a UI cache hit.
       if(params.name==='workspace_snapshot' && meta['dolina/managedRead']!==true) {

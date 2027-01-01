@@ -56,6 +56,12 @@ test('the packaged skill and slash command honor the same scope as project prefl
     assert.ok(docs.includes(name),name);
   assert.match(docs,/accountPool/);
   assert.match(docs,/recoverRunId/);
+  assert.match(skill,/即使.*通过.*references\/reports\.md#首次观察与稳定结果/);
+  const review=docs.split('## 首次观察与稳定结果\n')[1]?.split('\n## ')[0];
+  assert.match(review,/lab\.observe.*lab\.check/);
+  assert.match(review,/run_report.*cases\[\]\.attempts\[\]\.observations/);
+  assert.match(review,/出现次数.*样本数/);
+  assert.match(review,/不能.*最终.*即时/);
   assert.doesNotMatch([skill,docs,slash.prompt,authoringPolicy].join('\n'),
     /直接分给两个临时成员|必须从第一轮调试|双端共用一份场景|先打通每端|即使完全访问|真机安装需另行确认|240 字内/);
   for (const text of [slash.prompt,skill]) {

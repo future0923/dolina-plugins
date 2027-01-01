@@ -57,10 +57,11 @@ export function validateWriteScope(scope,projects) {
 // The desktop dialog can authorize the account currently on each selected
 // device. Identity is supplied later by the kit, before reading the baseline.
 // No parallelism is inferred from accounts whose identities are unknown.
-export function currentAccountGrant(projects) {
+export function currentAccountGrant(projects,localCase) {
   if(!projects.length||new Set(projects).size!==projects.length||projects.some(p=>!Object.hasOwn(devices,p)))
     throw Error('WRITE_SCOPE_INVALID · 请选择移动平台');
   const grant=Object.freeze({currentAccount:true,mode:'write',expiresAt:Date.now()+ttl,
+    ...(projects.length===1&&localCase&&{localCase:Object.freeze({...localCase})}),
     projects:Object.freeze([...projects]),accountTags:Object.freeze({}),dataTags:Object.freeze({})});
   issued.add(grant);
   return grant;
@@ -88,10 +89,34 @@ export function splitWriteScope(grant) {
   return scopes;
 }
 
+// A fresh desktop run may protect today's state without settling an earlier
+// incident. Match inside the actual account's exclusive lock, never by a
+// remembered device selection. catalogKey binds both suite digest and case.
+function sameLocalCase(localCase,runId,platform,environment,device,store,pending) {
+  if(!localCase||pending.target!==device.identity||pending.run===runId||
+     !/^[a-f0-9]{64}$/.test(localCase.catalogKey))return false;
+  const {db,catalogKey}=localCase;
+  const row=db.prepare(`SELECT params FROM runs WHERE id=? AND ended IS NOT NULL
+    AND state IN ('failed','error','cancelled','interrupted')
+    AND NOT EXISTS (SELECT 1 FROM runtime_options WHERE name='archived:'||runs.id AND value=1)
+    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.ended IS NULL AND json_extract(r.params,'$.writeOriginal')=?)`)
+    .get(pending.run,pending.run);
+  if(!row)return false;
+  const p=JSON.parse(row.params);
+  if(!p.writeBinding||p.catalogKey!==catalogKey||p.team||p.writeOriginal||p.previous||p.repair||
+     p.source||p.catalogSpecial||p.unattended||p.stability||p.accountContract||p.disposition||
+     (p.purpose??'regression')!=='regression'||p.repeat!==1||p.retries!==0||
+     !Array.isArray(p.projects)||p.projects.length!==1||p.projects[0]!==platform||
+     p.environment!==environment||p[platform+'Device']!==device.device||
+     (p.appIds?.[platform]??p.appId)!==device.app)return false;
+  const ctx=recoveryContext(store,pending.run,pending.target,device.device);
+  return !!ctx?.baseline&&ctx.cleanup===0&&ctx.journal===null&&!pendingTrip(store,pending.run);
+}
+
 // A single account may be shared across devices, work copies and projects.
 // Keep an exclusive SQLite lock across commits, just like device maintenance.
 // A process crash releases the lock but leaves an unverified marker in place.
-function reserve(root,accountTag,{original,identity,allowEmpty=false,tickets,operationId,connection,schema='main'}={}) {
+function reserve(root,accountTag,{original,identity,allowEmpty=false,tickets,operationId,connection,schema='main',alongside}={}) {
   const dir=join(root,'test-data-locks');
   mkdirSync(dir,{recursive:true,mode:0o700});
   const file=join(dir,digest(accountTag)+'.sqlite');
@@ -110,11 +135,14 @@ function reserve(root,accountTag,{original,identity,allowEmpty=false,tickets,ope
       throw Error('WRITE_STORAGE_UNSAFE · 账号与共享数据需要支持独占锁和回滚日志的本地存储');
     db.exec(`BEGIN EXCLUSIVE;
       CREATE TABLE IF NOT EXISTS ${schema}.pending(run TEXT, target TEXT); COMMIT`);
-    const pending=db.prepare(`SELECT run,target FROM ${schema}.pending`).get();
+    const claims=db.prepare(`SELECT run,target FROM ${schema}.pending ORDER BY rowid LIMIT 3`).all();
+    const [pending]=claims;
+    if(claims.length>2||claims.length===2&&(claims[1].target!==pending.target||claims[1].run===pending.run))
+      throw Error('WRITE_RECOVERY_MISMATCH · 待核实记录不一致');
     if(original){
       if(!(allowEmpty&&!pending)&&(pending?.run!==original||pending.target!==identity))
         throw Error('WRITE_RECOVERY_MISMATCH · 请核对原运行、账号、平台、环境和应用。若可能已恢复，先用原运行的 run_report.recoveryProof 查历史回执，不重复清理');
-    }else if(pending)throw Error(`WRITE_RECOVERY_REQUIRED · 原运行 ${pending.run} 仍有数据待核实。回到原会话，不重放。已知原会话正在处理时继续独立工作，不重复询问用户。收到核实结果并确认释放后再继续冲突操作。用户明确允许保留现状时，普通本地单端写入用 writeScope.verifyRunId 配合 disposition=keep-current 和 lab.verifyTestData 只读核实，单账号无人值守往返用 run_keep_state 核对日志。仅核验原基线用 verifyRunId。仅获准还原时用 recoverRunId 和 lab.recoverTestData。`);
+    }else if(pending&&!(claims.length===1&&alongside?.(db,pending)))throw Error(`WRITE_RECOVERY_REQUIRED · 原运行 ${pending.run} 仍有数据待核实。回到原会话，不重放。已知原会话正在处理时继续独立工作，不重复询问用户。收到核实结果并确认释放后再继续冲突操作。用户明确允许保留现状时，普通本地单端写入用 writeScope.verifyRunId 配合 disposition=keep-current 和 lab.verifyTestData 只读核实，单账号无人值守往返用 run_keep_state 核对日志。仅核验原基线用 verifyRunId。仅获准还原时用 recoverRunId 和 lab.recoverTestData。`);
     const path=join(dir,digest(accountTag)+'.runner.sqlite');
     if(tickets||existsSync(path)){
       const ticket=advanceData(path);
@@ -159,12 +187,22 @@ function bindJournal(state,run) {
     .run(journalDigest(state,run),run).changes!==1)throw Error('ROUNDTRIP_STORAGE');
 }
 
-function markPending({db,schema},resource,runId,target,trip,baseline,device) {
+function markPending({db,schema,prior},resource,runId,target,trip,baseline,device) {
   let context;
   transaction(db,()=>{
     trip?.begin();
     for(const table of resource?[schema,resource.schema]:[schema]){
-      const result=db.prepare(`INSERT INTO ${table}.pending VALUES (?,?)`).run(runId,target);
+      // Leave the first incident and its evidence intact. A second failure
+      // must be resolved first, even when a previous service opens this file.
+      if(prior)db.exec(`CREATE TRIGGER IF NOT EXISTS pending_order BEFORE DELETE ON pending
+        WHEN EXISTS(SELECT 1 FROM pending WHERE rowid<OLD.rowid)
+        BEGIN SELECT RAISE(ABORT,'WRITE_RECOVERY_MISMATCH'); END;
+        CREATE TRIGGER IF NOT EXISTS cleanup_order BEFORE UPDATE OF cleanup ON recovery_context
+        WHEN EXISTS(SELECT 1 FROM pending p JOIN pending newer ON newer.rowid<p.rowid WHERE p.run=OLD.run)
+        BEGIN SELECT RAISE(ABORT,'WRITE_RECOVERY_MISMATCH'); END`);
+      const result=prior?db.prepare(`INSERT INTO pending(rowid,run,target)
+        SELECT rowid-1,?,? FROM pending WHERE run=? AND target=?`).run(runId,target,prior,target)
+        :db.prepare(`INSERT INTO ${table}.pending VALUES (?,?)`).run(runId,target);
       if(result.changes!==1)throw Error('WRITE_RECOVERY_UNCONFIRMED');
     }
     if(baseline!==undefined){
@@ -240,6 +278,20 @@ function sealRecovery({db,schema},resource,original,target,verification,{keep=fa
       const count=db.prepare(`DELETE FROM ${table} WHERE run=? AND target=?`).run(original,target).changes;
       if(count>1||db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())throw Error('WRITE_RECOVERY_MISMATCH');
     }
+  });
+}
+
+// A normal, explicitly closed claim without even a begin request is
+// different from recovery. Never infer this from an empty pending table.
+function recordUnstarted({db,schema},run,target){
+  transaction(db,()=>{
+    const table=schema+'.write_not_started';
+    db.exec(`CREATE TABLE IF NOT EXISTS ${table}(
+      run TEXT PRIMARY KEY, target TEXT NOT NULL, device TEXT NOT NULL, at TEXT NOT NULL)`);
+    db.prepare(`INSERT INTO ${table} VALUES (?,?,?,?)`)
+      .run(run,target.identity,digest(target.device),new Date().toISOString());
+    db.exec(`DELETE FROM ${table} WHERE rowid IN
+      (SELECT rowid FROM ${table} ORDER BY rowid DESC LIMIT -1 OFFSET 256)`);
   });
 }
 
@@ -326,7 +378,7 @@ export function readRecoveryProof(service,runId,query,source) {
     throw Error('WRITE_SCOPE_INVALID · 请提供原平台、账号摘要和原有的数据摘要');
   if(typeof source!=='string'||!source||typeof runId!=='string')throw Error('RUN_NOT_FOUND');
   const {platform,accountTag,dataTag}=query;
-  const statement=service.db.prepare(`SELECT r.params FROM runs r JOIN run_origins o ON r.id=o.run
+  const statement=service.db.prepare(`SELECT r.rowid seq,r.params FROM runs r JOIN run_origins o ON r.id=o.run
     WHERE r.id=? AND o.conversation=? AND NOT EXISTS
       (SELECT 1 FROM runtime_options WHERE name='archived:'||r.id AND value=1)`);
   const binding=id=>{
@@ -335,7 +387,8 @@ export function readRecoveryProof(service,runId,query,source) {
     const params=JSON.parse(row.params),app=params.appIds?.[platform]??params.appId;
     if(params.team?.scope!==service.team?.scope||!params.writeBinding||!params.projects?.includes(platform)||
        !app||!params.environment||!params[platform+'Device'])return;
-    return {identity:targetIdentity(params.environment,platform,app,dataTag),device:params[platform+'Device']};
+    return {identity:targetIdentity(params.environment,platform,app,dataTag),device:params[platform+'Device'],
+      seq:row.seq,daily:!!params.dailySeries};
   };
   const original=binding(runId);
   if(!original)throw Error('RUN_NOT_FOUND');
@@ -346,20 +399,43 @@ export function readRecoveryProof(service,runId,query,source) {
     const file=join(dirname(service.dir),'test-data-locks',digest(accountTag)+'.sqlite');
     db=new DatabaseSync(file,{readOnly:true});
     db.exec('BEGIN');
-    const pending=db.prepare('SELECT run,target FROM pending').get();
-    if(pending?.run===runId&&pending.target===original.identity)return {state:'pending'};
+    const pending=db.prepare('SELECT run,target FROM pending ORDER BY rowid').get();
+    if(db.prepare('SELECT 1 FROM pending WHERE run=? AND target=?').get(runId,original.identity)){
+      // A recovery worker may request either kind of evidence. Its environment
+      // does not tell the caller which one the original operation recorded.
+      const proof={state:'pending'};
+      try{
+        const context=recoveryContext({db,schema:'main'},runId,original.identity,original.device);
+        if(context&&(context.baseline||context.journal))
+          proof.materials={baseline:!!context.baseline,journal:!!context.journal};
+      }catch{ /* Missing, stale or damaged evidence never releases a claim. */ }
+      return proof;
+    }
     const kept=keptReceipt(db,runId,original.identity);
     if(kept)return kept;
+    const exists=table=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    if(original.daily&&exists('write_not_started')){
+      const row=db.prepare('SELECT at FROM write_not_started WHERE run=? AND target=? AND device=?')
+        .get(runId,original.identity,digest(original.device));
+      if(row){
+        if(pending||!Number.isFinite(Date.parse(row.at))||exists('recovery_proof')&&
+           db.prepare('SELECT 1 FROM recovery_proof WHERE run=?').get(runId))return unknown;
+        return {state:'not-started',at:row.at};
+      }
+    }
     const proof=db.prepare('SELECT rowid,verification,at FROM recovery_proof WHERE run=? AND target=?')
       .get(runId,original.identity);
     if(!proof||!Number.isFinite(Date.parse(proof.at)))return unknown;
     const verified=binding(proof.verification);
     if(verified?.identity!==original.identity||verified.device!==original.device)return unknown;
     // Never disclose another project's or conversation's later activity.
-    const later=db.prepare('SELECT run FROM recovery_proof WHERE rowid>? AND target=? UNION ALL SELECT run FROM pending WHERE target=?')
+    const later=db.prepare('SELECT run,0 open FROM recovery_proof WHERE rowid>? AND target=? UNION ALL SELECT run,1 open FROM pending WHERE target=?')
       .iterate(proof.rowid,original.identity,original.identity);
     let newerActivity=false;
-    for(const {run} of later)if(binding(run)?.identity===original.identity){newerActivity=true;break;}
+    for(const {run,open} of later){
+      const entry=binding(run);
+      if(entry?.identity===original.identity&&(!open||entry.seq>verified.seq)){newerActivity=true;break;}
+    }
     return {state:'verified',verifiedAt:proof.at,verificationRunId:proof.verification,newerActivity};
   } catch {
     // Busy, old, pruned or unreadable history cannot justify repeating a write.
@@ -439,7 +515,7 @@ process.once('exit',()=>{
   for(const dir of socketDirs)try{discardSocketDir(dir);}catch{}
 });
 
-export async function createWriteGuard({runId,environment,targets,registeredDevices={},dir,storageRoot,writeScope,tripOptions,sequence,excluded=new Set()}) {
+export async function createWriteGuard({runId,environment,targets,registeredDevices={},dir,storageRoot,writeScope,dailySeries=false,tripOptions,sequence,excluded=new Set()}) {
   const {accountTags,dataTags,projects,expiresAt,original,mode}=writeScope;
   if(!runId||!environment||!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+ttl||expiresAt<=Date.now())
     throw Error('WRITE_SCOPE_EXPIRED · 本次授权已过期');
@@ -528,7 +604,7 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
   let closing;
   const server=createServer(socket=>{
     clients.add(socket);
-    let line='',target,state,started=false,trip,account;
+    let line='',target,state,started=false,beginRequested=false,trip,account;
     socket.setEncoding('utf8');
     socket.setTimeout(5000,()=>socket.destroy());
     socket.on('error',()=>socket.destroy());
@@ -550,6 +626,8 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
       try{msg=JSON.parse(line);}catch{return socket.destroy();}
       line='';
       if(state?.owner===socket){
+        if(msg?.op==='begin')beginRequested=true;
+        if(state.prior&&msg?.op==='trip')return socket.end('ROUNDTRIP_SCOPE\n');
         if(keep&&(msg?.op==='trip'||msg?.op==='cleanup'||!permitted()))
           return socket.end('disposition\n');
         if(msg?.op==='trip'){
@@ -608,6 +686,11 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
           return;
         }
         if(!started&&msg?.op==='begin'&&Date.now()<expiresAt){
+          if(state.prior){
+            // A codec may encode an empty collection as the empty string.
+            if(msg.readOnly===true||typeof msg.baseline!=='string')return socket.end('ROUNDTRIP_BASELINE\n');
+            if(!permitted()||!state.recheck())return socket.end('target\n');
+          }
           if(keep&&((mode==='verify')!==(msg.readOnly===true)))return socket.end('disposition\n');
           if(loginDenied())return socket.end('ROUNDTRIP_LOGIN\n');
           if(msg.baseline!==undefined&&(original||typeof msg.baseline!=='string'||
@@ -637,6 +720,12 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
         const retained=keep&&started&&msg?.outcome==='kept'&&msg.confirmed===true;
         const incompatible=msg?.outcome==='kept'&&!retained||keep&&msg?.outcome==='verified';
         state.failed=!started||(keep?!retained:msg?.outcome!=='verified');
+        if(dailySeries===true&&projects.length===1&&mode==='write'&&!original&&!keep&&!sequence&&
+           !tripOptions?.strict&&!trip&&!writeScope.currentAccount&&!beginRequested&&!started&&
+           !state.pendingRun&&msg?.outcome==='unverified'&&Object.keys(msg).length===1){
+          try{recordUnstarted(state,runId,target);}
+          catch{return socket.destroy();}
+        }
         if(!state.failed){
           try{
             sealRecovery(state,target.resource,original??runId,target.identity,runId,{keep:retained});
@@ -689,7 +778,20 @@ export async function createWriteGuard({runId,environment,targets,registeredDevi
         if(!tag(msg.accountTag))return respond('identity');
         if(!accounts.has(msg.accountTag)) {
           try {
-            const account={db:reserve(storageRoot,msg.accountTag),schema:'main'};
+            const account={schema:'main'};
+            account.db=reserve(storageRoot,msg.accountTag,{alongside:(db,pending)=>{
+              if(!writeScope.localCase||!permitted()||sequence||tripOptions?.strict||tripOptions?.batch)return false;
+              const recheck=()=>{
+                try{
+                  return sameLocalCase(writeScope.localCase,runId,msg.platform,environment,device,
+                    {db,schema:'main'},pending);
+                }catch{return false;}
+              };
+              if(!recheck())return false;
+              account.prior=pending.run;
+              account.recheck=recheck;
+              return true;
+            }});
             accounts.set(msg.accountTag,account);
             states.push(account);
           } catch(error) {

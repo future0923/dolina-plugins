@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {existsSync,mkdirSync,mkdtempSync,rmSync,statSync} from 'node:fs';
 import {createConnection,Server} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 
@@ -100,3 +101,60 @@ test('early process exit releases the transport and allows another writer',async
   const next=await start();
   await next.close();
 });
+
+for(const scenario of ['explicit','non-daily','disconnect','rejected begin','started',
+  'preflight','wrong account','wrong outcome','extra fields']){
+  test('daily no-write evidence requires an explicit unverified close before any begin · '+scenario,async t=>{
+    const {params,start}=fixture(t);
+    const {runId,environment,storageRoot}=params;
+    const device='registered-device',accountTag='1234567890abcdef';
+    const guard=await start({dailySeries:scenario!=='non-daily',registeredDevices:{android:device}});
+    const client=createConnection({path:guard.path,allowHalfOpen:scenario==='rejected begin'});
+    const exchange=async(message,expected)=>{
+      const response=once(client,'data',{signal:AbortSignal.timeout(5000)});
+      client.write(JSON.stringify(message)+'\n');
+      assert.equal(String((await response)[0]),expected+'\n');
+    };
+    const identity={runId,environment,platform:'android',serial:'fixture',app:'org.test',mode:'write',retry:0};
+    try{
+      await once(client,'connect');
+      if(scenario==='preflight')await exchange({...identity,op:'preflight'},'available');
+      else if(scenario==='wrong account')await exchange({...identity,accountTag:'aaaaaaaaaaaaaaaa'},'identity');
+      else {
+        await exchange({...identity,accountTag},'authorized');
+        if(scenario==='rejected begin'){
+          await exchange({op:'begin',baseline:123},'ROUNDTRIP_BASELINE');
+          // Unix sockets allow a late close message after rejection. Windows
+          // pipes need not support a half-close. Neither proves no begin.
+          if(!win32){
+            const closed=once(client,'close',{signal:AbortSignal.timeout(5000)});
+            client.end(JSON.stringify({outcome:'unverified'})+'\n');
+            await closed;
+          }
+        }else if(scenario!=='disconnect'){
+          if(scenario==='started')await exchange({op:'begin'},'begin');
+          await exchange({outcome:scenario==='wrong outcome'?'verified':'unverified',
+            ...(scenario==='extra fields'&&{confirmed:true})},'closed');
+        }
+      }
+    }finally{
+      client.destroy();
+      await guard.close();
+    }
+    const digest=value=>createHash('sha256').update(value).digest('hex');
+    const db=new DatabaseSync(join(storageRoot,'test-data-locks',digest(accountTag)+'.sqlite'),{readOnly:true});
+    try{
+      const has=table=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+      const rows=has('write_not_started')?db.prepare('SELECT run,target,device,at FROM write_not_started').all():[];
+      assert.equal(rows.length,scenario==='explicit'?1:0);
+      if(rows.length){
+        assert.equal(rows[0].run,runId);
+        assert.equal(rows[0].target,digest(JSON.stringify([environment,identity.platform,identity.app])));
+        assert.equal(rows[0].device,digest(device));
+        assert.ok(Number.isFinite(Date.parse(rows[0].at)));
+      }
+      assert.equal(db.prepare('SELECT run FROM pending').get()?.run,scenario==='started'?runId:undefined);
+      if(has('recovery_proof'))assert.equal(db.prepare('SELECT run FROM recovery_proof').get(),undefined);
+    }finally{db.close();}
+  });
+}

@@ -19,6 +19,9 @@ const targets=new WeakMap();
 const writeConnections=new WeakMap();
 const navigators=new WeakMap();
 const assignedDrivers=new Set();
+// A second Device object in this worker must not replay an unconfirmed
+// app open. Ordinary device-only reads and recovery remain available.
+const pendingBindings=new Set();
 
 // Compare the visible scene in memory. Ignore ephemeral driver refs and
 // system clocks. No page values or fingerprints are stored in the trace.
@@ -332,6 +335,23 @@ function lostReceipt(error){
   if(error?.message?.startsWith('Android automation helper output could not be parsed'))return 'helper-parse';
   return requestCancelled(error)||error?.name==='AbortError'||error?.code==='ABORT_ERR'?'cancelled':'unknown';
 }
+// Only the SDK's explicit "no" proves non-dispatch. A missing marker
+// could be a viewport read or the actual gesture. Never retain process text.
+function helperFailure(error,details){
+  const dispatch=details?.dispatched==='no'?'no':details?.dispatched==='unknown'?'unknown':'unspecified';
+  const output=typeof details?.stdout==='string'?details.stdout.slice(0,8192):undefined;
+  const reply=output===undefined?'unavailable':!output.trim()?'empty':
+    /^INSTRUMENTATION_RESULT: shortMsg=Process crashed\b/m.test(output)?'crash':
+    /^INSTRUMENTATION_ABORTED:/m.test(output)?'aborted':
+    /^INSTRUMENTATION_FAILED:/m.test(output)?'failed':
+    output.includes('...<truncated>')?'truncated':
+    /^INSTRUMENTATION_RESULT: agentDeviceProtocol=android-snapshot-helper-v1\s*$/m.test(output)?'protocol':
+    /^INSTRUMENTATION_RESULT:/m.test(output)?'result':'other';
+  error.helper={dispatch,reply};
+  const note=dispatch==='no'?'明确未派发':dispatch==='unknown'?'派发状态未知':'未提供派发状态';
+  error.message+=' · '+note+' · helper='+reply;
+  return error;
+}
 function unknownGesture(kind,reason){
   const marker=reason==='helper-parse'?' [helper-parse]':
     reason==='scroll_no_progress'?' [scroll_no_progress] 驱动未观察到内容移动':'';
@@ -539,19 +559,20 @@ function limit(n,min,max) {
 // Per public call, so two concurrent reads and nested project callbacks
 // cannot attribute each other's activity to the wrong wait. All durations
 // except helperMs are measured locally. Never retain SDK response objects.
-const androidReads=new AsyncLocalStorage();
+const deviceReads=new AsyncLocalStorage();
 function readMeter(){
   return {requests:0,frames:0,requestMs:0,longestMs:0,treeMs:0,conditionMs:0,intervalMs:0};
 }
 function measureTree(read){
-  const meter=androidReads.getStore();
+  const meter=deviceReads.getStore();
   if(!meter)return read();
   const start=performance.now();
   try{return read();}finally{meter.treeMs+=performance.now()-start;}
 }
 function readTiming(meter){
   if(!meter?.requests)return;
-  const facts={...meter};
+  const {tapPhase,...facts}=meter;
+  if(tapPhase&&facts.failure)facts.failurePhase=tapPhase;
   for(const key of Object.keys(facts))if(key.endsWith('Ms'))facts[key]=Math.round(facts[key]);
   return facts;
 }
@@ -561,7 +582,9 @@ function timingText(t){
   if(t.helperSamples)parts.push('手机采集 '+t.helperSamples+' 帧 '+t.helperMs+' ms（含在请求内）');
   if(t.presentationFailure)parts.push('驱动处理控件树受阻 '+t.presentationFailure);
   if(t.retry)parts.push('只读补采 1 次 '+t.retry);
-  if(t.failure)parts.push('读屏失败 '+t.failure);
+  if(t.navigationRefusal)parts.push('首次导航'+actionReasons.get(t.navigationRefusal)+'，驱动确认未派发');
+  const stage={before:'点击前',recheck:'导航复核时',after:'点击后'}[t.failurePhase];
+  if(t.failure)parts.push((stage??'')+'读屏失败 '+t.failure);
   parts.push('本地控件树 '+t.treeMs+' ms，条件 '+t.conditionMs+' ms，轮询间隔 '+t.intervalMs+' ms');
   return parts.join(' · ');
 }
@@ -1080,7 +1103,51 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return await androidProcess(serial,app);
     }catch{return;}
   }
-  let initialProcess;
+  let initialProcess,foregroundBinding,boundProcess;
+  const strictTrip=!!process.env.TESTLAB_TRIP_AUDIT;
+  const bindingKey=JSON.stringify([runId,shared,serial,app]);
+  const captures={sessionFrames:0,reusedFrames:0,instrumentFrames:0};
+  // Opening with an app gives the SDK ownership until sessions.close. There
+  // is no detach in 0.22.4. Never infer consent from an ordinary attachment.
+  function requireAssignment(){
+    if(process.env.TESTLAB_RUN_ID!==runId||process.env.TESTLAB_DEVICE_STATE_DIR!==shared||
+       process.env.TESTLAB_ANDROID_SERIAL!==serial||process.env.TESTLAB_ANDROID_APP_ID!==app||
+       strictTrip||process.env.TESTLAB_TRIP_AUDIT)
+      throw Error('DEVICE_SCOPE · 当前设备任务与绑定范围不一致');
+  }
+  async function verifyForeground(baseline){
+    requireAssignment();
+    const shell=await probes();
+    if(await shell?.androidForeground(serial,app)!==true)
+      throw Error('DEVICE_SCOPE · 未核实目标应用在前台');
+    const current=await shell.androidProcess(serial,app);
+    if(!current||baseline&&current!==baseline)
+      throw Error('DEVICE_PROCESS_UNKNOWN · 无法确认绑定时的应用进程是否一致');
+    requireAssignment();
+    return current;
+  }
+  async function bindAndroidForeground(){
+    if(ios||!managedDriver||!shared||!runId||assigned!==serial||expected!==app||
+       !attached||owned||terminated||androidAttachOnly||activity||foregroundBinding||
+       writeConnections.has(device))
+      throw Error('DEVICE_SCOPE · 当前会话不支持绑定前台应用');
+    active();
+    boundProcess=await verifyForeground(initialProcess);
+    await issue('launch',async()=>{
+      const request=options(60000);
+      requireAssignment();
+      if(writeConnections.has(device))throw Error('DEVICE_SCOPE · 写入期间不可绑定应用');
+      // The driver may have acquired the app even if no reply arrives.
+      if(pendingBindings.has(bindingKey))throw Error('DEVICE_BUSY · 本轮已有未释放或未确认的应用绑定');
+      pendingBindings.add(bindingKey);
+      foregroundBinding='uncertain';
+      const reply=await bounded(Promise.resolve(client.apps.open({...target,...request,snapshot:false,relaunch:false})),request.signal);
+      if(reply?.appBundleId!==app)throw Error('DEVICE_SCOPE · 未确认绑定的目标应用');
+      await verifyForeground(boundProcess);
+      active();
+    });
+    foregroundBinding='bound';
+  }
   const pending=new Set();
   let exclusiveOperation=false,previousTap,sequence=0,tapAttempt,viewportReadback=false;
   const track=(call,exclusive=false,key)=>async(...args)=>{
@@ -1092,6 +1159,10 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     const viewportWait=key==='waitPage'&&args[1]?.viewport!==undefined;
     const reserve=exclusive||entryWait||viewportWait||(key==='ensurePage'&&args[1]?.entry!==undefined);
     if(exclusiveOperation||(reserve&&pending.size))throw Error('DEVICE_BUSY · 设备正在读取或操作');
+    if(foregroundBinding&&key!=='androidCaptureCounts'){
+      requireAssignment();
+      if(foregroundBinding!=='bound')throw Error('DEVICE_SCOPE · 应用绑定结果未确认，请关闭当前会话');
+    }
     if(reserve)exclusiveOperation=true;
     // Associate only adjacent, sequential actions. Intervening calls invalidate
     // the comparison. Don't retain text, selectors, device refs or screenshots.
@@ -1101,14 +1172,14 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     previousTap=undefined;
     sequence++;
     const run=()=>key==='waitPage'||key==='waitUntil'?call(args[0],args[1],origin,entryWait,readback):call(...args);
-    const meter=ios?undefined:readMeter();
-    const work=Promise.resolve().then(()=>meter?androidReads.run(meter,run):run());
+    const meter=readMeter();
+    const work=Promise.resolve().then(()=>deviceReads.run(meter,run));
     pending.add(work);
     try {return await work;}
     catch(error){
       const timing=readTiming(meter);
       if(timing&&error instanceof Error&&Object.isExtensible(error)&&!error.readTiming&&
-          (internalTimeouts.has(error)||readCancellations.has(error)||error.code==='ACTION_UNCERTAIN'||
+          (internalTimeouts.has(error)||readCancellations.has(error)||error.code==='READ_FAILED'||error.code==='ACTION_UNCERTAIN'||
             error.code==='ACTION_BLOCKED'||error.code==='NAVIGATION_UNCHANGED'||error.code==='PAGE_ROUTE_UNKNOWN'||
             error.code==='PAGE_ROUTE_UNCHANGED'||typeof error.code==='string'&&error.code.startsWith('LOCATOR_'))){
         error.readTiming=timing;
@@ -1130,15 +1201,24 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       while(pending.size)await Promise.allSettled(pending);
       const lastProcess=initialProcess&&await processIdentity();
       await checkNetwork('close');
+      const errors=[];
       try {
-        try {await iosPageLease?.close?.();}
-        finally {
-          if(!androidAttachOnly||attachSent)await client?.sessions.close(requestOptions(10000));
+        if(foregroundBinding){
+          try {
+            await verifyForeground(boundProcess);
+            if(initialProcess&&lastProcess!==initialProcess)throw Error('DEVICE_PROCESS_UNKNOWN · 结束时未核实原应用进程');
+          }catch(error){errors.push(error);}
         }
-      } finally {
-        await runtime?.stop();
-      }
-      release();
+        try {await iosPageLease?.close?.();} catch(error){errors.push(error);}
+        if(!androidAttachOnly||attachSent){
+          try {await client?.sessions.close(requestOptions(foregroundBinding?15000:10000));}
+          catch(error){errors.push(error);}
+        }
+        try {await runtime?.stop();} catch(error){errors.push(error);}
+      } finally {release();}
+      if(errors.length>1)throw new AggregateError(errors,'设备状态核验或关闭会话失败');
+      if(errors.length)throw errors[0];
+      if(foregroundBinding==='bound')pendingBindings.delete(bindingKey);
       audit(!lastProcess?'processUnknown':lastProcess===initialProcess?'processStable':'processChanged');
       audit('closed');
     })();
@@ -1187,6 +1267,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     try{await checkNetwork('check');}catch{}
   }
   async function open(restart) {
+    if(foregroundBinding)throw Error('DEVICE_SCOPE · 绑定后禁止重新打开应用');
     const restarted=restart||terminated;
     const result=await issue(restarted?'restart':'launch',async()=>{
       if(!restarted&&!owned){
@@ -1209,84 +1290,97 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
   const launch = () => open(relaunch);
   async function snapshot(ms=90000,waiting=false) {
     const request=options(ms);
-    if(!ios){
-      const meter=androidReads.getStore();
-      const end=performance.now()+ms;
-      // One settled cancellation or explicit helper timeout may warrant a
-      // fresh read. Never replay a gesture or race an SDK ignoring cancellation.
-      for(;;){
-        const canRetry=waiting&&meter&&!meter.retry&&ms>=12000;
-        const soft=canRetry?AbortSignal.timeout(Math.min(10000,Math.floor(ms*0.6))):undefined;
-        const signal=soft?AbortSignal.any([request.signal,soft]):request.signal;
-        const start=performance.now();
-        if(meter)meter.requests++;
-        let work;
-        try{
-          active();
-          work=Promise.resolve(client.capture.snapshot({...request,signal}));
-          const result=await bounded(work,request.signal);
-          if(meter){
-            meter.frames++;
-            const meta=result?.androidSnapshot;
-            // agent-device 0.22.4 reports helper elapsed time on some frames.
-            // The remainder includes transport and driver work, not just ADB.
-            if(meta?.backend==='android-helper'){
-              if(Number.isFinite(meta.elapsedMs)&&meta.elapsedMs>=0&&meta.elapsedMs<=120000){
-                meter.helperSamples=(meter.helperSamples??0)+1;
-                meter.helperMs=(meter.helperMs??0)+meta.elapsedMs;
-              }
-              const phase=meta.presentationFailure?.phase;
-              if(['deadline','complexity','regular-invariant'].includes(phase))meter.presentationFailure=phase;
+    const meter=deviceReads.getStore();
+    const end=performance.now()+ms;
+    // One settled cancellation or explicit helper timeout may warrant a
+    // fresh read. Never replay a gesture or race an SDK ignoring cancellation.
+    let viewportRetries=0;
+    for(;;){
+      // XCTest has its own transient viewport recovery. Do not compound
+      // it with a soft cancellation. Both share the original hard deadline.
+      if(viewportRetries){
+        const pause=performance.now();
+        try {await delay(250*2**(viewportRetries-1),undefined,{signal:request.signal});}
+        catch {throw Object.assign(waitTimeout('读取设备页面超时'),{phase:'snapshot'});}
+        finally{if(meter)meter.intervalMs+=performance.now()-pause;}
+        active();
+        audit('retry');
+      }
+      const canRetry=waiting&&meter&&!meter.retry&&!viewportRetries&&ms>=(ios?20000:12000);
+      const soft=canRetry?AbortSignal.timeout(ios?15000:Math.min(10000,Math.floor(ms*0.6))):undefined;
+      const signal=soft?AbortSignal.any([request.signal,soft]):request.signal;
+      const start=performance.now();
+      if(meter)meter.requests++;
+      let work;
+      try{
+        active();
+        work=Promise.resolve(client.capture.snapshot({...request,signal}));
+        const result=await bounded(work,request.signal);
+        if(ios)firstSnapshot=false;
+        const meta=ios?undefined:result?.androidSnapshot;
+        if(foregroundBinding==='bound'&&meta?.backend==='android-helper'){
+          if(meta.helperTransport==='persistent-session'){
+            captures.sessionFrames++;
+            if(meta.helperSessionReused===true)captures.reusedFrames++;
+          }else if(meta.helperTransport==='instrumentation')captures.instrumentFrames++;
+        }
+        if(meter){
+          meter.frames++;
+          // agent-device 0.22.4 reports helper elapsed time on some frames.
+          // The remainder includes transport and driver work, not just ADB.
+          if(meta?.backend==='android-helper'){
+            if(Number.isFinite(meta.elapsedMs)&&meta.elapsedMs>=0&&meta.elapsedMs<=120000){
+              meter.helperSamples=(meter.helperSamples??0)+1;
+              meter.helperMs=(meter.helperMs??0)+meta.elapsedMs;
             }
-          }
-          return result;
-        }catch(error){
-          if(request.signal.aborted){
-            if(meter&&draining.has(work))meter.pendingRequestMs=performance.now()-start;
-            throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});
-          }
-          const failure=androidTimeout(error);
-          const cancelled=requestCancelled(error)||error?.name==='AbortError'||error?.code==='ABORT_ERR';
-          const local=soft?.aborted&&signal.reason===soft.reason&&
-            (error===soft.reason||cancelled&&error?.cause===soft.reason);
-          if(canRetry&&(failure||local)&&end-performance.now()>=2000&&!closing&&!draining.size){
-            meter.retry=failure??'cancelled';
-            audit('retry');
-            continue;
-          }
-          if(!failure&&(cancelled||local)){
-            if(meter)meter.failure='cancelled';
-            throw cancelledRead();
-          }
-          if(!failure)throw error;
-          if(meter)meter.failure=failure;
-          // Do not forward device names, command lines or diagnostic paths.
-          const timeout=waitTimeout('读取设备页面超时');
-          timeout.message='Android snapshot helper failed: '+failure+' timed out';
-          throw Object.assign(timeout,{phase:failure});
-        }finally{
-          if(meter){
-            const elapsed=performance.now()-start;
-            meter.requestMs+=elapsed;
-            meter.longestMs=Math.max(meter.longestMs,elapsed);
+            const phase=meta.presentationFailure?.phase;
+            if(['deadline','complexity','regular-invariant'].includes(phase))meter.presentationFailure=phase;
           }
         }
-      }
-    }
-    // XCTest can briefly lose the viewport during navigation or relaunch.
-    // Retry only the read, within the original deadline. Never replay a gesture.
-    for(let attempt=0;;attempt++) {
-      try {
-        active();
-        if(attempt)audit('retry');
-        const result=await bounded(Promise.resolve(client.capture.snapshot(request)),request.signal);
-        firstSnapshot=false;
         return result;
-      } catch (error) {
-        if(request.signal.aborted)throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});
-        if(attempt>=4 || !error?.message?.includes('regular iOS snapshot presentation requires a valid viewport'))throw error;
-        try {await delay(250*2**attempt,undefined,{signal:request.signal});}
-        catch {throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});}
+      }catch(error){
+        if(request.signal.aborted){
+          if(meter&&draining.has(work))meter.pendingRequestMs=performance.now()-start;
+          throw Object.assign(waitTimeout('读取设备页面超时',{cause:error}),{phase:'snapshot'});
+        }
+        const failure=ios?undefined:androidTimeout(error);
+        const cancelled=requestCancelled(error)||error?.name==='AbortError'||error?.code==='ABORT_ERR';
+        const local=soft?.aborted&&signal.reason===soft.reason&&
+          (error===soft.reason||cancelled&&error?.cause===soft.reason);
+        if(canRetry&&(failure||local)&&end-performance.now()>=2000&&!closing&&!draining.size){
+          meter.retry=failure??'cancelled';
+          audit('retry');
+          continue;
+        }
+        if(!failure&&(cancelled||local)){
+          if(meter)meter.failure='cancelled';
+          throw cancelledRead();
+        }
+        if(ios&&viewportRetries<4&&!meter?.retry&&
+           error?.message?.includes('regular iOS snapshot presentation requires a valid viewport')){
+          viewportRetries++;
+          continue;
+        }
+        // A driver error may contain a selector, transport address or page text.
+        // Classify only a failed snapshot, never a thrown project predicate.
+        if(!failure&&meter?.tapPhase&&!['DEVICE_STOPPED','DEVICE_AUDIT'].includes(error?.code)){
+          meter.failure=['ECONNRESET','ECONNREFUSED','EPIPE'].includes(error?.code)?'disconnected':
+            ios&&error?.message?.includes('regular iOS snapshot presentation requires a valid viewport')?'viewport':
+            lostReceipt(error)==='helper-parse'?'helper-parse':'driver';
+          throw Object.assign(Error('READ_FAILED · 未取得设备快照'),{code:'READ_FAILED',phase:'snapshot'});
+        }
+        if(!failure)throw error;
+        if(meter)meter.failure=failure;
+        // Do not forward device names, command lines or diagnostic paths.
+        const timeout=waitTimeout('读取设备页面超时');
+        timeout.message='Android snapshot helper failed: '+failure+' timed out';
+        throw Object.assign(timeout,{phase:failure});
+      }finally{
+        if(meter){
+          const elapsed=performance.now()-start;
+          meter.requestMs+=elapsed;
+          meter.longestMs=Math.max(meter.longestMs,elapsed);
+        }
       }
     }
   }
@@ -1425,6 +1519,8 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return error;
     };
     do {
+      const meter=deviceReads.getStore();
+      const before=meter?.requestMs,frames=meter?.frames;
       started=performance.now();
       try{last=await observe(end);}
       catch(error){throw await timedOut(error);}
@@ -1444,9 +1540,13 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       // capture when the next scheduled sample is already out of budget.
       // Only slow default polling on repeated, stable page misses. Preserve
       // explicit sampling contracts and poll normally near the deadline.
-      const pause=last.sameFrames>=4&&timing.intervalMs===undefined&&timeoutMs>=5000&&end-now>2000?
-        Math.min(1500,250*(last.sameFrames-1),end-now-1000):Math.min(intervalMs,remaining);
-      const meter=androidReads.getStore();
+      // A slow Android capture already spaces successive samples. Start
+      // the next read promptly, but still measure stability between completed
+      // matches. Never count predicate time, or accelerate ordinary misses.
+      const slow=!ios&&meter&&meter.frames===frames+1&&meter.requestMs-before>=Math.max(intervalMs,remaining*1.2);
+      const prompt=timing.intervalMs===undefined&&slow&&(last.ok||last.checkViewport);
+      const backoff=last.sameFrames>=4&&!last.checkViewport&&timing.intervalMs===undefined&&timeoutMs>=5000&&end-now>2000;
+      const pause=prompt?0:backoff?Math.min(1500,250*(last.sameFrames-1),end-now-1000):Math.min(intervalMs,remaining);
       const start=performance.now();
       await delay(Math.ceil(Math.min(end-now,pause)));
       if(meter)meter.intervalMs+=performance.now()-start;
@@ -1480,11 +1580,11 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
   }
   async function waitPage(check,{stopWhen,diagnose,publishSensitiveSignal,...timing}={},until,observeOnly=false,origin,watch,entry,viewport){
     let compared,previousScene,route,sameFrames=0,reported=false,lastMiss;
-    let outside=0,outsideSince,scrolled,scrollFrames,scrollReceipt;
+    let outside=0,outsideSince,scrolled,scrollFrames,scrollReceipt,helper;
     const recordScroll=async (outcome)=>{
       if(!scrollReceipt)return;
       try{
-        await sink?.viewportResult?.({frames:scrollFrames,direction:viewport.direction,receipt:scrollReceipt,outcome});
+        await sink?.viewportResult?.({frames:scrollFrames,direction:viewport.direction,receipt:scrollReceipt,outcome,...(helper&&{helper})});
       }catch{/* A diagnostic must never change the wait result. */}
     };
     const initialGesture=gestureSequence;
@@ -1517,7 +1617,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         sameFrames=0;
         return {ok:false,observation};
       }
-      const meter=androidReads.getStore();
+      const meter=deviceReads.getStore();
       const start=performance.now();
       let timer;
       try {
@@ -1626,7 +1726,13 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         if(outside>=5&&performance.now()-outsideSince>=(timing.stableMs??0)){
           if(scrolled)throw Error(scrolled===current?'SCROLL_STOPPED · 滚动后仍在原位置，请核对可见范围':
             'SCROLL_STOPPED · 已滚动一次，目标仍在可见区域外，请重新核对画面');
-          const pan=regionPan(tree,viewport.direction,viewport.region);
+          let pan;
+          try{pan=regionPan(tree,viewport.direction,viewport.region);}
+          catch(error){
+            scrollFrames=outside;
+            scrollReceipt='not-sent';
+            throw error;
+          }
           const remaining=end-performance.now();
           if(remaining>0){
             scrolled=current;
@@ -1638,11 +1744,12 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
               await scrollOnce(viewport.direction,options(remaining),pan);
               scrollReceipt='received';
             }catch(error){
+              helper=error?.helper;
               scrollReceipt=error?.targetDispatch==='not-started'?'not-sent':'unknown';
               if(error?.code!=='ACTION_UNCERTAIN'||!error.reason)throw error;
               // The driver can lose the receipt even when the list moved.
               // Reuse navigation's two fresh reads, never issue a second gesture.
-              const alternate=await reconcile('scroll',error.reason,current,fresh=>{
+              const alternate=await reconcile('scroll',error,current,fresh=>{
                 if(fresh.keyboard?.frame||fresh.postGestureOutcome==='no-effect'||stopWhen?.(fresh)===true)throw error;
                 const hit=check(fresh);
                 if(hit?.then){Promise.resolve(hit).catch(()=>{});throw error;}
@@ -1672,7 +1779,8 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
             });
           }
         }
-        return {ok,value:tree,observation,scrollOnly,sameFrames};
+        return {ok,value:tree,observation,scrollOnly,sameFrames,
+          checkViewport:!ios&&!scrolled&&outside>0&&outside<=4&&performance.now()-outsideSince>=(timing.stableMs??0)};
       } finally {
         clearTimeout(timer);
         if(meter)meter.conditionMs+=performance.now()-start;
@@ -1919,9 +2027,9 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       [tree.appId,tree.bundleId,tree.appBundleId,tree.attachedAppBundleId,
         tree.androidSnapshot?.foregroundWindowPackage].includes(app);
   }
-  async function reconcile(kind,reason,source,goal,timing,end,sequence){
+  async function reconcile(kind,failure,source,goal,timing,end,sequence){
     active();
-    const failure=unknownGesture(kind,reason);
+    const {reason}=failure;
     if(!source||reason==='cancelled'||reconciling||sending||draining.size||closing||
         sequence!==gestureSequence||performance.now()>=end)throw failure;
     reconciling=true;
@@ -1943,7 +2051,10 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
             throw failure;
         }
         const value=key&&key!==source&&goal(tree);
-        const ok=!!value&&previous===key;
+        // A positive stability interval already requires a later sample
+        // with the same scene. Start it at the first verified scroll hit,
+        // not the second. With no interval still require two fresh frames.
+        const ok=!!value&&(previous===key||(kind==='scroll'&&timing.stableMs>0));
         previous=value?key:undefined;
         return {ok,key,value};
       },timing,end);
@@ -2000,11 +2111,16 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT'||/^DEVICE_BUSY/.test(error?.message))throw error;
       const reason=error?.details?.reason;
       if(refusal&&error===refusal)throw error;
-      if(error?.details?.dispatched==='no')throw Object.assign(Error('ACTION_BLOCKED · 驱动未发送滚动操作'),
-        {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
+      const marker=reason==='scroll_no_progress'?reason:lostReceipt(error);
+      const helper=!ios&&marker==='helper-parse';
+      if(error?.details?.dispatched==='no'){
+        const failure=Object.assign(Error('ACTION_BLOCKED · 驱动未发送滚动操作'+(helper?' [helper-parse]':'')),
+          {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
+        throw helper?helperFailure(failure,error.details):failure;
+      }
       if(requestCancelled(error))throw cancelledGesture(error,'滚动');
-      throw unknownGesture(direction==='refresh'?'refresh':'scroll',
-        reason==='scroll_no_progress'?reason:lostReceipt(error));
+      const failure=unknownGesture(direction==='refresh'?'refresh':'scroll',marker);
+      throw helper?helperFailure(failure,error.details):failure;
     }
   }
   async function scrollTo(locator,{direction='down',maxScrolls=5,region,...timing}={}) {
@@ -2033,7 +2149,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       try{await scrollOnce(direction,request,pan);}
       catch(error){
         if(error?.code!=='ACTION_UNCERTAIN'||!error.reason)throw error;
-        const alternate=await reconcile('scroll',error.reason,source,current=>{
+        const alternate=await reconcile('scroll',error,source,current=>{
           const found=measureTree(()=>match(current,locator));
           if(found.status==='missing')return;
           const target=found.node;
@@ -2204,6 +2320,62 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
       return {native,status:signal?.aborted||performance.now()>=end||error?.code==='WAIT_TIMEOUT'?'timeout':'unavailable'};
     }
   }
+  // Compare the original native scene AND the resolved control, including
+  // an iOS button's equivalent title. Refs are capture-local, never identity.
+  function navigationKey(found,target,revision){
+    const {tree,node}=found;
+    if(!revision||tree.keyboard?.frame||found.matchedBy==='word-separators'||
+      ![node,target].every(n=>n.rect&&visible(n)&&uniqueRef(tree,n)&&!n.textClipped&&
+        !n.editable&&!n.password&&!blocked(tree,n)&&Object.values(fields(n)).some(v=>typeof v==='string'&&v.trim())))return;
+    const key=n=>[tree.nodes.indexOf(n),n.index,n.parentIndex,n.pid,n.packageName,n.bundleId,n.role,n.clickable];
+    return JSON.stringify([revision,tree.pid,key(node),key(target)]);
+  }
+  async function refreshNavigation(locator,before,timing,end,trace,reason,elapsed){
+    const blocked=Object.assign(Error('ACTION_BLOCKED · '+actionReasons.get(reason)+'，驱动确认未派发，未能安全复核原目标'),
+      {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started',reason});
+    const meter=deviceReads.getStore();
+    meter.navigationRefusal=reason;
+    meter.tapPhase='recheck';
+    const {key}=trace;
+    const current=()=>key&&trace.sequence===gestureSequence&&pending.size===1&&
+      !sending&&!closing&&!draining.size&&performance.now()<end;
+    if(!current()||reconciling)throw blocked;
+    reconciling=true;
+    try{
+      await sink?.note?.('导航'+actionReasons.get(reason)+' · 驱动确认未派发',elapsed,false,'navigation-refused');
+      // Even a ready accessibility frame can precede the driver's hit test.
+      // Require two or more matching frames spanning a real stability interval.
+      const stableMs=Math.max(250,timing.stableMs??0);
+      const until=Math.min(end,performance.now()+2000+stableMs);
+      if(until-performance.now()<=stableMs)throw blocked;
+      return await poll(async until=>{
+        if(!current())throw blocked;
+        const tree=await page(null,until);
+        if(!boundRoute(tree,false)||tree.keyboard?.frame)throw blocked;
+        const found=match(tree,locator);
+        // Only the original control's own transient hit state may change.
+        // Never dismiss an overlay, wait through another page or use a
+        // normalized tree to dispatch an action.
+        const transient=found.status==='covered'&&['hit','interaction','occluded'].includes(found.observation.reason);
+        if(found.status!=='ready'&&!transient)throw blocked;
+        const target=ios&&!found.segment?buttonTitle(tree,found.node)??found.node:found.node;
+        requireActionFrame(tree,target,true);
+        if(overlappingAction(tree,target)||!before(tree)||!current())throw blocked;
+        if(transient){
+          if(target!==found.node)throw blocked;
+          const node={...target,interactionBlocked:undefined,coveredBy:undefined,hittable:undefined,userInteractionEnabled:undefined};
+          const frame={...tree,nodes:tree.nodes.map(n=>n===target?node:n)};
+          if(navigationKey({...found,node,tree:frame},node,scene(frame))!==key)throw blocked;
+          return {ok:false};
+        }
+        if(navigationKey(found,target,scene(tree))!==key)throw blocked;
+        return {ok:true,key,value:found};
+      },{...timing,stableMs},until);
+    }catch(error){
+      if(error?.code==='DEVICE_STOPPED'||error?.code==='DEVICE_AUDIT')throw error;
+      throw blocked;
+    }finally{reconciling=false;}
+  }
   // Variant names are observational hints only unless the project supplies
   // an object check on the dispatch frame and a separate effect check.
   async function tapVerified(locator,{before,after,navigation=false,...timing}={}) {
@@ -2212,11 +2384,14 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     if(typeof navigation!=='boolean')throw Error('VERIFICATION_REQUIRED · 导航声明无效');
     const end=deadline(timing);
     const trace={navigation};
+    const meter=deviceReads.getStore();
+    meter.tapPhase='before';
     const source=navigation?tree=>boundRoute(tree,false)&&before(tree)===true&&after(tree)===false:before;
     const destination=navigation?tree=>boundRoute(tree,false)&&after(tree)===true:after;
     const receipt=await act('tap',locator,undefined,true,undefined,{before:source,timing,end,trace});
+    meter.tapPhase='after';
     if(navigation&&receipt.outcome==='unknown')
-      return reconcile('tap',trace.reason,trace.origin?.revision,tree=>destination(tree)&&tree,timing,end,trace.sequence);
+      return reconcile('tap',unknownGesture('tap',trace.reason),trace.origin?.revision,tree=>destination(tree)&&tree,timing,end,trace.sequence);
     let observed;
     try{
       // Never auto-dismiss a dialog while checking effects, including a lost reply.
@@ -2239,6 +2414,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     const budget=timing?.timeoutMs??(firstSnapshot?45000:15000);
     const beforeTap=error=>{
       if(action==='tap'&&error?.observation?.reason==='uncertain-button-bounds')error.targetDispatch='not-started';
+      if(action==='tap'&&error?.code==='READ_FAILED')error.targetDispatch='not-started';
       if(action==='tap'&&(internalTimeouts.has(error)||readCancellations.has(error))){
         error.targetDispatch='not-started';
         error.message+=' · 目标点击尚未发送，等待预算 '+budget+' ms';
@@ -2266,13 +2442,15 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     if(trace){
       trace.sequence=gestureSequence+1;
       const revision=scene(tree);
+      if(trace.navigation&&!trace.refused)trace.key=navigationKey(match,target,revision);
       if(watchingTap&&revision===watchingTap.revision&&idleRoute(tree,app))trace.route=watchingTap;
       if(revision)trace.origin={revision,site:tapSite(target),parent:target.clickable===false&&ancestors(tree,target).some(n=>n.clickable===true)};
     }
     const remaining=before?end-performance.now():30000;
     if(remaining<=0)throw beforeTap(waitTimeout('操作前核验超时'));
     const request=options(Math.min(30000,remaining));
-    // Retry only observations. A failed mutation may already have reached the app.
+    const started=performance.now();
+    // An uncertain or acknowledged action may already have reached the app.
     try {
       if (action==='tap') await issue('tap',()=>bounded(Promise.resolve(client.interactions.press({ref,...request})),request.signal));
       else await issue('fill',()=>client.interactions.fill({ref,text,textStdin:true,...request}));
@@ -2287,6 +2465,17 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         return {outcome:'unknown',reason:failure.message,point:position};
       }
       const reason=actionFailure(error);
+      if(trace?.navigation&&!trace.refused&&error?.details?.dispatched==='no'&&
+         ['target_covered','target_not_hittable'].includes(error.details.reason)&&trace.reason==='unknown'){
+        trace.refused=true;
+        const fresh=await refreshNavigation(locator,before,timing,end,trace,error.details.reason,Math.round(performance.now()-started));
+        if(trace.sequence!==gestureSequence||pending.size!==1)throw Object.assign(Error(reason),
+          {code:'ACTION_BLOCKED',targetDispatch:'not-started'});
+        trace.reason=undefined;
+        return act('tap',locator,undefined,true,undefined,{before,timing,end,trace,found:fresh});
+      }
+      if(trace?.navigation&&error?.details?.dispatched==='no')throw Object.assign(Error(reason),
+        {code:'ACTION_BLOCKED',phase:'gesture',targetDispatch:'not-started'});
       if (wait&&(!before||error?.details?.dispatched==='no')) throw Error(reason??'ACTION_UNCERTAIN · 设备操作结果不确定，请核对现场');
       return {outcome:'unknown',...(reason&&{reason}),point:position};
     }
@@ -2315,9 +2504,11 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
     await checkNetwork('open');
     device={
       snapshot:()=>snapshot(),permissionPrompt:async()=>permissionPrompt(await snapshot()),page:()=>page(),returnTo,close,launch,
+      bindAndroidForeground,androidCaptureCounts:async()=>({...captures}),
       network:()=>checkNetwork('check'),
       act:(action,locator,text,wait,accept)=>act(action,locator,text,wait,accept),
       async terminate(){
+        if(foregroundBinding)throw Error('DEVICE_SCOPE · 绑定后禁止中途结束应用');
         const result=await issue('terminate',()=>client.apps.close({app,...options()}));
         terminated=true;
         return result;
@@ -2368,7 +2559,7 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
           const actionLabel=key==='scroll'&&args[0]==='refresh'?'下拉刷新':label;
           try{
             const value=await call(...args);
-            const meter=androidReads.getStore();
+            const meter=deviceReads.getStore();
             const detail=meter&&(meter.retry||meter.longestMs>=2000)?' · '+timingText(readTiming(meter)):'';
             await sink.note(actionLabel+detail,Date.now()-started,value?.outcome==='unknown',meter?.retry?'snapshot':undefined);
             return value;
@@ -2376,12 +2567,12 @@ async function connectDevice({platform, app, projectDir, activity, serial, relau
         };
       }
     }
-    for(const key of Object.keys(device))if(key!=='close')device[key]=track(device[key],key==='sampleWebView'||key==='hybrid',key);
+    for(const key of Object.keys(device))if(key!=='close')device[key]=track(device[key],key==='sampleWebView'||key==='hybrid'||key==='bindAndroidForeground',key);
     if(shared&&runId&&expected===app&&assigned===serial&&process.env.TESTLAB_NAVIGATION===platform){
       // Keep one SDK session. Reject competing calls for the whole pause,
       // including callbacks captured before the request was published.
       navigators.set(device,async(inspect,choose,permit,signal)=>{
-        if(navigating||closing||pending.size)return {reason:'device-busy'};
+        if(navigating||closing||pending.size||foregroundBinding==='uncertain')return {reason:'device-busy'};
         navigating=true;
         const work=(async()=>{
           const current=()=>!closing&&!signal.aborted&&process.env.TESTLAB_RUN_ID===runId&&

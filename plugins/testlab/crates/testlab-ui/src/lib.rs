@@ -73,6 +73,7 @@ pub const SURFACE: Contribution = Contribution {
         "source_bind",
         "project_forget",
         "team_bind",
+        "experience_state",
     ],
     progress: Some(("run_start", "run_status")),
     accepts: declaration::accepts,
@@ -541,6 +542,17 @@ fn mount(m: Mount, w: &mut Window, cx: &mut App) -> AnyView {
         })
         .detach();
         page.catalog_query = Some(query);
+        let memo = cx.new(|cx| InputState::new(w, cx).placeholder("搜索"));
+        cx.subscribe(&memo, |_, _, event, cx| {
+            if matches!(
+                event,
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        page.memo_query = Some(memo);
         let search = cx.new(|cx| InputState::new(w, cx).placeholder("域名、路径、状态码或追踪 ID"));
         cx.subscribe(&search, |ws: &mut Dashboard, _, event, cx| {
             if matches!(event, InputEvent::Change)
@@ -991,6 +1003,9 @@ pub(crate) struct Page {
     definition: Option<definition::Definition>,
     catalog_query: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
     catalog_selection: HashMap<String, Vec<String>>,
+    memo_query: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
+    memo_open: HashSet<String>,
+    memo_anchors: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     project_anchor: ScrollHandle,
     team: Option<Arc<team::Status>>,
     team_focus: Option<FocusHandle>,
@@ -1125,6 +1140,8 @@ enum Select {
     DeviceAction(String, String, String),
     Tab(usize),
     ClearExperience(Option<String>),
+    MemoOpen(String),
+    MemoState(String),
     Diagnoses,
     DiagnosisChat(uuid::Uuid),
     DiagnosisConfirm(Option<String>),
@@ -1170,6 +1187,9 @@ fn trigger(
     let deleting = matches!(choice, Select::DiagnosisConfirm(Some(_)));
     let case_title = matches!(choice, Select::Definition(_));
     let retry = matches!(choice, Select::Reload);
+    let memo_state = matches!(choice, Select::MemoState(_));
+    // Row controls are drawn over the row's own toggle.
+    let overlay = memo_state || matches!(choice, Select::ClearExperience(Some(_)));
     let key = choice.clone();
     element
         .test_support()
@@ -1183,14 +1203,19 @@ fn trigger(
                 el.text_color(color(theme::RED))
             } else if retry {
                 el.bg(color(theme::RAISED_2)).border_color(color(0x3a3a40))
+            } else if memo_state {
+                el.bg(color(theme::RAISED)).text_color(color(theme::TEXT))
             } else {
                 el.bg(color(theme::HOVER))
             }
         })
         .focus_visible(|el| el.border_1().border_color(color(theme::ACCENT_TEXT)))
-        .on_click(
-            cx.listener(move |ws, _, window, cx| ws.test_report_select(choice.clone(), window, cx)),
-        )
+        .on_click(cx.listener(move |ws, _, window, cx| {
+            if overlay {
+                cx.stop_propagation();
+            }
+            ws.test_report_select(choice.clone(), window, cx)
+        }))
         .on_key_down(
             cx.listener(move |ws, event: &gpui_kit::KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -1895,6 +1920,12 @@ impl Dashboard {
                 }
             }
             Select::ClearExperience(id) => self.confirm_experience(id, window, cx),
+            Select::MemoOpen(id) => {
+                if !state.memo_open.remove(&id) {
+                    state.memo_open.insert(id);
+                }
+            }
+            Select::MemoState(id) => self.memo_state_menu(id, window, cx),
             Select::Tab(tab) => {
                 state.shots = Default::default();
                 state.tab = tab;

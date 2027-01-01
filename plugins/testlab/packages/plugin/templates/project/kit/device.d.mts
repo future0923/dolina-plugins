@@ -58,7 +58,7 @@ export interface DeviceState {
   observation?:{state:'incomplete'|'empty'|'unsettled'|'loading'|'stable';webViews:number;reason?:string};
   enabled?:boolean; checked?:boolean; selected?:boolean; focused?:boolean;
 }
-/** Android readTiming on wait, locator and action errors. Totals cover a single
+/** Android and iOS readTiming on wait, locator and action errors. Totals cover a single
  * public call. Helper samples are a subset of requestMs, not ADB transfer time. */
 export interface DeviceReadTiming {
   requests:number; frames:number; requestMs:number; longestMs:number;
@@ -66,7 +66,11 @@ export interface DeviceReadTiming {
   pendingRequestMs?:number; helperSamples?:number; helperMs?:number;
   presentationFailure?:'deadline'|'complexity'|'regular-invariant';
   retry?:'adb'|'accessibility'|'cancelled';
-  failure?:'adb'|'accessibility'|'cancelled';
+  failure?:'adb'|'accessibility'|'cancelled'|'disconnected'|'viewport'|'helper-parse'|'driver';
+  /** Stage of the failed snapshot in tapVerified. Totals still include all stages. */
+  failurePhase?:'before'|'recheck'|'after';
+  /** Driver refused the initial navigation before dispatch. No implication of success. */
+  navigationRefusal?:'target_covered'|'target_not_hittable';
 }
 export interface DeviceWait {timeoutMs?:number;intervalMs?:number;stableMs?:number}
 type PageCondition=(tree:DeviceTree)=>boolean;
@@ -178,7 +182,10 @@ export interface Device {
   /** Check identity before dispatch, then observe the effect without replaying a tap.
    * navigation:true is only for reversible native navigation. Both predicates
    * must be synchronous, with a distinct new destination in the same app.
-   * Two fresh matching frames may reconcile a lost reply. Omit for writes. */
+   * Two fresh matching frames may reconcile a lost reply without repeating the tap.
+   * Only an explicit non-dispatch for a covered or non-hittable target permits
+   * one more attempt on the same page and object within the original deadline.
+   * Omit navigation for writes. */
   tapVerified(locator:Locator,checks:DeviceWait & {before:PageCondition} & (
     {navigation?:false,after:(tree:DeviceTree)=>boolean|Promise<boolean>}|
     {navigation:true,after:PageCondition}
@@ -223,6 +230,11 @@ export interface Device {
   /** Android brings the app forward like the launcher and attaches, so close() leaves it running.
    * A launch after terminate(), relaunch:true or a custom activity uses a driver-owned start. */
   launch():Promise<unknown>;
+  /** Managed Android only. Opt in after checking the entry page, before writes.
+   * SDK close can stop the app. Verify the same page again after binding. */
+  bindAndroidForeground():Promise<void>;
+  /** Only confirmed Android helper transports after binding. Reused is a subset of sessionFrames. */
+  androidCaptureCounts():Promise<{sessionFrames:number;reusedFrames:number;instrumentFrames:number}>;
   /** Android only. offline means the device has no default network; connected does not prove the backend is reachable.
    * undefined means unknown. The kit records offline at open and close in the report. */
   network():Promise<'offline'|'connected'|undefined>;

@@ -1,15 +1,15 @@
 // Offline review of daily *mobile* catalog regressions, not an unattended
 // batch certificate. No device, project code, database or service is opened.
 // node script/check-daily-series.mjs < series.json
-// {projects,rounds,startedAt,inputDigest,flows,runIds,reports}
+// {projects,rounds,startedAt,inputDigest,flows,runIds,reports,modes?}
 // Use ISO time with a zone, a SHA-256 or "first", and the planned daily flow
 // entries (title, requiredChecks, optional requiredChecksByProject). Include
 // ALL formal run IDs from the window in launch order, including interruptions.
 // Provide the complete terminal reports (plain JSON or MCP text responses).
-// seriesReview keeps an audit of uninterrupted suffixes by flow/platform.
-// It needs a mode for every inventory position. Use the MCP assistance.enabled
+// A complete window requires one execution mode. Use the MCP assistance.enabled
 // receipt or pass modes in runIds order ("conversation" or "script") from
-// the original run parameters. A suffix never alters the strict exit status.
+// the original run parameters. When both are present they must agree.
+// seriesReview audits suffixes by flow/platform independently of strict status.
 // Output uses 1-based positions in the input, never account, device or case text.
 import {isDeepStrictEqual as equal} from 'node:util';
 import {assessRun} from '../packages/plugin/dist/workflow.mjs';
@@ -70,6 +70,15 @@ function checkTarget(run,p,targets){
   targets.set(p,identity);
 }
 const unavailable=(reason,position)=>({status:'unavailable',reason,position});
+function executionMode({modes,runIds},report,i){
+  const enabled=report.executionReview?.assistance?.enabled;
+  if(enabled!==undefined&&typeof enabled!=='boolean')return;
+  const reported=enabled===undefined?undefined:enabled?'conversation':'script';
+  if(modes===undefined)return reported;
+  if(!Array.isArray(modes)||modes.length!==runIds.length)return;
+  const mode=modes[i];
+  if((mode==='conversation'||mode==='script')&&(!reported||mode===reported))return mode;
+}
 function verify(input,report,state){
   const {flows,projects,rounds}=input,{targets,lanes}=state;
   const fail=reason=>({reason});
@@ -80,6 +89,8 @@ function verify(input,report,state){
   const start=time(run.startedAt),end=time(run.endedAt);
   const interrupted=run.state!=='passed'||run.outcome!=='passed'||!empty(errors);
   if(interrupted&&!state.audit)return fail('interrupted');
+  // startedAt includes queue time, so overlapping windows alone do not imply
+  // that two workers ran concurrently on the same device.
   if(!Number.isFinite(start)||start<state.previous||!Number.isFinite(end)||end<=start)return fail('time');
   state.previous=start;
   if(!text(report.sourceConversation)||!text(run.environment))return fail('origin');
@@ -137,7 +148,7 @@ function verify(input,report,state){
     const code=attempt.code;
     if(!text(item.logicalCaseId)||code?.state!=='matched'||!digest(code.spec)||!digest(code.kit)||
        !digest(code.workerDigest)||code.overflow||code.incomplete||code.indexChanged||code.changed?.length)return fail('attempt-code');
-    const signature=[item.logicalCaseId,code.spec,code.kit,full,report.executionReview?.assistance?.enabled];
+    const signature=[item.logicalCaseId,code.spec,code.kit,full];
     if(!state.audit&&lane.count&&!equal(signature,lane.signature))return fail('lane-change');
     receipts.push({p,lane,signature,count:required.length});
   }
@@ -152,9 +163,8 @@ function verify(input,report,state){
 // Keep the original strict result. Separately inspect *every* inventory entry,
 // including failed runs. Never discard a missing report or split a joint result.
 function seriesReview(input,index){
-  const {projects,rounds,flows,runIds,modes}=input;
+  const {projects,rounds,flows,runIds}=input;
   if(!runIds.length)return unavailable('missing-rounds');
-  if(modes!==undefined&&(!Array.isArray(modes)||modes.length!==runIds.length))return unavailable('mode');
   const lanes=flows.map((_,i)=>new Map(projects.map(p=>[p,{
     flow:i+1,project:p,positions:[],breaks:[]
   }])));
@@ -164,11 +174,8 @@ function seriesReview(input,index){
     let entry;
     try{entry=verify(input,report,state);}catch{return unavailable('malformed-report',position);}
     if(entry.reason)return unavailable(entry.reason,position);
-    const enabled=report.executionReview?.assistance?.enabled;
-    const reported=enabled===true?'conversation':enabled===false?'script':undefined;
-    const mode=modes===undefined?reported:modes[i];
-    if(!['conversation','script'].includes(mode)||enabled!==undefined&&mode!==reported)
-      return unavailable('mode',position);
+    const mode=executionMode(input,report,i);
+    if(!mode)return unavailable('mode',position);
     const {run,acceptance}=report;
     for(const p of run.projects){
       const lane=lanes[entry.group].get(p);
@@ -234,6 +241,12 @@ function inspect(input){
       strict=result(entry.reason,pos+1);
       continue;
     }
+    const mode=executionMode(input,report,pos);
+    if(!mode||state.mode&&state.mode!==mode){
+      strict=result(mode?'mode-change':'mode',pos+1);
+      continue;
+    }
+    state.mode=mode;
     const {group,full,receipts}=entry;
     for(const {p,lane,signature,count} of receipts){
       lane.signature=signature;

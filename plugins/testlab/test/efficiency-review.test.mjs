@@ -340,3 +340,129 @@ test('an active pending registration is not a missing reply and still blocks acc
   assert.equal(examine(report).focus,'readback');
   assert.equal(briefReport(report).exceptions.length,1);
 });
+
+test('a helper reply clue belongs to one failed Android scroll, never overrides recovery or exposes output',()=>{
+  const helper={dispatch:'unknown',reply:'crash',stdout:'private'};
+  const scroll={kind:'pageScroll',frames:5,direction:'down',receipt:'unknown',outcome:'unconfirmed',helper};
+  const error='ACTION_UNCERTAIN · 滚动结果未确认，请先回读，勿重复操作 [helper-parse]';
+  const result=examine(mobile(failed([scroll],error)));
+  assert.deepEqual(result.scroll,{receipt:'unknown',direction:'down',outcome:'unconfirmed',helper:{dispatch:'unknown',reply:'crash'}});
+  assert.equal(result.focus,'readback');
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  for(const rows of [[scroll,scroll],[{...scroll,receipt:'received'}],[{...scroll,outcome:'reached'}],
+    [{...scroll,helper:{...helper,reply:'private'}}],[{...scroll,helper:{...helper,dispatch:'no'}}]]){
+    assert.equal(examine(mobile(failed(rows,error))).scroll,undefined);
+  }
+  assert.equal(examine(mobile(failed([scroll],error.replace('滚动','导航')))).scroll,undefined);
+});
+
+test('repeated identity misses only suggest a scoped read-only reentry without stronger evidence',()=>{
+  const identity={kind:'incident',phase:'identity',value:'timeout'};
+  const attempt=failed([identity]);
+  assert.match(examine(mobile(attempt)).next,/只读重进一次/);
+  for(const a of [failed(),failed([identity,signal('loading')]),
+    failed([identity],timeout.replace('native','webview')),
+    failed([identity],timeout.replace('命中 0','命中 1')),
+    {...attempt,restoration:[{value:'pending'}]},
+    {...attempt,checks:[{expected:true,actual:false}]},
+    failed([identity,{kind:'deviceNetwork',value:'offline',phase:'check'}])])
+    assert.doesNotMatch(examine(mobile(a)).next,/只读重进/);
+});
+
+test('recovery gates conflicting work only and does not obscure a nested device refusal',async()=>{
+  const {failureActions}=await load('run-impact');
+  const {diagnosisReview,failureReview}=await load('workflow');
+  const attempt={status:'failed',error:'WRITE_ACCOUNT · private',steps:[
+    {stepId:'outer',title:'private',error:'WRITE_ACCOUNT · private'},
+    {stepId:'nested',parentId:'outer',title:'private',error:'Error: ACTION_BLOCKED · 目标当前不可点击'}],
+    observations:[{kind:'incident',phase:'identity',value:'unknown'},
+      {kind:'incident',phase:'readback',value:'unknown'}]};
+  const report={run:{purpose:'regression',state:'failed'},cases:[{caseId:'case',result:'failed',
+    project:'ios',attempts:[attempt]}],acceptance:{unresolved:[{caseId:'case',attempt:0}]}};
+  const diagnoses=[{id:'d',caseId:'case',category:'test',verified:['private'],missing:[]},
+    {id:'e',caseId:'case',category:'environment',verified:['private'],missing:[]}];
+  const guidance={executionReview:executionReview(report,{}),failureReview:failureReview(report.cases),
+    diagnosisReview:diagnosisReview(diagnoses)};
+  const {diagnostic}=guidance.executionReview.items[0];
+  assert.equal(diagnostic.focus,'readback');
+  assert.equal(diagnostic.stepSignal.stepIndex,1);
+  assert.equal(diagnostic.stepSignal.kind,'ACTION_BLOCKED');
+  assert.match(diagnostic.stepSignal.next,/确认未派发/);
+  const result=failureActions(report,{repeat:1},guidance);
+  assert.equal(result.mode,'readback');
+  assert.ok(result.parallel.some(s=>s.includes('核对原号')));
+  assert.ok(result.parallel.some(s=>s.includes('按授权修复')));
+  assert.ok(result.parallel.some(s=>s.includes('核实设备')));
+  assert.match(result.next,/有剩余授权.*直接复验原正式入口/);
+  assert.doesNotMatch(JSON.stringify([result,diagnostic]),/private/);
+  for(const opts of [{debugStep:'a'},{partialSelection:true},{writeOriginal:'r0'}])
+    assert.doesNotMatch(failureActions(report,{repeat:1,...opts},guidance).next,/直接复验/);
+  report.run.purpose='debug';
+  assert.doesNotMatch(failureActions(report,{repeat:1},guidance).next,/直接复验/);
+  report.acceptance.unresolved=[];
+  assert.equal(failureActions(report,{repeat:1},{failureReview:{items:[{kind:'ACTION_UNCERTAIN'}]}}).mode,'readback');
+  assert.equal(failureActions(report,{repeat:1},{}).mode,'inspect');
+});
+
+test('a missing Android target stays visible behind recovery without exposing identifiers',async()=>{
+  const {failureActions}=await load('run-impact');
+  const prefix='Error: Android snapshot helper failed: ';
+  const missing="adb: device 'private-serial' not found";
+  for(const wrapper of ['', 'Android snapshot helper failed before returning parseable output: ',
+    "Failed to install Android snapshot helper: device 'private-serial' not found: "]){
+    const attempt=failed([],prefix+wrapper+missing+'\n    at private-path');
+    const report=mobile(attempt);
+    assert.equal(examine(report).focus,'driver');
+    attempt.observations.push({kind:'incident',phase:'work',value:'unknown'},
+      {kind:'incident',phase:'readback',value:'unknown'});
+    attempt.error='WRITE_ACCOUNT · private';
+    report.cases[0].result='failed';
+    report.acceptance={unresolved:[{caseId:'c',attempt:0}]};
+    const review=executionReview(report,{});
+    const {diagnostic,obstacle,action}=review.items[0];
+    assert.equal(action,'readback-first');
+    assert.equal(obstacle,'driver');
+    assert.equal(diagnostic.focus,'readback');
+    assert.equal(diagnostic.stepSignal.stepIndex,0);
+    assert.equal(diagnostic.stepSignal.reason,'device-not-found');
+    assert.match(diagnostic.stepSignal.next,/ADB.*原设备.*不重放/);
+    const plan=failureActions(report,{}, {executionReview:review});
+    assert.equal(plan.mode,'readback');
+    assert.ok(plan.parallel.some(s=>s.includes('核实设备')));
+    assert.doesNotMatch(JSON.stringify([plan,review]),/private/);
+    report.cases[0].project='ios';
+    assert.equal(examine(report).stepSignal,undefined);
+  }
+  for(const error of [missing,prefix+'file not found',prefix+'other\n'+missing,
+    prefix+missing+' in sample',prefix+'adb timed out']){
+    assert.equal(examine(mobile(failed([],error))).stepSignal,undefined);
+  }
+});
+
+test('pending recovery keeps the missed wait counts separate and identifies a missing decoder',async()=>{
+  const {failureActions}=await load('run-impact');
+  const attempt=failed([{kind:'incident',phase:'work',value:'timeout'},
+    {kind:'incident',phase:'readback',value:'unknown'}],timeout+' · private');
+  const report=mobile(attempt,{acceptance:{unresolved:[{caseId:'c',attempt:0}]}});
+  report.cases[0].result='failed';
+  const review=executionReview(report,{});
+  const {diagnostic,action}=review.items[0];
+  assert.equal(action,'readback-first');
+  assert.equal(diagnostic.focus,'readback');
+  const {next,...fields}=diagnostic.stepSignal;
+  assert.deepEqual(fields,{stepIndex:0,kind:'unmet',completed:16,matched:0,sameFrames:16,route:'native'});
+  assert.doesNotMatch(JSON.stringify(review),/private|重进一次/);
+  const plan=failureActions(report,{repeat:1,writeBinding:'private'},{executionReview:review});
+  assert.match(plan.parallel[0],/recoveryProof.materials.*baseline.decode/);
+  assert.doesNotMatch(JSON.stringify(plan),/private/);
+  for(const msg of [timeout.replace('16 帧','17 帧'),timeout.replace('native','private'),timeout.replace('命中 0','命中 1')]){
+    attempt.steps[0].error=msg;
+    assert.equal(examine(report).stepSignal,undefined);
+  }
+  attempt.steps=[];
+  attempt.error='Error: WRITE_RECOVERY_BASELINE · 原运行保存了恢复基线，但本次没有提供解码方法\n    at private';
+  assert.match(examine(report).next,/baseline.decode/);
+  assert.doesNotMatch(JSON.stringify(examine(report)),/private/);
+  attempt.error='WRITE_RECOVERY_BASELINE · 无法还原原运行保存的基线';
+  assert.doesNotMatch(examine(report).next,/缺少/);
+});

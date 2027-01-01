@@ -63,10 +63,12 @@ function pendingWrites(s) {
         if(!entry.isFile())return null;
         const db=new DatabaseSync(join(root,entry.name),{readOnly:true,timeout:0});
         try {
-          const claims=db.prepare('SELECT run FROM pending LIMIT 2').all();
-          if(!claims.length)continue;
-          if(claims.length!==1||typeof claims[0].run!=='string'||!claims[0].run)return null;
-          pending.add(claims[0].run);
+          const claims=db.prepare('SELECT run FROM pending LIMIT 3').all();
+          if(claims.length>2)return null;
+          for(const {run} of claims){
+            if(typeof run!=='string'||!run)return null;
+            pending.add(run);
+          }
         } finally {db.close();}
       }
     } finally {dir.closeSync();}

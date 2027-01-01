@@ -824,11 +824,20 @@ impl RunCard {
 #[derive(Default)]
 struct LaneSteps {
     checks: bool,
+    check_activity: Option<CheckActivity>,
     cells: Vec<StepState>,
     links: Vec<(String, Option<String>)>,
     started: usize,
     current: Option<usize>,
     total_known: bool,
+}
+
+// Checks publish their results, not a reliable start event. A yellow cursor
+// marks the boundary of the completed prefix, never a recorded assertion.
+#[derive(Debug, PartialEq)]
+enum CheckActivity {
+    Cursor(usize),
+    Sweep,
 }
 
 impl LaneSteps {
@@ -896,6 +905,20 @@ impl LaneSteps {
                         plan.step_id.as_deref().and_then(|id| ids.get(id)).cloned(),
                     ));
                 }
+                if lane.checks && live {
+                    let cells = &lane.cells[offset..];
+                    let pending = cells.iter().position(|s| *s == StepState::Pending);
+                    lane.check_activity = Some(match pending {
+                        Some(i)
+                            if lane.check_activity.is_none()
+                                && cells[i..].iter().all(|s| *s == StepState::Pending)
+                                && cells[..i].iter().all(|s| *s == StepState::Passed) =>
+                        {
+                            CheckActivity::Cursor(offset + i)
+                        }
+                        _ => CheckActivity::Sweep,
+                    });
+                }
                 continue;
             }
             if !case.step_states.is_empty() {
@@ -942,6 +965,14 @@ impl LaneSteps {
             } else {
                 lane.total_known = false;
             }
+        }
+        // The existing device and step spinners still show live work after
+        // the last check. Leave the completed strip entirely green.
+        if lane.current.is_some()
+            || (lane.check_activity == Some(CheckActivity::Sweep)
+                && lane.cells.iter().all(|s| *s == StepState::Passed))
+        {
+            lane.check_activity = None;
         }
         lane
     }
@@ -1156,7 +1187,7 @@ impl Render for RunCard {
                     r,
                     name,
                     &cases,
-                    state == "running" && released.is_none(),
+                    self.online && state == "running" && released.is_none(),
                     planned,
                 );
                 let step_count = steps.started;
@@ -1729,6 +1760,46 @@ mod step_tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         serde_json::from_value(c).unwrap()
+    }
+
+    #[test]
+    fn check_activity_is_visual_only_and_stops_with_the_case() {
+        let mut c = case(json!({"stepPlanKind":"checks","stepPlan":[
+            {"title":"A","state":"passed"},{"title":"B","state":"pending"}
+        ]}));
+        let lane = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(lane.check_activity, Some(CheckActivity::Cursor(1)));
+        assert_eq!(lane.cells, [Passed, Pending]);
+        assert_eq!(lane.counter(), "核对 1/2 项");
+        c.step_plan[1].state = Passed;
+        let restoring = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(restoring.check_activity, None);
+        assert_eq!(restoring.counter(), "核对 2/2 项");
+        assert_eq!(restoring.cells, [Passed, Passed]);
+        c.step_plan[0].state = Pending;
+        assert_eq!(
+            LaneSteps::collect(&[&c], true, 1).check_activity,
+            Some(CheckActivity::Sweep)
+        );
+        assert_eq!(LaneSteps::collect(&[&c], false, 1).check_activity, None);
+        c.result = Some("failed".into());
+        assert_eq!(LaneSteps::collect(&[&c], true, 1).check_activity, None);
+    }
+
+    #[test]
+    fn all_checks_stay_green_while_the_last_operation_is_running() {
+        let mut c = case(json!({"stepPlanKind":"checks","stepPlan":
+            vec![json!({"title":"check","state":"passed"});12]}));
+        c.step_plan[11].state = Pending;
+        let checking = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(checking.check_activity, Some(CheckActivity::Cursor(11)));
+        c.step_plan[11].state = Passed;
+        let live = LaneSteps::collect(&[&c], true, 1);
+        assert_eq!(live.check_activity, None);
+        assert_eq!(live.cells, [Passed; 12]);
+        assert_eq!(live.counter(), "核对 12/12 项");
+        assert_eq!(live.links.len(), 12);
+        assert!(c.result.is_none());
     }
 
     #[test]

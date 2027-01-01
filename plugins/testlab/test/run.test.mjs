@@ -450,7 +450,7 @@ test('a verified project lesson follows a new MCP conversation but never another
     assert.deepEqual(await filter({platform:'ios'}),[]);
     assert.deepEqual(await filter({category:'dialog'}),[]);
     assert.deepEqual(await filter({environment:'staging'}),[]);
-    assert.equal((await filter({query:'订单',platform:'api',category:'data',revision:'changed'}))[0].reason,'revision_changed');
+    assert.equal((await filter({query:'订单',platform:'api',category:'data'}))[0].recheck,false);
     await assert.rejects(client.call('project_lesson_save',{...input,category:'invalid'}),/分类/);
     assert.equal(lessons[0].recheck,false);
     // A fresh receipt must identify the method in the claimed case.
@@ -2263,6 +2263,70 @@ test('new conversation gets a read-only repair review only for a proven changed 
   assert.equal(stale.reason,'helper_changed');
   assert.equal(stale.solution,undefined);
   assert.equal(stale.helper,undefined);
+});
+
+test('a clean formal pass after a helper change offers renewal and the renewed practice is usable again',
+  {timeout:60000},async t=>{
+  const plugin=process.env.TESTLAB_STAGED_PLUGIN||join(root,'packages/plugin');
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'testlab-renewal-')));
+  const project=join(dir,'suite'),data=join(dir,'data');
+  let client;
+  t.after(async()=>{await client?.close();await rm(dir,{recursive:true,force:true});});
+  await mkdir(join(project,'helpers'),{recursive:true});
+  await cp(join(plugin,'templates/project/kit'),join(project,'kit'),{recursive:true});
+  await symlink(join(root,'node_modules'),join(project,'node_modules'),'junction');
+  await writeFile(join(project,'playwright.config.ts'),"export default {projects:[{name:'api'}]}");
+  const amounts=join(project,'helpers/amounts.ts');
+  const helper='helpers/amounts.ts#total';
+  await writeFile(amounts,'export function total(row){return row.list/100}');
+  await writeFile(join(project,'orders.spec.ts'),`
+    import {test} from './kit/index';
+    import {total} from './helpers/amounts';
+    test('订单金额',async({lab})=>{
+      await lab.checkGroup([{label:'金额',dependsOn:[],read:()=>total({list:1800,paid:1200}),expected:12}]);
+    });`);
+  client=await connect(project,data,plugin);
+  const call=async(name,args,source='qa-one')=>{
+    const r=await client.rpc('tools/call',{name,arguments:args,_meta:{'dolina/sourceConversation':source}});
+    assert.ok(!r.isError,r.content[0].text);
+    return JSON.parse(r.content[0].text);
+  };
+  const run=async requestId=>{
+    const {runId}=await call('run_start',{requestId,projects:['api'],environment:'fixture',purpose:'regression',requiredChecks:['金额']});
+    await call('run_status',{runId,waitFor:'completion'});
+    return call('run_report',{runId});
+  };
+  const lessons=async()=>(await call('project_inspect',{draft:true,lessons:{query:'订单金额'}})).preflight.lessons;
+  const failed=await run('original');
+  assert.equal(failed.run.state,'failed');
+  const failedRunId=failed.run.runId,caseId=failed.cases[0].caseId;
+  await call('diagnosis_save',{runId:failedRunId,caseId,category:'test',verified:['采用了原价']});
+  await writeFile(amounts,'export function total(row){return row.paid/100}');
+  const fixed=await run('fix');
+  assert.equal(fixed.lessonRenewal,undefined);
+  const entry={issueKey:'paid-amount',category:'data',helper};
+  assert.equal((await call('project_lesson_save',{failedRunId,runId:fixed.run.runId,...entry,
+    problem:'订单金额不对',solution:'按实付金额换算'})).recheck,false);
+
+  await writeFile(amounts,'export function total(row){const paid=row.paid;return paid/100}');
+  assert.equal((await lessons())[0].reason,'helper_changed');
+  const pass=await run('after-change');
+  assert.equal(pass.run.state,'passed');
+  assert.deepEqual(pass.lessonRenewal?.items,[{...entry,caseId,reason:'helper_changed'}]);
+  assert.deepEqual((await call('run_report',{runId:pass.run.runId,brief:true})).lessonRenewal,pass.lessonRenewal);
+  assert.equal((await call('run_report',{runId:pass.run.runId},'other')).lessonRenewal,undefined);
+  assert.equal((await lessons())[0].reason,'helper_changed');
+
+  const renewed=await call('project_lesson_save',{runId:pass.run.runId,caseId,...entry,
+    problem:'订单金额不对',solution:'先取实付金额再换算'});
+  assert.equal(renewed.saved,true);
+  assert.equal(renewed.recheck,false);
+  const [usable]=await lessons();
+  assert.equal(usable.recheck,false);
+  assert.equal(usable.helper,helper);
+  assert.equal(usable.solution,'先取实付金额再换算');
+  assert.equal((await call('run_report',{runId:pass.run.runId})).lessonRenewal,undefined);
+  assert.equal((await run('steady')).lessonRenewal,undefined);
 });
 
 test('local routes reuse known states, reread an unfamiliar screen and dispatch one path per goal', {timeout:30000}, async t=>{

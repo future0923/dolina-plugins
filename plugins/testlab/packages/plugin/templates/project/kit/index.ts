@@ -227,7 +227,7 @@ function evidence(info: TestInfo, kind: string, data: unknown) {
 // Error messages, device text and arbitrary project error codes can contain credentials.
 // Only carry known categories across the account reader and the report boundary.
 const causes=new Map([
-  ['DIALOG_BLOCKED','dialog-blocked'],['READ_CANCELLED','read-cancelled'],
+  ['DIALOG_BLOCKED','dialog-blocked'],['READ_CANCELLED','read-cancelled'],['READ_FAILED','read-failed'],
   ['ACTION_BLOCKED','action-blocked'],['ACTION_UNCERTAIN','action-uncertain'],
   ['PAGE_ROUTE_UNKNOWN','page-route-unknown'],['PAGE_ROUTE_UNCHANGED','page-route-unchanged'],
   ['ETIMEDOUT','timeout'],['WAIT_TIMEOUT','timeout'],['IDENTITY_MISSING','identity-missing'],
@@ -903,7 +903,7 @@ function recorder(info:TestInfo,lifetime:AbortSignal) {
   const context=new AsyncLocalStorage<{private:boolean, blocked:boolean, privateTail?:boolean, hiddenTail?:boolean, failureCaptured:boolean, step?:TestStepInfo}>();
   const cameras=new Set<Camera>();
   let count=0,bytes=0,logs=0,live=true,hadCamera=false,waitFrameAttempted=false;
-  const note=async(label:string,durationMs:number,failed:boolean,recovered?:'back'|'snapshot'|'scroll'|'tap')=>{
+  const note=async(label:string,durationMs:number,failed:boolean,recovered?:'back'|'snapshot'|'scroll'|'tap'|'navigation-refused')=>{
     const scope=context.getStore();
     if(!live||scope?.blocked||scope?.privateTail)return;
     if(scope?.private||scope?.hiddenTail){
@@ -913,6 +913,7 @@ function recorder(info:TestInfo,lifetime:AbortSignal) {
       if(recovered==='back')label='返回回执超时 · 两次回读已确认到达目标';
       else if(recovered==='scroll')label='滚动回执丢失 · 两次回读已确认目标';
       else if(recovered==='tap')label='导航回执丢失 · 两次回读已确认目标';
+      else if(recovered==='navigation-refused')label='导航目标暂不可点击 · 驱动确认未派发';
       else if(recovered==='snapshot')label='设备读屏 · 只读补采 1 次后完成';
       else return;
     }
@@ -1041,12 +1042,16 @@ function recorder(info:TestInfo,lifetime:AbortSignal) {
       await evidence(info,'observe',{kind:'pageDecision',label:'页面等待判断',intent,route,frames,reason,remainingMs,candidates,
         ...(frameStatus&&{frameStatus})}).catch(()=>{});
     },
-    async viewportResult({frames,direction,receipt,outcome}:{frames:number,direction:string,receipt:string,outcome:string}){
+    async viewportResult({frames,direction,receipt,outcome,helper}:{frames:number,direction:string,receipt:string,outcome:string,helper?:{dispatch:string,reply:string}}){
       const s=context.getStore();
       if(!live||s?.blocked||s?.privateTail||!Number.isSafeInteger(frames)||frames<5||frames>1000000||
         !['up','down'].includes(direction)||!['not-sent','unknown','received'].includes(receipt)||
         !['unconfirmed','reached'].includes(outcome)||(outcome==='reached'&&receipt==='not-sent')||logs++>=150)return;
-      await evidence(info,'observe',{kind:'pageScroll',label:'等待期间滚动核验',frames,direction,receipt,outcome}).catch(()=>{});
+      const detail=helper&&['no','unknown','unspecified'].includes(helper.dispatch)&&
+        ['unavailable','empty','crash','aborted','failed','truncated','protocol','result','other'].includes(helper.reply)&&
+        receipt===(helper.dispatch==='no'?'not-sent':'unknown')?{dispatch:helper.dispatch,reply:helper.reply}:undefined;
+      await evidence(info,'observe',{kind:'pageScroll',label:'等待期间滚动核验',frames,direction,receipt,outcome,
+        ...(detail&&{helper:detail})}).catch(()=>{});
     },
     async entryResult({frames,action,receipt,outcome}:{frames:number,action:string,receipt:string,outcome:string}){
       const scope=context.getStore();

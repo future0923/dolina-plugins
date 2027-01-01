@@ -39,12 +39,13 @@ function report(i,flow,selected){
   return {sourceConversation:'privateConversation',planned:n,plannedByProject,run,acceptance,verification,cases,errors:[],
     summary:{total:n,passed:n,skipped:0,failed:0,flaky:0,notRun:0}};
 }
-function plan(split=false){
+function plan(split=false,rounds=2,withReceipt=true){
   const reports=[];
-  for(let round=0;round<2;round++)for(const flow of flows){
+  for(let round=0;round<rounds;round++)for(const flow of flows){
     for(const selected of split?projects.map(p=>[p]):[projects])reports.push(report(reports.length,flow,selected));
   }
-  return {projects,flows,rounds:2,startedAt:date(0),inputDigest:'first',runIds:reports.map(r=>r.run.runId),reports};
+  if(withReceipt)for(const r of reports)r.executionReview={assistance:{enabled:true},total:0};
+  return {projects,flows,rounds,startedAt:date(0),inputDigest:'first',runIds:reports.map(r=>r.run.runId),reports};
 }
 function check(input,status,reason){
   const result=spawnSync(process.execPath,['--no-warnings','--permission','--allow-fs-read=*',cli],
@@ -147,8 +148,8 @@ function interrupted(input,position){
   r.summary.passed--;
   return r;
 }
-function scopedPlan(split=true){
-  const input=plan(split);
+function scopedPlan(split=true,rounds=2){
+  const input=plan(split,rounds,false);
   input.modes=input.runIds.map(()=>'conversation');
   return input;
 }
@@ -204,7 +205,10 @@ test('a hole, an ambiguous single-platform failure or a changed candidate cannot
     ['code',input=>input.reports[2].run.inputDigest=other],
     ['code',input=>input.reports[6].run.inputDigest=other],
     ['target-change',input=>input.reports[2].run.targets.android.build='43'],
-    ['mode',input=>delete input.modes],
+    ['mode',input=>{
+      delete input.modes;
+      for(const r of input.reports.slice(0,2))r.executionReview={assistance:{enabled:true}};
+    }],
     ['mode',input=>input.reports[4].executionReview={assistance:{enabled:false}}],
     ['origin',input=>input.reports[6].sourceConversation='other'],
     ['checks',input=>input.reports[7].cases[0].attempts[0].checks.shift()]
@@ -230,4 +234,53 @@ test('mode changes in a lane start a fresh suffix and do not combine pre-change 
   assert.deepEqual(series[0].positions,[9]);
   assert.equal(series[0].atTarget,false);
   assert.deepEqual(series[1].positions,[2,6]);
+});
+
+test('strict review rejects a mode switch even with all checks green and keeps independent suffixes',()=>{
+  const input=scopedPlan();
+  input.modes[4]='script';
+  const result=check(input,'incomplete','mode-change');
+  assert.equal(result.position,5);
+  assert.deepEqual(result.completed,[{android:1,ios:1},{android:1,ios:1}]);
+  const {series}=result.seriesReview;
+  assert.deepEqual(series[0].positions,[5]);
+  assert.deepEqual(series[0].breaks,[{position:5,reason:'mode-change',mode:'conversation',scope:'selected',prior:[1]}]);
+  assert.ok(series.slice(1).every(l=>l.atTarget));
+
+  const mixed=plan();
+  for(const i of [1,3])mixed.reports[i].executionReview.assistance.enabled=false;
+  const review=check(mixed,'incomplete','mode-change');
+  assert.equal(review.position,2);
+  assert.ok(review.seriesReview.series.every(l=>l.atTarget));
+});
+
+test('missing, invalid or conflicting mode evidence cannot certify an otherwise complete window',()=>{
+  for(const [position,mutate] of [
+    [1,input=>delete input.modes],
+    [1,input=>input.modes.pop()],
+    [1,input=>input.modes='privateMode'],
+    [5,input=>input.modes[4]='privateMode'],
+    [5,input=>input.reports[4].executionReview={assistance:{enabled:false}}],
+    [5,input=>input.reports[4].executionReview={assistance:{enabled:'true'}}]
+  ]){
+    const input=scopedPlan();
+    mutate(input);
+    const result=check(input,'incomplete','mode');
+    assert.equal(result.position,position);
+    assert.deepEqual(result.seriesReview,{status:'unavailable',reason:'mode',position});
+  }
+});
+
+test('five Android rounds accept matching parameter evidence when some reports omit the mode',()=>{
+  const input=scopedPlan(true,5);
+  input.projects=['android'];
+  input.reports=input.reports.filter(r=>r.run.projects[0]==='android');
+  input.runIds=input.reports.map(r=>r.run.runId);
+  input.modes=input.runIds.map(()=>'script');
+  input.reports[0].executionReview={assistance:{enabled:false}};
+  input.reports[0].run.endedAt=input.reports[1].run.endedAt;
+  input.reports.reverse();
+  const result=check(input,'complete');
+  assert.deepEqual(result.completed,[{android:5},{android:5}]);
+  assert.ok(result.seriesReview.series.every(l=>l.atTarget&&l.mode==='script'&&l.scope==='selected'));
 });

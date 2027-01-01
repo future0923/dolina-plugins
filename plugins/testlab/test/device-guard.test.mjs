@@ -180,7 +180,9 @@ test('iOS launch allows for a cold first snapshot and honors explicit deadlines'
   const timeout=AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal,'timeout',ms=>{durations.push(ms);return timeout(ms);});
   await device.waitFor('target');
-  assert.ok(durations.at(-1)>40000);
+  assert.ok(durations.at(-2)>40000);
+  assert.equal(durations.at(-1),15000);
+  durations.length=0;
   await device.waitFor('target');
   assert.ok(durations.at(-1)<=15000);
   await device.launch();
@@ -188,7 +190,9 @@ test('iOS launch allows for a cold first snapshot and honors explicit deadlines'
   assert.ok(durations.at(-1)<=600);
   await device.launch();
   await device.waitFor('target');
-  assert.ok(durations.at(-1)>40000);
+  assert.ok(durations.at(-2)>40000);
+  assert.equal(durations.at(-1),15000);
+  durations.length=0;
 });
 
 test('iOS recovers a transient viewport after navigation without replaying actions',async t=>{
@@ -485,6 +489,7 @@ async function pendingCollection(t,outcomes=['returned','returned']) {
 
 test('only the originating conversation may keep a finished collection as-is without claiming restoration',async t=>{
   const {db,keep,proof,locked,reserve,nextId,calls,input}=await pendingCollection(t);
+  assert.deepEqual(proof(),{state:'pending',materials:{baseline:false,journal:true}});
   const before=calls.length;
   assert.throws(()=>keep(input,'foreign-session'),/RUN_NOT_FOUND/);
   assert.throws(()=>keep({runId}),/WRITE_KEEP_SCOPE/);
@@ -639,6 +644,239 @@ test('dialog consent locks the current account on claim and preserves failed res
     assert.match(again.failures()[0].error,/WRITE_RECOVERY_REQUIRED.*原会话.*明确.*verifyRunId.*keep-current.*只读.*recoverRunId/);
   } finally {await again.close();}
 });
+
+async function pendingCatalogBaseline(t,variant) {
+  const platform='android',projects=[platform],serial=targets.TESTLAB_ANDROID_SERIAL;
+  const catalogKey='a'.repeat(64),nextId='ef35ea8c-3485-44ec-803f-bb29410e010d';
+  const recoveryId='da36842a-25b0-4dd3-92f6-c103f846a45c';
+  const registeredDevices={android:'registered-tablet'};
+  const {dir,guard,params}=await guardFor(t,currentAccountGrant(projects),registeredDevices);
+  setRun(t,guard.path);
+  const claim=async (runner,id,mode='write',account=accountTag)=>{
+    process.env.TESTLAB_WRITE_SOCKET=runner.path;
+    process.env.TESTLAB_RUN_ID=id;
+    const {device}=await phone(t,{nodes:[button]},{platform,serial});
+    return claimTestData(device,account,0,mode);
+  };
+  const first=await claim(guard,runId);
+  if(variant==='journal'){
+    await first.trip('open');
+    await first.trip({kind:'baseline',group:'g',checks:['a','b','c'],ids:[],empty:true});
+  }
+  await first.begin(false,variant==='missing'?undefined:'previous-list');
+  if(variant==='cleanup')await first.cleanup();
+  await first.finish(false);
+  await guard.close();
+  const db=new DatabaseSync(':memory:'),service={db,dir:join(dir,'project')};
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE runs(id TEXT PRIMARY KEY,params TEXT,state TEXT,ended TEXT);
+    CREATE TABLE run_origins(run TEXT,conversation TEXT);
+    CREATE TABLE runtime_options(name TEXT PRIMARY KEY,value INTEGER)`);
+  const binding={projects,environment,androidDevice:registeredDevices.android,appIds:{android:app},
+    catalogKey,writeBinding:'fixture',repeat:1,retries:0};
+  for(const id of [runId,nextId]){
+    db.prepare('INSERT INTO runs VALUES(?,?,?,?)').run(id,JSON.stringify(binding),
+      id===runId?'failed':'running',id===runId?new Date().toISOString():null);
+    db.prepare('INSERT INTO run_origins VALUES(?,?)').run(id,'owner');
+  }
+  const file=join(dir,'test-data-locks',createHash('sha256').update(accountTag).digest('hex')+'.sqlite');
+  if(variant==='damaged'){
+    const store=new DatabaseSync(file);
+    try{store.exec("UPDATE recovery_baseline SET body='changed'");}finally{store.close();}
+  }
+  const evidence=()=>{
+    const store=new DatabaseSync(file,{readOnly:true});
+    try{
+      const rows=store.prepare(`SELECT p.rowid,p.run,p.target,c.device,c.baseline,c.journal,c.cleanup
+        FROM pending p LEFT JOIN recovery_context c ON p.run=c.run ORDER BY p.rowid`).all();
+      for(const row of rows)if(row.baseline)
+        row.body=store.prepare('SELECT body FROM recovery_baseline WHERE run=? AND target=?').get(row.run,row.target)?.body;
+      return rows;
+    }finally{store.close();}
+  };
+  const start=async (overrides={},options={})=>createWriteGuard({...params,runId:nextId,...overrides,
+    writeScope:currentAccountGrant(projects,{db,catalogKey,...options})});
+  const denied=async (overrides,options)=>{
+    const next=await start(overrides,options);
+    try{await assert.rejects(claim(next,overrides?.runId??nextId),/WRITE_BUSY/);}
+    finally{await next.close();}
+  };
+  const recover=id=>createWriteGuard({...params,runId:recoveryId,
+    writeScope:validateWriteScope({projects,accountTag,recoverRunId:id},projects)});
+  const proof=(id,account=accountTag)=>readRecoveryProof(service,id,{platform,accountTag:account},'owner');
+  return {dir,file,db,binding,nextId,recoveryId,claim,start,denied,recover,proof,evidence};
+}
+
+test('a new desktop catalog run verifies its own baseline and leaves the earlier failed run untouched',async t=>{
+  const {db,nextId,start,claim,proof,evidence}=await pendingCatalogBaseline(t);
+  const before=evidence(),next=await start();
+  try{
+    const grant=await claim(next,nextId);
+    await grant.begin(false,'current-list');
+    await grant.finish(true);
+    assert.deepEqual(next.failures(),[]);
+  }finally{await next.close();}
+  db.prepare("UPDATE runs SET state='passed',ended=? WHERE id=?").run(new Date().toISOString(),nextId);
+  assert.deepEqual(evidence(),before);
+  assert.deepEqual(proof(runId),{state:'pending',materials:{baseline:true,journal:false}});
+  const verified=proof(nextId);
+  assert.equal(verified.state,'verified');
+  assert.equal(verified.verificationRunId,nextId);
+  assert.equal(verified.newerActivity,false);
+  assert.equal(db.prepare('SELECT state FROM runs WHERE id=?').get(runId).state,'failed');
+});
+
+test('desktop catalog continuation accepts an empty list encoded as an empty string by the kit',{timeout:30000},async t=>{
+  const {dir,nextId,start,proof,evidence}=await pendingCatalogBaseline(t);
+  const before=evidence();
+  await cp(join(plugin,'templates/project/kit'),join(dir,'kit'),{recursive:true});
+  await symlink(resolve('node_modules'),join(dir,'node_modules'),'junction');
+  await writeFile(join(dir,'playwright.config.ts'),"export default {workers:1,timeout:10000}");
+  await writeFile(join(dir,'empty.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    import assert from 'node:assert/strict';
+    const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+      apps:{open:async()=>{}},sessions:{close:async()=>{}}})};
+    test('empty list',async({lab})=>{
+      const device=await openDevice({sdk,platform:'android',app:'sample.app'});
+      const list=[];
+      let writes=0;
+      try{
+        await lab.withTestData({device,account:async()=>'sample-account',label:'list',
+          capture:async()=>list.slice(),
+          baseline:{encode:items=>items.join(','),decode:value=>value?value.split(','):[]},
+          verify:async before=>before.length===0&&list.length===0,
+          restore:async()=>{list.pop();}
+        },async()=>{list.push('new');writes++;});
+        assert.equal(writes,1);
+        assert.deepEqual(list,[]);
+      }finally{await device.close();}
+    });
+  `);
+  const next=await start();
+  try{
+    const result=await promisify(execFile)(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--reporter=line'],{
+      cwd:dir,env:{...process.env,TESTLAB_RUN_ID:nextId,TESTLAB_WRITE_SOCKET:next.path}
+    }).catch(error=>error);
+    assert.equal(result.code??0,0,result.stdout+' '+result.stderr);
+  }finally{await next.close();}
+  assert.deepEqual(evidence(),before);
+  assert.equal(proof(runId).state,'pending');
+  assert.equal(proof(nextId).state,'verified');
+});
+
+for(const [reason,attempt,error] of [
+  ['no fresh baseline',g=>g.begin(),/ROUNDTRIP_BASELINE/],
+  ['a read-only begin',g=>g.begin(true,'current-list'),/ROUNDTRIP_BASELINE/],
+  ['a collection journal',g=>g.trip('open'),/ROUNDTRIP_SCOPE/]
+])test('desktop catalog continuation rejects a start with '+reason,async t=>{
+  const {nextId,start,claim,proof,evidence}=await pendingCatalogBaseline(t);
+  const before=evidence(),next=await start();
+  try{await assert.rejects(attempt(await claim(next,nextId)),error);}
+  finally{await next.close();}
+  assert.deepEqual(evidence(),before);
+  assert.equal(proof(runId).state,'pending');
+  assert.equal(proof(nextId).state,'unknown');
+});
+
+for(const reason of ['revoked permit','queued recovery'])
+  test('desktop catalog continuation rechecks before mutation after '+reason,async t=>{
+    const {dir,db,nextId,recoveryId,start,claim,proof,evidence}=await pendingCatalogBaseline(t);
+    const before=evidence(),permit=join(dir,'active');
+    await writeFile(permit,'');
+    const next=await start({targets:{...targets,TESTLAB_ACTION_PERMIT:permit}});
+    try{
+      const grant=await claim(next,nextId);
+      if(reason==='revoked permit')await rm(permit);
+      else db.prepare("INSERT INTO runs VALUES(?,?,'queued',NULL)").run(recoveryId,JSON.stringify({writeOriginal:runId}));
+      await assert.rejects(grant.begin(false,'current-list'),/WRITE_NOT_AUTHORIZED/);
+    }finally{await next.close();}
+    assert.deepEqual(evidence(),before);
+    assert.equal(proof(runId).state,'pending');
+    assert.equal(proof(nextId).state,'unknown');
+  });
+
+test('desktop catalog launch on another account uses its ordinary grant without touching prior data',async t=>{
+  const {nextId,start,claim,proof,evidence}=await pendingCatalogBaseline(t);
+  const other=testAccountTag('unrelated-account');
+  const before=evidence(),next=await start();
+  try{
+    const grant=await claim(next,nextId,'write',other);
+    await grant.begin();
+    await grant.finish(true);
+    assert.deepEqual(next.failures(),[]);
+  }finally{await next.close();}
+  assert.deepEqual(evidence(),before);
+  assert.equal(proof(runId).state,'pending');
+  assert.equal(proof(nextId).state,'unknown');
+  assert.equal(proof(nextId,other).state,'verified');
+});
+
+test('a failed desktop catalog continuation keeps both claims and recovery starts with the latest',async t=>{
+  const {file,db,nextId,recoveryId,start,claim,denied,proof,evidence,recover}=await pendingCatalogBaseline(t);
+  const before=evidence(),next=await start();
+  try{
+    const grant=await claim(next,nextId);
+    await grant.begin(false,'current-list');
+    await grant.finish(false);
+    assert.equal(next.pendingRun(),nextId);
+  }finally{await next.close();}
+  db.prepare("UPDATE runs SET state='failed',ended=? WHERE id=?").run(new Date().toISOString(),nextId);
+  const [latest,...older]=evidence();
+  assert.equal(latest.run,nextId);
+  assert.equal(latest.body,'current-list');
+  assert.deepEqual(older,before);
+  for(const id of [runId,nextId])assert.deepEqual(proof(id),{state:'pending',materials:{baseline:true,journal:false}});
+  await denied({runId:'d9e6cf6f-3663-46a7-8956-b3ccde8bf95f'});
+  await assert.rejects(recover(runId),/WRITE_RECOVERY_MISMATCH/);
+  // An older service deleting directly by run and target must also respect the order.
+  const legacy=new DatabaseSync(file);
+  try{
+    assert.throws(()=>legacy.prepare('DELETE FROM pending WHERE run=? AND target=?')
+      .run(runId,before[0].target),/WRITE_RECOVERY_MISMATCH/);
+  }finally{legacy.close();}
+  const recovery=await recover(nextId);
+  try{
+    const grant=await claim(recovery,recoveryId,'recover');
+    assert.equal(await grant.baseline(),'current-list');
+    await grant.begin(true);
+    await grant.finish(true);
+  }finally{await recovery.close();}
+  assert.deepEqual(evidence(),before);
+  assert.equal(proof(runId).state,'pending');
+  const original=await recover(runId);
+  await original.close();
+});
+
+test('desktop catalog continuation refuses a different target, scope, version or unfinished record',async t=>{
+  const {db,binding,denied,evidence}=await pendingCatalogBaseline(t);
+  const before=evidence();
+  await denied({registeredDevices:{android:'different'}});
+  await denied({}, {catalogKey:'b'.repeat(64)});
+  const bind=overrides=>db.prepare('UPDATE runs SET params=? WHERE id=?').run(JSON.stringify({...binding,...overrides}),runId);
+  for(const change of [{androidDevice:'different'},{appIds:{android:'another.app'}},{environment:'different'},
+      {projects},{team:{scope:'elsewhere'}},{purpose:'debug'},{unattended:true},{writeBinding:null}]){
+    bind(change);
+    await denied();
+  }
+  bind({});
+  db.prepare('INSERT INTO runtime_options VALUES(?,1)').run('archived:'+runId);
+  await denied();
+  db.exec('DELETE FROM runtime_options');
+  db.prepare("UPDATE runs SET state='running',ended=NULL WHERE id=?").run(runId);
+  await denied();
+  db.prepare('DELETE FROM runs WHERE id=?').run(runId);
+  await denied();
+  assert.deepEqual(evidence(),before);
+});
+
+for(const variant of ['missing','damaged','journal','cleanup'])
+  test('desktop catalog continuation refuses ineligible previous material: '+variant,async t=>{
+    const {denied,evidence}=await pendingCatalogBaseline(t,variant);
+    const before=evidence();
+    await denied();
+    assert.deepEqual(evidence(),before);
+  });
 
 test('grant expires, binds to actual device and account, refuses replay and blocks both platforms after failed restoration',async t=>{
   for(const scope of [{accountTag,projects:['api']},{accountTag,projects:['ios','ios']},{accountTag,projects,expiresAt:1},
@@ -2050,7 +2288,8 @@ test('Android viewport region comes from the fifth frame and a lost pan is only 
     region:tree=>{frames.push(tree);return {x:10,y:160,width:280,height:400};}}};
   assert.equal(await device.waitPage(hit,timing),done);
   assert.equal(calls.filter(c=>c.kind==='snapshot').length,7);
-  assert.deepEqual(results,[{frames:5,direction:'down',receipt:'unknown',outcome:'reached'}]);
+  assert.deepEqual(results,[{frames:5,direction:'down',receipt:'unknown',outcome:'reached',
+    helper:{dispatch:'unspecified',reply:'unavailable'}}]);
   replace(n=>n<5?start:done);
   assert.equal(await device.waitPage(hit,timing),done);
   assert.equal(frames.length,1);
@@ -2062,6 +2301,7 @@ test('Android viewport region comes from the fifth frame and a lost pan is only 
   await assert.rejects(device.waitPage(hit,{...timing,viewport:{...timing.viewport,region:()=>undefined}}),
     {code:'ACTION_BLOCKED',targetDispatch:'not-started'});
   assert.equal(calls.filter(c=>['pan','scroll'].includes(c.kind)).length,1);
+  assert.deepEqual(results.at(-1),{frames:5,direction:'down',receipt:'not-sent',outcome:'unconfirmed'});
 });
 
 test('Android scrollTo reevaluates the region for each new viewport and stops at the goal',async t=>{
@@ -2118,6 +2358,26 @@ test('viewport lost receipt requires two fresh matching frames and never repeats
     assert.equal(results.at(-1).outcome,'unconfirmed');
   }
   assert.equal(calls.filter(c=>c.kind==='scroll').length,4);
+});
+
+test('lost scroll starts the stability window at the first fresh hit and still requires a second',async t=>{
+  auditSink(t);
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-above']}};
+  const done={...start,nodes:[panel,button]};
+  const timing={timeoutMs:800,intervalMs:40,stableMs:25,viewport:{direction:'up',when:()=>true}};
+  let sent=false,reads=0;
+  const {device,calls,replace}=await phone(t,()=>!sent?start:++reads<=2?done:start,{
+    platform:'android',serial:'tablet',onScroll(){sent=true;loseHelperReply();}});
+  const hit=tree=>tree.nodes.length===2;
+  assert.equal(await device.waitPage(hit,timing),done);
+  assert.equal(reads,2);
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,1);
+  sent=false;
+  reads=0;
+  replace(()=>!sent?start:++reads===1?done:start);
+  await assert.rejects(device.waitPage(hit,timing),{code:'ACTION_UNCERTAIN'});
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,2);
 });
 
 test('viewport waits never infer a gesture from an unchanged page, a late goal or a tap readback',async t=>{
@@ -3160,4 +3420,214 @@ test('wait image declines late, hidden and short-budget captures without consumi
   }
   assert.equal(calls.filter(c=>c.kind==='snapshot').length,15);
   assert.deepEqual(profileActions(calls),[]);
+});
+
+test('Android helper failures keep bounded dispatch and reply clues through viewport readback',async t=>{
+  auditSink(t);
+  const results=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].viewportResult=f=>results.push(f);
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-below']}};
+  const done={...start,nodes:[panel,button]};
+  const timing={timeoutMs:400,intervalMs:10,viewport:{direction:'down',when:()=>true}};
+  let details;
+  const {device,calls,replace}=await phone(t,start,{platform:'android',serial:'tablet',
+    onScroll:()=>{throw Object.assign(Error('Android automation helper output could not be parsed: private'),{details});}});
+  for(const [dispatched,stdout,reply,reached] of [
+    ['unknown','INSTRUMENTATION_RESULT: shortMsg=Process crashed. private','crash',false],
+    [undefined,'INSTRUMENTATION_ABORTED: private','aborted',true],
+    ['no','INSTRUMENTATION_FAILED: private','failed',false],
+    ['private','private...<truncated>','truncated',true],
+    ['unknown','','empty',true],
+    [undefined,undefined,'unavailable',true],
+    ['unknown','INSTRUMENTATION_RESULT: private','result',true],
+    ['unknown','INSTRUMENTATION_RESULT: agentDeviceProtocol=android-snapshot-helper-v1','protocol',true],
+    ['unknown','private','other',true]
+  ]){
+    calls.length=0;
+    details={dispatched,stdout,stderr:'private',exitCode:0};
+    replace(n=>n<=5?start:reached?done:{...done,locked:true});
+    const task=device.waitPage(t=>t.nodes.length===2,timing);
+    const blocked=dispatched==='no';
+    const helper={dispatch:blocked?'no':dispatched==='unknown'?'unknown':'unspecified',reply};
+    if(reached)assert.equal(await task,done);
+    else await assert.rejects(task,e=>{
+      assert.equal(e.code,blocked?'ACTION_BLOCKED':'ACTION_UNCERTAIN');
+      assert.deepEqual(e.helper,helper);
+      assert.doesNotMatch(e.message,/private/);
+      return true;
+    });
+    assert.deepEqual(results.at(-1),{frames:5,direction:'down',receipt:blocked?'not-sent':'unknown',
+      outcome:reached?'reached':'unconfirmed',helper});
+    assert.equal(calls.filter(c=>c.kind==='scroll').length,1);
+    assert.equal(calls.filter(c=>c.kind==='snapshot').length,blocked?5:reached?7:6);
+  }
+  assert.doesNotMatch(JSON.stringify(results),/private/);
+});
+
+test('Android default sampling credits slow reads but never skips independent stable frames or explicit intervals',async t=>{
+  const start={appId:app,nodes:[panel]};
+  const gaps=[];
+  let previous;
+  const {device,calls}=await phone(t,async()=>{
+    if(previous)gaps.push(performance.now()-previous);
+    await new Promise(resolve=>setTimeout(resolve,320));
+    return start;
+  },{platform:'android',serial:'tablet'});
+  const read=async timing=>{
+    calls.length=0;
+    const begin=performance.now();
+    await device.waitPage(()=>{previous=performance.now();return true;},timing);
+    assert.ok(performance.now()-begin>=timing.stableMs+300);
+    assert.equal(calls.filter(c=>c.kind==='snapshot').length,2);
+    previous=undefined;
+  };
+  await read({stableMs:250,timeoutMs:3000});
+  await read({stableMs:250,timeoutMs:3000,intervalMs:220});
+  assert.ok(gaps[0]<180,JSON.stringify(gaps));
+  assert.ok(gaps[1]>=210,JSON.stringify(gaps));
+});
+
+test('slow Android reads still require a stable window and a fresh fifth viewport before dispatch',async t=>{
+  const start={appId:app,viewport:{width:320,height:600},nodes:[panel],
+    visibility:{partial:true,reasons:['scroll-hidden-below']}};
+  const done={...start,nodes:[panel,button]};
+  let first,fourth,gap;
+  const {device,calls}=await phone(t,async n=>{
+    if(n===5)gap=performance.now()-fourth;
+    await new Promise(resolve=>setTimeout(resolve,n<=5?310:5));
+    return n<=4?start:done;
+  },{platform:'android',serial:'tablet'});
+  const ready=tree=>{
+    if(tree===done)first??=performance.now();
+    else fourth=performance.now();
+    return tree===done;
+  };
+  assert.equal(await device.waitPage(ready,{timeoutMs:6500,stableMs:160,viewport:{direction:'down',when:()=>true}}),done);
+  assert.ok(gap<180,'do not apply the idle page backoff to a pending viewport check');
+  assert.ok(performance.now()-first>=160);
+  assert.equal(calls.filter(c=>c.kind==='scroll').length,0);
+  assert.ok(calls.filter(c=>c.kind==='snapshot').length>=6);
+});
+
+// Exercise the real cancellation reason and SDK wrapper without waiting 15 s.
+// Bound the fixture separately so a missing soft timer fails promptly.
+function iosSoftRead(t){
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===15000?10:ms));
+  return signal=>new Promise((resolve,reject)=>{
+    if(signal.aborted)return resolve(signal.reason);
+    const guard=setTimeout(()=>reject(Error('no iOS soft cutoff')),500);
+    signal.addEventListener('abort',()=>{clearTimeout(guard);resolve(signal.reason);},{once:true});
+  });
+}
+
+test('iOS soft cancellation waits for SDK settlement before one new read and never replays a tap',async t=>{
+  const cutoff=iosSoftRead(t),{events}=auditSink(t);
+  const notes=[];
+  globalThis[Symbol.for('testlab.mobile.evidence')].note=(...args)=>notes.push(args);
+  let settled=false;
+  const {device,calls}=await phone(t,async(n,{signal})=>{
+    if(n===2){
+      const reason=await cutoff(signal);
+      await new Promise(resolve=>setTimeout(resolve,15));
+      settled=true;
+      throw requestCanceled(reason);
+    }
+    if(n>2)assert.ok(settled);
+    return {attachedAppBundleId:app,nodes:[button]};
+  });
+  await device.tapVerified('target',{before:()=>true,after:()=>true,timeoutMs:60000});
+  assert.deepEqual(calls.slice(1).map(c=>c.kind),['snapshot','tap','snapshot','snapshot']);
+  assert.equal(events.filter(e=>e.kind==='retry').length,1);
+  assert.ok(notes.some(([,ms,failed,recovered])=>!failed&&recovered==='snapshot'));
+  assert.doesNotMatch(JSON.stringify({events,notes}),/private/);
+});
+
+test('iOS ignores a soft cutoff when the SDK returns its original frame',async t=>{
+  const cutoff=iosSoftRead(t),{events}=auditSink(t);
+  const {device,calls}=await phone(t,async(n,{signal})=>{
+    if(n===1)await cutoff(signal);
+    return {nodes:[button]};
+  });
+  await device.waitFor('target',{timeoutMs:60000});
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,1);
+  assert.ok(!events.some(e=>e.kind==='retry'));
+});
+
+test('iOS second cancellation ends the same wait and keeps the original tap unsent',async t=>{
+  const cutoff=iosSoftRead(t),{events}=auditSink(t);
+  const {device,calls}=await phone(t,async(n,{signal})=>{
+    if(n===1)throw await cutoff(signal);
+    throw requestCanceled();
+  });
+  await assert.rejects(device.tap('target',{timeoutMs:60000}),error=>{
+    assert.equal(error.code,'READ_CANCELLED');
+    assert.equal(error.phase,'snapshot');
+    assert.equal(error.targetDispatch,'not-started');
+    assert.equal(error.readTiming.retry,'cancelled');
+    assert.equal(error.readTiming.failure,'cancelled');
+    assert.equal(error.readTiming.requests,2);
+    assert.equal(error.readTiming.frames,0);
+    assert.ok(!error.readTiming.pendingRequestMs);
+    assert.doesNotMatch(error.message+JSON.stringify(error),/private|adb|accessibility|超时/i);
+    return true;
+  });
+  assert.equal(events.filter(e=>e.kind==='retry').length,1);
+  assert.deepEqual(calls.slice(1).map(c=>c.kind),['snapshot','snapshot']);
+});
+
+test('iOS independent cancellation cannot borrow the local timer or retry a short wait',async t=>{
+  const cutoff=iosSoftRead(t),{events}=auditSink(t);
+  const {device,calls,replace}=await phone(t,()=>{throw requestCanceled();});
+  const cancelled=e=>e.code==='READ_CANCELLED'&&e.readTiming.requests===1&&!e.readTiming.retry&&
+    e.readTiming.failure==='cancelled'&&!/private|超时/.test(e.message+JSON.stringify(e));
+  await assert.rejects(device.waitPage(()=>true,{timeoutMs:60000}),cancelled);
+  replace(async(n,{signal})=>{
+    await cutoff(signal);
+    throw requestCanceled(Error('private external reason'));
+  });
+  await assert.rejects(device.waitPage(()=>true,{timeoutMs:60000}),cancelled);
+  replace(async(n,{signal})=>{
+    await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(signal.aborted,false);
+    throw requestCanceled();
+  });
+  await assert.rejects(device.waitPage(()=>true,{timeoutMs:19000}),cancelled);
+  assert.equal(calls.filter(c=>c.kind==='snapshot').length,3);
+  assert.ok(!events.some(e=>e.kind==='retry'));
+});
+
+test('iOS stop during a soft cancellation prevents a replacement read and the pending gesture',async t=>{
+  const cutoff=iosSoftRead(t),{stop}=auditSink(t);
+  const {device,calls}=await phone(t,async(n,{signal})=>{
+    const reason=await cutoff(signal);
+    stop();
+    throw requestCanceled(reason);
+  });
+  await assert.rejects(device.tap('target',{timeoutMs:60000}),{code:'DEVICE_STOPPED'});
+  assert.deepEqual(calls.slice(1).map(c=>c.kind),['snapshot']);
+});
+
+test('a pending proof discloses only bound recovery material types to its original conversation',async t=>{
+  const {dir,guard,params}=await guardFor(t);
+  setRun(t,guard.path);
+  const {device}=await phone(t,{nodes:[button]});
+  const grant=await claimTestData(device,accountTag,0);
+  await grant.begin(false,'private-baseline');
+  await grant.finish(false);
+  await guard.close();
+  const db=new DatabaseSync(':memory:'),service={db,dir:join(dir,'project')};
+  t.after(()=>db.close());
+  db.exec('CREATE TABLE runs(id TEXT,params TEXT);CREATE TABLE run_origins(run TEXT,conversation TEXT);CREATE TABLE runtime_options(name TEXT,value TEXT)');
+  const binding={environment,projects,iosDevice:targets.TESTLAB_IOS_UDID,appId:app,writeBinding:'fixture'};
+  db.prepare('INSERT INTO runs VALUES(?,?)').run(runId,JSON.stringify(binding));
+  db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const proof=(owner='owner')=>readRecoveryProof(service,runId,{platform:'ios',accountTag},owner);
+  assert.throws(()=>proof('foreign'),/RUN_NOT_FOUND/);
+  assert.deepEqual(proof(),{state:'pending',materials:{baseline:true,journal:false}});
+  const store=new DatabaseSync(join(dir,'test-data-locks',createHash('sha256').update(accountTag).digest('hex')+'.sqlite'));
+  try{store.exec("UPDATE recovery_baseline SET body='changed'");}finally{store.close();}
+  assert.deepEqual(proof(),{state:'pending'});
+  await assert.rejects(createWriteGuard({...params,writeScope:validateWriteScope({accountTag,projects},projects)}),/WRITE_RECOVERY_REQUIRED/);
 });

@@ -10,7 +10,7 @@ import {once} from 'node:events';
 
 const pkg=resolve(process.env.TESTLAB_STAGED_PLUGIN??'packages/plugin');
 const {Runs}=await import(pathToFileURL(pkg+'/dist/runs.mjs'));
-const {projectLessons,findingReviews,lessonReview,firstPassReview,saveLesson,experience,clearExperience}=await import(pathToFileURL(pkg+'/dist/project-lessons.mjs'));
+const {projectLessons,findingReviews,lessonReview,firstPassReview,renewalReview,saveLesson,experience,clearExperience,setExperienceState}=await import(pathToFileURL(pkg+'/dist/project-lessons.mjs'));
 const {readSuite,suiteDigest}=await import(pathToFileURL(pkg+'/dist/team-files.mjs'));
 const {indexSuite}=await import(pathToFileURL(pkg+'/dist/code-index.mjs'));
 function fixture(t,base={}) {
@@ -108,16 +108,17 @@ test('query ranks all matching local lessons ahead of truncation without widenin
   assert.throws(()=>read({query:5}),/筛选/);
 });
 
-test('source changes, user-specified revisions and unknown device builds require rechecking',t=>{
+test('a practice status never depends on the app or source version',t=>{
   const {save,read,record}=fixture(t,{projects:['ios'],source:{app:'Demo',commit:'a'}});
   save();
   assert.equal(read()[0].recheck,false);
-  assert.equal(read({revision:'b'})[0].reason,'revision_changed');
+  assert.throws(()=>read({revision:'b'}),/筛选/);
   record('passed',{params:{source:{app:'Demo',commit:'b'}}});
-  assert.equal(read()[0].reason,'revision_changed');
+  assert.equal(read()[0].recheck,false);
   const phone=fixture(t,{projects:['ios'],appId:'org.example.demo'});
   phone.save();
-  assert.equal(phone.read()[0].reason,'revision_unknown');
+  assert.equal(phone.read()[0].recheck,false);
+  assert.equal(phone.read()[0].reason,undefined);
 });
 
 test('a helper is a bounded in-suite reference, never executed and stale when changed',t=>{
@@ -192,7 +193,7 @@ test('first-pass practices need an explicit check in a complete regression and c
   assert.ok(save({}).saved);
   assert.equal(read({query:'列表'})[0].solution,entry.solution);
   record('failed');
-  assert.equal(experience(service).rows.length,0);
+  assert.deepEqual(experience(service).rows.map(r=>[r.reason,r.solution]),[['recheck',entry.solution]]);
   assert.throws(()=>save({runId:record('passed')}),/failedRunId/);
 });
 
@@ -293,10 +294,7 @@ test('first-pass review suppresses missing, local, failed, repeated, unverified 
 
 test('first-pass gaps identify stale evidence without revealing the method or its inputs',t=>{
   const phone=practice(t,{projects:['android'],appId:'org.example.app'});
-  const view=phone.review(phone.pass());
-  assert.equal(view.reason,'revision_unknown');
-  assert.equal(view.methods,undefined);
-  assert.doesNotMatch(JSON.stringify(view),/org\.example|select|source\.ts/);
+  assert.equal(phone.review(phone.pass()).reason,undefined);
   const p=practice(t),runId=p.pass();
   p.amend(runId,e=>({...e,helpers:[[e.helpers[0][0],'private-stale-signature']]}));
   const stale=p.review(runId);
@@ -354,7 +352,7 @@ test('selected practices and repair suggestions stay on the proven platform and 
 test('a partial receipt without a formal single-platform verdict cannot establish first pass',t=>{
   const p=practice(t,selection);
   const unknown=p.pass();
-  assert.equal(p.review(unknown).reason,'revision_unknown');
+  assert.equal(p.review(unknown).reason,undefined);
   for(const params of [{catalogProjects:undefined},{caseTag:'local'},{previous:'r0'},
       {purpose:'debug'},{catalogSpecial:true},{requiredChecks:[]},{unattended:true},
       {source:{platforms:{android:{revision:'unverified'}}}}]){
@@ -486,6 +484,9 @@ for(const selected of [false,true])test(`MCP ${selected?'selected':'full'} first
     const view=await call('project_inspect',{draft:true,lessons:{query:'选择状态'}});
     assert.equal(view.preflight.findings[0].recheck,true);
     assert.equal(view.preflight.findings[0].verifyNext,'核实分组名称与选中项');
+    const note=experience(service).rows.find(row=>row.reason==='finding');
+    assert.equal(note.problem,'选择状态依赖当前分组');
+    assert.equal(note.solution,'核实分组名称与选中项');
     assert.deepEqual(Object.keys(view.preflight).slice(0,3),['lessons','findings','recent']);
     assert.doesNotMatch(JSON.stringify(view.preflight.findings),/原始诊断内容/);
     assert.equal((await call('run_report',{runId,brief:true})).findingReviews,undefined);
@@ -499,6 +500,9 @@ for(const selected of [false,true])test(`MCP ${selected?'selected':'full'} first
       assert.ok(warning.recheck&&!warning.solution&&!warning.helper);
       assert.ok(preflight.reuse.matches.every(m=>!m.lessonIndexes));
     }
+    const changed=experience(service).rows.find(row=>row.reason==='helper_changed');
+    assert.equal(changed.solution,'选择启用项并核对标识');
+    assert.equal(changed.helper,undefined);
   }finally{
     client.destroy();socket.destroy();
     for(const runId of [...service.waiting.keys(),...service.active.keys()]){
@@ -535,7 +539,9 @@ test('targeted lessons bind the successful receipt and the specific verified dia
   assert.equal(lookup().reason,'diagnosis_unverified');
   assert.equal(lookup().solution,undefined);
   assert.equal(lookup().verificationRunId,undefined);
-  assert.deepEqual(experience(service).rows,[]);
+  const [row]=experience(service).rows;
+  assert.equal(row.reason,'diagnosis_unverified');
+  assert.doesNotMatch(JSON.stringify(row),/diagnostic|guess/);
 });
 
 test('all independent diagnoses must stay verified, including blockers recorded before a test issue',t=>{
@@ -603,6 +609,10 @@ test('partial regressions and unverifiable or changed suite inputs are never reu
   assert.equal(lookup().verificationRunId,verified);
   writeFileSync(join(root,'order.spec.ts'),'export const order = 1;');
   assert.equal(lookup().reason,'code_changed');
+  assert.equal(lookup().solution,undefined);
+  const [changed]=experience(service).rows;
+  assert.equal(changed.reason,'code_changed');
+  assert.equal(changed.solution,'准备合成订单再核对');
   assert.equal(lookup().solution,undefined);
   const fresh=record('passed');
   assert.equal(lookup().verificationRunId,fresh);
@@ -704,6 +714,11 @@ test('targeted method lookup only adds current verified practices in scope',t=>{
   assert.deepEqual(read({query}),[]);
   const stale=read({query:'订单'})[0];
   assert.ok(stale.recheck&&!stale.solution&&!stale.helper&&!stale.viaHelper);
+  const [row]=experience(service).rows;
+  assert.equal(row.reason,'helper_changed');
+  assert.equal(row.solution,'准备合成订单再核对');
+  assert.equal(row.helper,undefined);
+  assert.ok(!read({query:'订单'})[0].solution);
   clearExperience(service,experience(service).token,true);
   assert.deepEqual(read({query:'订单'}),[]);
 });
@@ -762,7 +777,7 @@ test('older verification includes intervening case failures and other callers of
   record('failed',{params:{purpose:'debug',grep:'custom'}});
   noise();
   assert.equal(read()[0].reason,'recheck');
-  assert.equal(experience(service).rows.length,0);
+  assert.equal(experience(service).rows[0].reason,'recheck');
   const latest=record('passed',{hit:helper});
   noise();
   assert.equal(read()[0].verificationRunId,latest);
@@ -784,7 +799,7 @@ test('older proof lookup honors expiry, team, test root, repair scope and clear 
   assert.equal(read()[0].verificationRunId,first.runId);
   const end=service.db.prepare('UPDATE runs SET ended=? WHERE id=?');
   end.run(new Date(Date.now()-31*86400000).toISOString(),first.failedRunId);
-  assert.equal(read()[0].reason,'source_missing');
+  assert.equal(read()[0].reason,'evidence_expired');
   end.run(new Date().toISOString(),first.failedRunId);
   assert.equal(read()[0].verificationRunId,first.runId);
   const path=join(service.dir,readdirSync(service.dir).find(n=>/^lessons-.*\.json$/.test(n)));
@@ -815,6 +830,34 @@ test('a final write interruption is distinct from a device block and only offers
   assert.equal(result.kind,'finding');
   assert.equal(result.recheck,true);
   assert.deepEqual(read(),[]);
+});
+
+test('a later verified restore of the interrupted run lets its failure prove the fix',t=>{
+  const {service,record,read}=fixture(t,{projects:['ios']});
+  const failedRunId=record('failed',{diagnosis:null});
+  const stop={kind:'runner.error',phase:'preflight',pendingWriteRunId:failedRunId,interruptedWrite:'ios'};
+  service.db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(failedRunId,20,new Date().toISOString(),JSON.stringify(stop));
+  const restore=(mode,extra=[])=>record('passed',{params:{purpose:'debug',grep:'recover',writeOriginal:failedRunId,recoveryMode:mode},
+    extra:[{kind:'data.restore',caseId:'order',value:'verified'},...extra]});
+  const attempt=runId=>saveLesson(service,{failedRunId,runId,problem:'列表隐藏',solution:'核实可见区域'},'owner');
+  restore('verify');
+  assert.throws(()=>attempt(record('passed')),/没有针对原运行的恢复确认已还原/);
+  restore('recover',[{kind:'runner.error',phase:'running',message:'restore'}]);
+  assert.throws(()=>attempt(record('passed')),/没有针对原运行的恢复确认已还原/);
+  const blocked=record('failed',{diagnosis:null});
+  service.db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(blocked,20,new Date().toISOString(),
+    JSON.stringify({kind:'source.failure'}));
+  service.db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(blocked,21,new Date().toISOString(),
+    JSON.stringify({...stop,pendingWriteRunId:blocked}));
+  record('passed',{params:{purpose:'debug',grep:'recover',writeOriginal:blocked,recoveryMode:'recover'},
+    extra:[{kind:'data.restore',caseId:'order',value:'verified'}]});
+  assert.throws(()=>saveLesson(service,{failedRunId:blocked,runId:record('passed'),problem:'列表隐藏',solution:'核实可见区域'},'owner'),
+    /数据处置未确认/);
+  restore('recover');
+  const saved=attempt(record('passed'));
+  assert.equal(saved.saved,true);
+  assert.equal(saved.failedRunId,failedRunId);
+  assert.equal(read().length,1);
 });
 
 test('a scoped diagnosis can be summarized before regression without disclosing raw evidence or authorizing a repair',t=>{
@@ -857,7 +900,7 @@ test('a scoped diagnosis can be summarized before regression without disclosing 
   assert.throws(()=>save(),/原对话/);
 });
 
-test('changed method keeps the original condition visible without recommending its old steps',t=>{
+test('changed method shows the saved practice for review on the page without recommending it to the agent',t=>{
   const {service,root,save}=fixture(t);
   const path=join(root,'helpers/change.ts');
   writeFileSync(path,'export function adjust(){return 1}');
@@ -866,11 +909,153 @@ test('changed method keeps the original condition visible without recommending i
   writeFileSync(path,'export function adjust(){return 2}');
   const [row]=experience(service).rows;
   assert.equal(row.reason,'helper_changed');
-  assert.match(row.solution,/复核/);
-  assert.doesNotMatch(row.solution,/准备合成订单/);
+  assert.equal(row.solution,'准备合成订单再核对');
+  assert.equal(row.helper,undefined);
   const [hint]=projectLessons(service,{query:'订单'},{targeted:true}).lessons;
   assert.equal(hint.solution,undefined);
   assert.equal(hint.helper,undefined);
+});
+
+test('saved practices and findings have no count or age cap, expired proof becomes a recheck hint',t=>{
+  const {service,record,save,read}=fixture(t);
+  const first=save({issueKey:'first-screen',problem:'首屏订单未加载',solution:'等待订单列表出现后再核对'},{caseId:'first'});
+  for(let i=0;i<39;i++)save({issueKey:'setup-'+i,problem:'准备样本'+i},{caseId:'seed'+i});
+  assert.equal(experience(service).rows.length,40);
+  assert.equal(read().length,8);
+  const end=service.db.prepare('UPDATE runs SET ended=? WHERE id=?');
+  const old=new Date(Date.now()-400*86400000).toISOString();
+  end.run(old,first.failedRunId);
+  end.run(old,first.runId);
+  const expired=experience(service).rows.find(r=>r.id&&r.problem==='首屏订单未加载');
+  assert.equal(expired.reason,'evidence_expired');
+  assert.equal(expired.solution,'等待订单列表出现后再核对');
+  assert.equal(experience(service).rows.length,40);
+  const [hint]=projectLessons(service,{query:'首屏订单'},{targeted:true}).lessons;
+  assert.equal(hint.recheck,true);
+  assert.equal(hint.reason,'evidence_expired');
+  assert.equal(hint.solution,'等待订单列表出现后再核对');
+  end.run(new Date().toISOString(),first.failedRunId);
+  end.run(new Date().toISOString(),first.runId);
+  service.db.prepare('INSERT INTO runtime_options(name,value) VALUES(?,1)').run('archived:'+first.runId);
+  assert.equal(experience(service).rows.find(r=>r.problem==='首屏订单未加载').reason,'evidence_expired');
+
+  const runId=record('passed',{caseId:'note'});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const diagnosisId=service.saveDiagnosis({runId,category:'test',verified:['列表位于第二屏']},'owner').id;
+  assert.equal(saveLesson(service,{runId,diagnosisId,issueKey:'visible-area',problem:'列表位于第二屏',solution:'检查首屏可见范围'},'owner').kind,'finding');
+  const notes=join(service.dir,readdirSync(service.dir).find(n=>/^lessons-.*\.json\.findings$/.test(n)));
+  writeFileSync(notes,JSON.stringify(JSON.parse(readFileSync(notes,'utf8')).map(n=>({...n,at:0}))));
+  service.db.prepare('INSERT INTO runtime_options(name,value) VALUES(?,1)').run('archived:'+runId);
+  service.db.prepare('DELETE FROM diagnoses WHERE run=?').run(runId);
+  assert.equal(experience(service).rows.filter(r=>r.reason==='finding').length,1);
+});
+
+test('a later clean pass offers renewal of an expired or changed practice and saving it makes it usable again',t=>{
+  const {service,root,record,save,read}=fixture(t);
+  const path=join(root,'helpers/wait.ts');
+  writeFileSync(path,'export function ready(){return 1}');
+  const helper='helpers/wait.ts#ready';
+  save({helper,issueKey:'list-ready',category:'navigation'},{hit:helper});
+  assert.equal(read()[0].recheck,false);
+  const pass=()=>{
+    const runId=record('passed',{hit:helper});
+    service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+    return runId;
+  };
+  const review=(runId,who='owner')=>renewalReview(service,service.report(runId),who);
+  assert.equal(review(pass()),undefined);
+  writeFileSync(path,'export function ready(){return 2}');
+  assert.equal(experience(service).rows[0].reason,'helper_changed');
+  const changed=pass();
+  assert.equal(experience(service).rows[0].reason,'helper_changed');
+  assert.equal(review(changed,'other'),undefined);
+  const offer=review(changed);
+  assert.deepEqual(offer.items,[{issueKey:'list-ready',category:'navigation',caseId:'order',helper,reason:'helper_changed'}]);
+  assert.match(offer.next,/issueKey/);
+  assert.throws(()=>saveLesson(service,{runId:changed,caseId:'order',issueKey:'other-key',category:'navigation',
+    problem:'列表加载慢',solution:'等列表就绪'}),/failedRunId/);
+  const renewed=saveLesson(service,{runId:changed,caseId:'order',issueKey:'list-ready',category:'navigation',helper,
+    problem:'列表加载慢',solution:'等列表就绪再核对'});
+  assert.equal(renewed.saved,true);
+  assert.equal(renewed.recheck,false);
+  const rows=experience(service).rows.filter(r=>r.id);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].solution,'等列表就绪再核对');
+  assert.equal(read()[0].recheck,false);
+  assert.equal(review(pass()),undefined);
+
+  service.db.prepare('INSERT INTO runtime_options(name,value) VALUES(?,1)').run('archived:'+changed);
+  assert.equal(experience(service).rows.find(r=>r.id).reason,'evidence_expired');
+  const later=pass();
+  assert.equal(review(later).items[0].reason,'evidence_expired');
+  assert.equal(saveLesson(service,{runId:later,caseId:'order',issueKey:'list-ready',category:'navigation',helper,
+    problem:'列表加载慢',solution:'等列表就绪再核对'}).recheck,false);
+  assert.equal(experience(service).rows.find(r=>r.id).reason,undefined);
+  record('failed',{hit:helper});
+  assert.equal(review(pass()),undefined);
+});
+
+test('without a recorded mobile build, a clean renewal replaces a stale practice and confirms it',t=>{
+  const {service,root,record,save}=fixture(t,{projects:['android'],requiredChecks:['订单状态']});
+  const path=join(root,'helpers/scroll.ts');
+  writeFileSync(path,'export function reveal(){return 1}');
+  const helper='helpers/scroll.ts#reveal';
+  const entry={issueKey:'card-hidden',category:'navigation',helper};
+  const first=save({...entry,problem:'卡片在底栏后',solution:'先滚到卡片'},{hit:helper});
+  assert.equal(first.saved,true);
+  assert.equal(first.recheck,false);
+  writeFileSync(path,'export function reveal(){return 2}');
+  assert.equal(experience(service).rows.find(r=>r.id).reason,'helper_changed');
+  assert.equal(projectLessons(service,{query:'卡片'},{targeted:true}).lessons[0].solution,undefined);
+  const runId=record('passed',{hit:helper});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const offer=renewalReview(service,service.report(runId),'owner');
+  assert.deepEqual(offer.items,[{...entry,caseId:'order',reason:'helper_changed'}]);
+  const renewed=saveLesson(service,{runId,caseId:'order',...entry,problem:'卡片在底栏后',solution:'按方向滚到卡片完整可见'});
+  assert.equal(renewed.saved,true);
+  assert.equal(renewed.recheck,false);
+  const rows=experience(service).rows.filter(r=>r.id);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].reason,undefined);
+  const [hint]=projectLessons(service,{query:'卡片'},{targeted:true}).lessons;
+  assert.equal(hint.recheck,false);
+  assert.equal(hint.solution,'按方向滚到卡片完整可见');
+  const later=record('passed',{hit:helper});
+  assert.throws(()=>saveLesson(service,{runId:later,caseId:'order',...entry,problem:'别的',solution:'不应覆盖'}),/failedRunId/);
+  assert.equal(experience(service).rows.find(r=>r.id).solution,'按方向滚到卡片完整可见');
+});
+
+test('after its case is renamed a practice renews only through a clean case that reached the same method',t=>{
+  const {service,root,record,save}=fixture(t,{projects:['android'],requiredChecks:['订单状态']});
+  const path=join(root,'helpers/scroll.ts');
+  writeFileSync(path,'export function reveal(){return 1}');
+  const helper='helpers/scroll.ts#reveal';
+  const entry={issueKey:'card-hidden',category:'navigation',helper};
+  assert.equal(save({...entry,problem:'卡片在底栏后',solution:'先滚到卡片'},{hit:helper}).recheck,false);
+  writeFileSync(path,'export function reveal(){return 2}');
+  assert.equal(experience(service).rows.find(r=>r.id).reason,'helper_changed');
+  const pass=options=>{
+    const runId=record('passed',options);
+    service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+    return runId;
+  };
+  const review=runId=>renewalReview(service,service.report(runId),'owner');
+  const missed=pass({caseId:'order-renamed'});
+  assert.equal(review(missed),undefined);
+  assert.equal(saveLesson(service,{runId:missed,caseId:'order-renamed',...entry,problem:'卡片在底栏后',solution:'不应覆盖'}).saved,false);
+  assert.equal(experience(service).rows.find(r=>r.id).solution,'先滚到卡片');
+  record('failed',{caseId:'order-renamed',hit:helper});
+  const runId=pass({caseId:'order-renamed',hit:helper});
+  assert.deepEqual(review(runId).items,[{...entry,caseId:'order-renamed',reason:'helper_changed'}]);
+  assert.throws(()=>saveLesson(service,{runId,caseId:'order-renamed',...entry,issueKey:'other-key',
+    problem:'卡片在底栏后',solution:'不应保存'}),/failedRunId/);
+  const renewed=saveLesson(service,{runId,caseId:'order-renamed',...entry,problem:'卡片在底栏后',solution:'按方向滚到卡片完整可见'});
+  assert.equal(renewed.saved,true);
+  assert.equal(renewed.recheck,false);
+  const rows=experience(service).rows.filter(r=>r.id);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].reason,undefined);
+  assert.equal(rows[0].solution,'按方向滚到卡片完整可见');
 });
 
 test('a repeat pass still prompts for an unsaved repair with the same tested method',t=>{
@@ -968,4 +1153,97 @@ test('a direct task or exact helper lookup still warns of a changed dependency w
   }
   for(const filter of [{},{query:'批次'},{query:'批次生成',environment:'other'},{query:'批次生成',caseId:'other'}])
     assert.deepEqual(read(filter),[]);
+});
+
+test('failure plan only retrieves relevant scoped experience, suppresses stale remedies and leaves recovery alone',async t=>{
+  const {localPlan}=await import(pathToFileURL(pkg+'/dist/run-impact.mjs'));
+  const {save,service,record}=fixture(t,{repeat:1});
+  save({problem:'原单缺货'});
+  save({problem:'无关品类'},{caseId:'other'});
+  const plan=(options,who='owner')=>{
+    const id=record('failed',options);
+    service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(id,'owner');
+    const report=service.report(id);
+    report.acceptance.unresolved=[{caseId:'order',attempt:0}];
+    return localPlan(service,report,who);
+  };
+  const pending=plan();
+  assert.equal(pending.mode,'readback');
+  assert.equal(pending.experience.lessons.length,1);
+  const [lesson]=pending.experience.lessons;
+  assert.equal(lesson.problem,'原单缺货');
+  assert.equal(lesson.recheck,true);
+  assert.equal(lesson.solution,undefined);
+  assert.equal(lesson.helper,undefined);
+  assert.equal(pending.experience.recent,undefined);
+  assert.equal(plan({},'stranger'),undefined);
+  assert.equal(plan({params:{environment:'different'}}).experience,undefined);
+  assert.equal(plan({caseId:'separate'}).experience,undefined);
+  assert.equal(plan({params:{projects:['web']}}).experience,undefined);
+});
+
+test('the user can set a practice or finding status on the page and a fresh save replaces the choice',t=>{
+  const {service,record,save}=fixture(t);
+  save({issueKey:'stock',problem:'缺少订单数据'});
+  const lookup=(filter={query:'订单数据'})=>projectLessons(service,filter,{targeted:true});
+  const row=()=>experience(service).rows.find(r=>r.problem==='缺少订单数据');
+  const set=(state,gesture=true)=>setExperienceState(service,experience(service).token,gesture,row().id,state);
+  assert.equal(row().reason,undefined);
+  assert.throws(()=>set('recheck',false),/确认/);
+  assert.throws(()=>set('other'),/状态/);
+  assert.throws(()=>setExperienceState(service,'stale',true,row().id,'recheck'),/变化/);
+  assert.deepEqual(set('recheck'),{state:'recheck',manual:true});
+  assert.equal(row().reason,'manual');
+  assert.equal(row().manual,true);
+  let [hint]=lookup().lessons;
+  assert.equal(hint.recheck,true);
+  assert.equal(hint.userSet,true);
+  assert.equal(hint.solution,'准备合成订单再核对');
+  set('finding');
+  assert.equal(row().reason,'finding');
+  assert.equal(lookup().lessons[0].reason,'manual_finding');
+  assert.deepEqual(set('ready'),{state:'ready',manual:false});
+  assert.equal(row().manual,undefined);
+  record('failed');
+  assert.equal(row().reason,'recheck');
+  set('ready');
+  assert.equal(row().reason,undefined);
+  [hint]=lookup().lessons;
+  assert.equal(hint.recheck,false);
+  assert.equal(hint.solution,'准备合成订单再核对');
+  set('recheck');
+  save({issueKey:'stock',problem:'缺少订单数据',solution:'先准备订单'});
+  assert.equal(row().manual,undefined);
+  assert.equal(row().solution,'先准备订单');
+  assert.equal(row().reason,undefined);
+  const id=row().id;
+  clearExperience(service,experience(service).token,true,id);
+  assert.equal(experience(service).rows.some(r=>r.id===id),false);
+});
+
+test('a finding the user promotes is offered as a practice and can be demoted again',t=>{
+  const {service,record}=fixture(t);
+  const runId=record('failed',{diagnosis:null,params:{purpose:'debug'}});
+  service.db.prepare('INSERT INTO run_origins VALUES(?,?)').run(runId,'owner');
+  const diagnosisId=service.saveDiagnosis({runId,caseId:'order',category:'test',issueKey:'tab',verified:['seen']},'owner').id;
+  assert.equal(saveLesson(service,{runId,diagnosisId,category:'navigation',issueKey:'active-tab',
+    problem:'目录保留上次分类',solution:'核对当前页面和选中项'},'owner').kind,'finding');
+  const lookup=()=>projectLessons(service,{query:'上次分类'},{targeted:true});
+  const set=state=>setExperienceState(service,experience(service).token,true,experience(service).rows[0].id,state);
+  assert.equal(experience(service).rows[0].reason,'finding');
+  assert.deepEqual(set('ready'),{state:'ready',manual:true});
+  assert.equal(experience(service).rows[0].reason,undefined);
+  assert.equal(lookup().findings,undefined);
+  const [lesson]=lookup().lessons;
+  assert.equal(lesson.recheck,false);
+  assert.equal(lesson.solution,'核对当前页面和选中项');
+  set('recheck');
+  assert.equal(experience(service).rows[0].reason,'manual');
+  assert.equal(lookup().lessons[0].recheck,true);
+  assert.deepEqual(set('finding'),{state:'finding',manual:false});
+  assert.equal(experience(service).rows[0].reason,'finding');
+  assert.deepEqual(lookup().lessons,[]);
+  assert.equal(lookup().findings.length,1);
+  clearExperience(service,experience(service).token,true,experience(service).rows[0].id);
+  assert.deepEqual(experience(service).rows,[]);
 });

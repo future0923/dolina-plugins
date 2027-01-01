@@ -736,3 +736,15 @@ test('only active conversation work produces a host signal',()=>{
   for(const u of [{state:'running'},{caseFailures:[{}],assistance:{}},{changes:[{result:'failed'}],userWait:true}])
     assert.equal(workSignal('run_status',{},u,meta),undefined);
 });
+
+test('an over-long wait is handed to the host follow-up instead of failing the call',async t=>{
+  const {first,rpc}=fixture(t);
+  await rpc('initialize',{});
+  const meta={'dolina/sourceConversation':'owner','dolina/completionWaitMs':5};
+  const status=await rpc('tools/call',{name:'run_status',arguments:{runId:first,waitFor:'completion',afterSeq:0,waitMs:180000},_meta:meta});
+  assert.equal(status._meta['dolina/pending'],true);
+  const any=await rpc('tools/call',{name:'run_wait_any',arguments:{runs:[{runId:first,afterSeq:0}],waitMs:120000},_meta:meta});
+  assert.equal(any._meta['dolina/pending'],true);
+  const bad=await rpc('tools/call',{name:'run_status',arguments:{runId:first,waitFor:'completion',afterSeq:-1},_meta:meta},true);
+  assert.match(bad.content[0].text,/waitMs 为 0 到 30000/);
+});

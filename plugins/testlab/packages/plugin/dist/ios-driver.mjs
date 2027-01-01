@@ -77,26 +77,53 @@ export async function iosDriver(id,root=cache,run=exec) {
   } catch(error) {return {state:error.code==='ENOENT'?'missing':'unverified'};}
 }
 
-// Keep the phase and a bounded exit status. The launcher diagnostics can
-// contain app content, local paths and signing identities, never forward them.
+// Only report fixed text and a bounded exit status. SDK hints include generic
+// advice about unlocking and trust even when the failure has a different cause.
 function snapshotFailure(error,phase){
-  const message=String(error?.message??'');
-  const details=error?.details;
-  if(details?.reason==='IOS_RUNNER_DEVICE_NOT_PROVISIONED'||/provisioning|development team|signing|codesign|build-for-testing/i.test(message))
-    return Error('IOS_DRIVER_SIGNING · 未能使用匹配当前设备的签名驱动，请检查 Xcode 签名及设备授权后再试。');
-  const exit=details?.xcodebuild?.exitCode;
+  const message=typeof error?.message==='string'?error.message:'';
+  const details=error?.details??{};
+  const exit=details.xcodebuild?.exitCode;
+  const code=Number.isInteger(exit)&&exit>0&&exit<=255?'，退出码 '+exit:'';
   const early=/Runner did not accept connection \((xcodebuild|launcher) exited early\)/i.exec(message);
-  if(early||Number.isInteger(exit)&&exit>0&&exit<=255){
-    const code=Number.isInteger(exit)&&exit>0&&exit<=255?'，退出码 '+exit:'';
-    const process=early?.[1].toLowerCase()==='launcher'?'启动器':'xcodebuild';
-    return Error('IOS_SNAPSHOT_FAILED · '+process+' 在 XCTest 驱动连接前退出'+code+'。先核对驱动启动日志和设备连接，尚不能确定是否锁屏。');
+  const launcher=details.reason==='runner_process_exited'||early?.[1].toLowerCase()==='launcher';
+  const exited=launcher||early||details.runnerConnectFailureReason==='xcodebuild_exited_early';
+  const build=details.reason==='build_failed_unclassified'||/build-for-testing failed/i.test(message);
+  if(exited)phase=(launcher?'启动器':'xcodebuild')+' 在 XCTest 驱动连接前退出';
+  else if(build)phase='XCTest 驱动构建失败';
+  const fail=(text,kind='IOS_SNAPSHOT_FAILED')=>Error(kind+' · '+phase+code+'。'+text);
+  const signing=text=>fail(text,'IOS_DRIVER_SIGNING');
+  if(error?.code==='DEVICE_NOT_FOUND'&&details.usbmuxDeviceAttached===false)
+    return fail('USB 通道未发现目标设备，请核对数据线连接和设备信任状态。');
+  if(details.kind==='not_ready'){
+    if(details.tunnelState==='unavailable')return fail('CoreDevice 开发通道不可用，请核对设备连接。');
+    if(details.tunnelState==='connecting')return fail('CoreDevice 开发通道正在连接，请核对 Xcode 中的设备状态。');
   }
-  if(details?.reason==='IOS_RUNNER_OWNED_BY_OTHER_DAEMON')
-    return Error('IOS_SNAPSHOT_FAILED · 其他服务仍占用 XCTest 驱动，请先核实原会话和设备释放情况。');
-  if(details?.reason==='IOS_RUNNER_CONNECT_TIMEOUT'||/Runner did not accept connection/i.test(message))
-    return Error('IOS_SNAPSHOT_FAILED · XCTest 驱动未建立连接，请核对设备连接和驱动启动状态。');
-  if(/xctestrun/i.test(message))return Error('IOS_DRIVER_SIGNING · 请核对 XCTest 驱动文件、签名及设备授权。');
-  return Error('IOS_SNAPSHOT_FAILED · '+phase+'。请检查设备状态和应用前台，恢复后先核对快照。');
+  switch(details.reason){
+    case 'IOS_RUNNER_OWNED_BY_OTHER_DAEMON':return fail('其他服务仍占用 XCTest 驱动，请先核实原会话和设备释放情况。');
+    case 'device_developer_mode_disabled':return fail('设备报告开发者模式已关闭。');
+    case 'devtools_security_developer_mode_disabled':return fail('Mac 的开发工具权限受限，请核对 DevToolsSecurity 状态。');
+    case 'device_developer_disk_image_unavailable':return fail('设备报告开发磁盘映像不可用，请核对 Xcode 的设备支持状态。');
+    case 'IOS_RUNNER_DEVICE_NOT_PROVISIONED':return signing('驱动描述文件未覆盖当前设备。');
+    case 'signing_provisioning_profile_missing':return signing('未找到可用的驱动签名描述文件。');
+    case 'signing_no_development_team':return signing('未配置驱动签名开发团队。');
+    case 'signing_auth_key_incomplete':
+    case 'signing_auth_key_invalid_path':return signing('请核对驱动签名密钥配置是否完整、可读。');
+    case 'bundle_identifier_already_registered':return signing('驱动的应用标识注册失败，请核对开发团队和标识。');
+    case 'signing_unspecified':return signing('请核对 Xcode 的驱动签名配置。');
+  }
+  // Physical devices have no dedicated SDK lock reason. Only accept an
+  // explicit diagnostic, never the exit code, timeout or "keep unlocked".
+  const locked=/^(?:error: )?(?:the )?device is locked[.!]?\s*$/im;
+  if([message,details.xcodebuild?.stderr,details.output,details.stderr].some(s=>typeof s==='string'&&locked.test(s)))
+    return fail('启动诊断报告设备已锁屏，请核实设备状态。');
+  if(/\b(?:signing failed|requires a development team|0xe8008012)\b/i.test(message))
+    return signing('请核对 Xcode 的驱动签名配置。');
+  if(exited)return fail('请核对同次驱动启动日志和设备连接，退出原因待核实。');
+  if(build)return fail('请核对同次 Xcode 构建的首个错误。');
+  if(details.reason==='IOS_RUNNER_CONNECT_TIMEOUT'||details.runnerConnectFailureReason==='runner_connect_refused'||/Runner did not accept connection/i.test(message))
+    return fail('XCTest 驱动未建立连接，请核对设备连接和驱动启动状态。');
+  if(/xctestrun/i.test(message))return fail('请核对 XCTest 驱动文件是否存在且可读。');
+  return fail('请检查设备状态和应用前台，恢复后先核对快照。');
 }
 
 // Verify one real accessibility tree in the already isolated daemon. Do not

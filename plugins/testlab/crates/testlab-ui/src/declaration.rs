@@ -277,6 +277,12 @@ pub(super) fn accepts(value: &Value) -> bool {
                         && spec.get("target").is_none()
                 })
             })
+        && tools.get("experience_state").is_none_or(|spec| {
+            spec["category"] == "execute"
+                && spec["userAction"] == true
+                && spec["uiOnly"] == true
+                && spec.get("target").is_none()
+        })
         && tools.get("run_keep_state").is_none_or(|spec| {
             spec["category"] == "execute"
                 && spec["notifyChanges"] == true

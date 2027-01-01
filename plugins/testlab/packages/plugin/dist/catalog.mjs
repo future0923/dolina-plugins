@@ -7,6 +7,9 @@ import {isDeepStrictEqual} from 'node:util';
 import {readSuite,suiteDigest} from './team-files.mjs';
 import {flowStates} from './team.mjs';
 
+export const catalogKeyFor=(scope,digest,id)=>
+  createHash('sha256').update(JSON.stringify([scope,digest,id])).digest('hex');
+
 export function selections(service,captured) {
   const suite=captured?.suite??readSuite(service.tests);
   const digest=captured?.ref.digest??suiteDigest(suite);
@@ -15,7 +18,7 @@ export function selections(service,captured) {
   const entries=suite.flows.length||suite.files.some(f=>f.path==='testlab.flows.json')
     ? suite.flows : templateSelections(suite.files);
   return entries.map(flow=>({
-    flow,published,catalogKey:createHash('sha256').update(JSON.stringify([scope,digest,flow.id])).digest('hex')
+    flow,published,catalogKey:catalogKeyFor(scope,digest,flow.id)
   }));
 }
 

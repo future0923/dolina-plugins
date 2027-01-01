@@ -86,7 +86,7 @@ fn ordinary_service_preserves_the_legacy_page_review_and_actions() {
     ]
     .map(|key| legacy[key].as_str().unwrap())
     .into_iter()
-    .chain(["team_bind"])
+    .chain(["team_bind", "experience_state"])
     .collect();
     assert_eq!(buttons.as_slice(), SURFACE.user_actions);
     for (method, spec) in ordinary["tools"].as_object().unwrap() {
@@ -526,6 +526,25 @@ impl Tools for Replay {
             self.calls.lock().unwrap().push((tool.into(), args));
             return Ok(json!({"structuredContent":{"deleted":true}}));
         }
+        if tool == "experience_state" {
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            let mut data = self.experience.lock().unwrap();
+            let row = data.as_mut().unwrap()["rows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == args["id"])
+                .ok_or("unknown lesson")?;
+            let row = row.as_object_mut().unwrap();
+            match args["state"].as_str() {
+                Some("ready") => drop(row.remove("reason")),
+                Some("recheck") => drop(row.insert("reason".into(), json!("manual"))),
+                Some("finding") => drop(row.insert("reason".into(), json!("finding"))),
+                _ => return Err("bad state".into()),
+            }
+            row.insert("manual".into(), json!(true));
+            return Ok(json!({"structuredContent":{"state":args["state"],"manual":true}}));
+        }
         if tool == "experience_clear" {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
             let mut data = self.experience.lock().unwrap();
@@ -933,6 +952,37 @@ mod visual {
             assert!(item.danger);
         }
         (item.run)(state, w, cx);
+    }
+    thread_local! { static MEMO_PICK: Cell<&'static str> = const { Cell::new("") }; }
+    fn pick_memo_state(
+        state: &mut MenuProbe,
+        lines: Vec<dolina_gpui::menu::Line<MenuProbe>>,
+        title: &'static str,
+        outlined: Option<ElementId>,
+        place: MenuPlace,
+        w: &mut Window,
+        cx: &mut Context<MenuProbe>,
+    ) {
+        assert_eq!(title, "经验状态");
+        assert!(matches!(place, MenuPlace::DropdownEnd(_)));
+        assert!(outlined.is_some());
+        state.opened += 1;
+        let items = lines
+            .into_iter()
+            .filter_map(|line| match line {
+                MenuLine::Item(item) => Some(item),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            items.iter().map(|i| i.label.to_string()).collect::<Vec<_>>(),
+            ["已验证", "待复核", "排查记录"]
+        );
+        assert_eq!(items.iter().filter(|i| i.icon == Lucide::Check.into()).count(), 1);
+        let label = MEMO_PICK.replace("");
+        if let Some(item) = items.iter().find(|i| i.label == label) {
+            (item.run)(state, w, cx);
+        }
     }
     struct MenuProbe {
         menu: Menu,
@@ -1471,7 +1521,25 @@ mod visual {
         click(&mut window, "ts-cancel");
         window.simulate_resize(gpui_kit::size(px(520.), px(860.)));
         click(&mut window, "ts-preview");
-        click(&mut window, "ts-confirm");
+        // Inspect the pending frame before the executor delivers the service reply.
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let original = w.find("ts-confirm").bounds();
+            w.click("ts-confirm", cx);
+            w.render_frame(cx);
+            let confirm = w.find("ts-confirm");
+            assert_eq!(confirm.label(), Some("清理中"));
+            assert_eq!(confirm.bounds(), original);
+            assert_eq!(w.find("ts-cancel").disabled(), Some(true));
+            w.click("ts-confirm", cx);
+            w.press("enter", cx);
+        });
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("ts-preview");
+            assert!(w.try_find("ts-confirm").is_none());
+        });
         click(&mut window, "ts-close");
         window.update(|w, cx| {
             w.render_frame(cx);
@@ -2144,6 +2212,85 @@ mod visual {
     }
 
     #[gpui_kit::test]
+    fn experience_lists_every_state_and_user_can_change_it(cx: &mut TestAppContext) {
+        let scope = sdk::Scope::default();
+        let replay = Arc::new(Replay {
+            split: true,
+            experience: Mutex::new(Some(json!({"token":"layout","team":false,"rows":[
+                {"id":"note","category":"recovery","projects":["android"],"problem":"弹窗关闭后列表延迟移除","solution":"回读直到消失","reason":"finding"},
+                {"id":"stale","category":"locator","projects":["android"],"problem":"切换筛选后","solution":"等列表加载完成","reason":"helper_changed"},
+                {"id":"ready","category":"navigation","projects":["ios"],"problem":"列表刷新后","solution":"重新定位目标行"}
+            ]}))),
+            ..Default::default()
+        });
+        let (probe, handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let probe = cx.new(|cx| MenuProbe {
+                opened: 0,
+                menu: Menu::new(cx, scope.lifetime(), pick_memo_state),
+            });
+            let (handle, view) = gpui_kit::open_window(Default::default(), cx, |w, cx| {
+                let mount = Mount {
+                    host: host(&probe, &scope, cx),
+                    focus: cx.focus_handle(),
+                    width: Rc::new(Cell::new(1120.)),
+                    route: json!({"tab":"experience"}),
+                    projects: vec![],
+                    service: replay.service(),
+                };
+                (SURFACE.mount)(mount, w, cx).downcast::<Dashboard>().ok().unwrap()
+            })
+            .unwrap();
+            (probe, handle, view)
+        });
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_resize(gpui_kit::size(px(1120.), px(950.)));
+        ready(&mut window, &view, |p| p.loaded && p.overview.has_experience);
+        let top = |w: &Window, id: &'static str| w.find(id).bounds().origin.y;
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("tl-memo-findings").is_none());
+            assert!(top(w, "tl-memo-row-ready") < top(w, "tl-memo-row-stale"));
+            assert!(top(w, "tl-memo-row-stale") < top(w, "tl-memo-row-note"));
+            w.find("tl-memo-state-note");
+            w.click("tl-memo-row-stale", cx);
+            w.render_frame(cx);
+            assert!(page(&view, cx).memo_open.contains("stale"));
+            // Opening and dismissing the menu changes nothing.
+            w.click("tl-memo-state-stale", cx);
+        });
+        assert_eq!(probe.read_with(&window, |p, _| p.opened), 1);
+        // The status button sits over the row and must not expand or collapse it.
+        window.update(|_, cx| assert!(page(&view, cx).memo_open.contains("stale")));
+        assert!(!replay.calls.lock().unwrap().iter().any(|(t, _)| t == "experience_state"));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            MEMO_PICK.set("已验证");
+            w.click("tl-memo-state-stale", cx);
+        });
+        ready(&mut window, &view, |p| {
+            !p.loading
+                && !p.experience_loading
+                && replay.experience.lock().unwrap().as_ref().unwrap()["rows"][1]["manual"] == true
+        });
+        assert!(replay.calls.lock().unwrap().contains(&(
+            "experience_state".into(),
+            json!({"token":"layout","id":"stale","state":"ready"})
+        )));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tl-memo-search", cx);
+            w.input("延迟", cx);
+            w.render_frame(cx);
+            w.find("tl-memo-row-note");
+            assert!(w.try_find("tl-memo-row-ready").is_none());
+            w.input("无此内容", cx);
+            w.render_frame(cx);
+            w.find("tl-memo-empty");
+        });
+    }
+
+    #[gpui_kit::test]
     fn experience_clear_is_scoped_and_enter_requires_button_focus(cx: &mut TestAppContext) {
         let scope = sdk::Scope::default();
         let replay = Arc::new(Replay {
@@ -2212,6 +2359,7 @@ mod visual {
             w.hover("tl-memo-platform-first", cx);
             w.render_frame(cx);
             w.click("tl-memo-delete-first", cx);
+            assert!(!page(&view, cx).memo_open.contains("first"));
             w.render_frame(cx);
             w.press("enter", cx);
             w.render_frame(cx);
@@ -3422,6 +3570,44 @@ mod visual {
             ..Default::default()
         })
     }
+    #[gpui_kit::test]
+    fn live_check_strip_keeps_results_and_geometry_until_recovery_finishes(cx: &mut TestAppContext) {
+        let replay = live_receipt();
+        let set = |completed: usize, done: bool| {
+            let mut feed = replay.progress.lock().unwrap();
+            let c = &mut feed.as_mut().unwrap()["cases"][1];
+            c["stepPlanKind"] = json!("checks");
+            c["result"] = if done { json!("passed") } else { Value::Null };
+            for (i, check) in c["stepPlan"].as_array_mut().unwrap().iter_mut().enumerate() {
+                check["state"] = if i < completed { json!("passed") } else { json!("pending") };
+            }
+        };
+        set(9, false);
+        let (mut window, _, _) = receipt_window(replay.service(), cx);
+        let before = window.update(|w, cx| {
+            w.render_frame(cx);
+            let light = w.find("tl-light-android-9");
+            assert!(light.label().unwrap().contains("用例执行中，此项待核对"));
+            assert!(!w.find("tl-light-ios-9").label().unwrap().contains("执行中"));
+            light.bounds()
+        });
+        for done in [false, true] {
+            set(12, done);
+            window.executor().advance_clock(Duration::from_secs(2));
+            window.run_until_parked();
+            window.update(|w, cx| {
+                w.render_frame(cx);
+                let light = w.find("tl-light-android-9");
+                assert_eq!(light.bounds(), before);
+                assert!(!light.label().unwrap().contains("待核对"));
+                w.click("tl-light-android-9", cx);
+                w.render_frame(cx);
+                w.find("tl-actions-list");
+                w.click("tl-actions-more", cx);
+            });
+        }
+    }
+
     #[gpui_kit::test]
     fn live_lane_progress_gallery_and_nested_history(cx: &mut TestAppContext) {
         use gpui_kit::ScrollDelta;

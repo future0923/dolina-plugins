@@ -1,7 +1,7 @@
 import {tripProgress,assessTrip,batchSummary,reviewDelivery,deliveryKey,deviceAudit,reserveRound,serviceDigest,tripPreflight,validateTrip,verifyTarget} from './unattended.mjs';
 import {opened,policy,kept,archived} from './storage.mjs';
 import {preflight as networkPreflight,beginCapture,endCapture,correlate} from './network.mjs';
-import {savedCaseSteps,selectCase,usesTestData} from './catalog.mjs';
+import {catalogKeyFor,savedCaseSteps,selectCase,usesTestData} from './catalog.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {baselines,assessRun,runTitle,workflow,diagnosisReview,pageSignalAdvice} from './workflow.mjs';
 import {lstatSync, mkdtempSync, renameSync, symlinkSync, openSync, readSync, fstatSync, closeSync, constants} from 'node:fs';
@@ -476,6 +476,68 @@ function repairScope(root,suite,entry){
   return inputHash(format(['daily-repair',realpathSync(root),fixed]));
 }
 
+function dailySettled(service,id,query,source,state){
+  const proof=readRecoveryProof(service,id,query,source);
+  return proof.state==='verified'||state==='failed'&&proof.state==='not-started';
+}
+
+// All catalog keys include the whole suite. A passing selection may follow
+// a repair only when another predeclared selection on this same write turn
+// proves the exact old -> new transition. Never transfer its grant or budget.
+function verifiedPeerRepair(service,rows,source,query,previous,catalogId,catalogKey){
+  const groups=new Map();
+  let own;
+  for(const row of rows){
+    const params=JSON.parse(row.params);
+    if(row.id===previous)own=params;
+    if(!params.catalogId||params.catalogId===catalogId)continue;
+    const chain=groups.get(params.catalogId)??[];
+    chain.push({row,params});
+    groups.set(params.catalogId,chain);
+  }
+  const pinned=(id,flow)=>{
+    const report=readReport(service.db,service.dir,id);
+    const {run,acceptance}=report;
+    if(!run.codePinned||!run.inputDigest||!run.codeSummary?.matched||
+       run.codeSummary.changed||run.codeSummary.unknown||
+       catalogKeyFor(service.tests,run.inputDigest,flow.catalogId)!==flow.catalogKey||
+       (run.state==='passed'&&!(acceptance.fullRegression||acceptance.selectedRegression)))return;
+    return catalogKeyFor(service.tests,run.inputDigest,catalogId);
+  };
+  if(!groups.size||pinned(previous,own)!==own.catalogKey)return false;
+  for(const chain of groups.values()){
+    const plan=chain.at(-1).params.dailySeries;
+    if(!plan?.allowRepair||chain.at(-1).row.state!=='passed')continue;
+    // Follow the uninterrupted suffix back to the original failed suite.
+    // A revision can pass before it fails. At each boundary the last
+    // attempt on the older revision must justify the change. Check all
+    // intervening attempts, including earlier passes on that revision.
+    const visited=new Set();
+    let current;
+    for(let i=chain.length-1;i>=0;i--){
+      const {row,params}=chain[i],daily=params.dailySeries;
+      if(!row.ended||!daily?.allowRepair||daily.scope!==plan.scope||daily.limit!==plan.limit||
+         daily.previousRunId!==chain[i-1]?.row.id||params.assistance!==own.assistance||
+         params.skipCapture!==own.skipCapture||params.explicitIsolation!==own.explicitIsolation||
+         archived(service.db,row.id))break;
+      if(row.state!=='passed'&&row.state!=='failed')break;
+      const revision=pinned(row.id,params);
+      if(!revision||!dailySettled(service,row.id,query,source,row.state))break;
+      if(revision===current)continue;
+      if(visited.has(revision))break;
+      if(current===undefined){
+        if(revision!==catalogKey)break;
+      }else{
+        if(row.state!=='failed')break;
+        if(revision===own.catalogKey)return true;
+      }
+      current=revision;
+      visited.add(revision);
+    }
+  }
+  return false;
+}
+
 // Called under the same BEGIN IMMEDIATE as insertion. A stopped, failed or
 // queued request consumes one position. Only a deduplicated request is free.
 function checkDailyChain(service,source,platform,key,file,grep,plan,grant,catalogKey,catalogId){
@@ -504,14 +566,14 @@ function checkDailyChain(service,source,platform,key,file,grep,plan,grant,catalo
   if(count>=plan.limit)throw Error('WRITE_SERIES_LIMIT · 本轮已用完登记次数，失败也计入尝试');
   if(previous!==plan.previousRunId)throw Error('WRITE_SERIES_ORDER · 续跑必须引用同一范围最近一次正式编号');
   if(!previous)return;
+  const query={platform,accountTag:grant.accountTags[platform],dataTag:grant.dataTags[platform]};
   if(plan.allowRepair&&lastKey!==catalogKey&&
-     (!['failed','error'].includes(lastState)||versions.has(catalogKey)))
-    throw Error('WRITE_SERIES_REVISION · 仅允许失败后复验新修订，不得回退到先前版本或在通过后更换代码');
+     (versions.has(catalogKey)||lastState==='passed'&&
+      !verifiedPeerRepair(service,rows,source,query,previous,catalogId,catalogKey)))
+    throw Error('WRITE_SERIES_REVISION · 仅允许失败后复验新修订。其他用例须已在本轮核实同一修复和恢复，不得回退旧版本');
   // Check the device/account ledger, never a worker-supplied event. Each link
   // was admitted only after its predecessor was independently verified.
-  const proof=readRecoveryProof(service,previous,{platform,accountTag:grant.accountTags[platform],
-    dataTag:grant.dataTags[platform]},source);
-  if(proof.state!=='verified')throw Error('WRITE_SERIES_RECOVERY · 原运行 '+previous+' 未核实恢复，先按原编号核对');
+  if(!dailySettled(service,previous,query,source,lastState))throw Error('WRITE_SERIES_RECOVERY · 原运行 '+previous+' 未核实恢复，先按原编号核对');
 }
 
 export class Runs {
@@ -1008,7 +1070,7 @@ export class Runs {
     let file=previous?.file,catalogId=saved?.catalogId,partialSelection=caseTag!==undefined,independentDevices=false, titles;
     // The request carries only the selected projects. Retain the original
     // catalog scope across edits, including its absence on legacy replays.
-    let catalogProjects=saved?.catalogProjects,catalogSpecial=saved?.catalogSpecial,repairKey;
+    let catalogProjects=saved?.catalogProjects,catalogSpecial=saved?.catalogSpecial,repairKey,restoreWrites=false;
     if (saved && saved.catalogKey!==catalogKey) throw Error(REQUEST_CONFLICT);
     if (catalogKey!==undefined) {
       if (typeof catalogKey!=='string') throw Error('catalogKey 必须是 workspace_snapshot 返回的字符串');
@@ -1028,6 +1090,7 @@ export class Runs {
         catalogId=entry.id;
         catalogProjects=entry.projects;
         catalogSpecial=entry.special===true;
+        restoreWrites=entry.restoreWrites===true;
         if (binding&&!entry.file) binding.flow=entry.id;
       }
       file=entry.file;
@@ -1077,7 +1140,12 @@ export class Runs {
       if(allowTestData!==undefined) {
         if(!requiresGrant||repeat!==1||retries)throw Error('WRITE_SCOPE_INVALID · 仅限本次测试数据变更');
         writeBinding=createHash('sha256').update(format([requestId,catalogKey,'current-account'])).digest('hex');
-        if(!saved)grant=currentAccountGrant(mobile);
+        if(!saved){
+          // Only a fresh, explicitly selected local case can run against
+          // today's state. Never infer this from a retry, title or device.
+          const local=restoreWrites&&!catalogSpecial&&!binding&&!this.team&&!repair&&projects.length===1;
+          grant=currentAccountGrant(mobile,local?{db:this.db,catalogKey}:undefined);
+        }
       }
     }
     if(apiAccount!==undefined) {
@@ -1198,7 +1266,7 @@ export class Runs {
       (!mobile.length||(options[mobile[0]+'Device']&&(options.appId||options.appIds)));
     const receipt=(id,state,duplicate)=>({
       ...(daily&&{dailySeries:{limit:daily.limit,previousRunId:daily.previousRunId,...(daily.allowRepair&&{allowRepair:true}),
-        next:'先核实恢复及剩余授权，续跑用本次 runId 作为 previousRunId。失败计一次。'+
+        next:'先核实恢复及剩余授权，续跑用本次 runId 作为 previousRunId。失败计一次。失败时 not-started 仅证明未进入受保护写入，仍需重新核实身份和基线。'+
           (daily.allowRepair?'失败后修复测试代码可用最新目录键，沿用 allowRepair 和上限，按新版本单独验收。':'按原版复验，保留修复，不为续跑回退代码。')}}),
       ...startReceipt(id,state,duplicate,purpose,series,
         formalWatch || watchFailures || assistance&&mobile.length>0 || this.active.get(id)?.remainingProjects!==undefined || this.waiting.get(id)?.incremental),
@@ -1228,6 +1296,8 @@ export class Runs {
       const [platform]=grant.projects;
       const proof=readRecoveryProof(this,grant.original,{platform,accountTag:grant.accountTags[platform],
         dataTag:grant.dataTags[platform]},sourceConversation);
+      if(proof.state==='not-started')return {started:false,originalRunId:grant.original,recoveryProof:proof,
+        next:'原运行未进入受保护写入，未发起清理。先核对当前账号和基线。该记录不能证明已经恢复或通过。'};
       if(proof.state==='kept')return {started:false,originalRunId:grant.original,recoveryProof:proof,
         next:'原运行已按用户决定保留现状，不再核验或清理。没有恢复证明，不得计作通过。'};
       if(proof.state==='verified')return {started:false,originalRunId:grant.original,recoveryProof:proof,
@@ -1353,7 +1423,6 @@ export class Runs {
       if(identity&&this.#identity(identityId,sourceConversation)!==identity)throw identityError();
       const apiLease=api&&reserveApi(dirname(this.dir),api,{runner:true});
       if(apiLease)releases.push(apiLease);
-      if (catalogKey && !captured) selectCase(this,undefined,catalogKey,projects);
       let cwd = captured ? this.team.freeze(output,captured.suite,info.tests) : info.tests;
       let inputs=captured?suiteInputs(captured.suite):undefined;
       const inputRoot=suiteLease?.root??realpathSync(info.tests);
@@ -1363,12 +1432,13 @@ export class Runs {
         // Keep their existing working directory and reader lock.
         let suite;
         try{suite=readSuite(cwd,{complete:true});}catch{}
-        if(daily?.allowRepair){
-          if(!suite||!managedSuite(suite))throw Error('WRITE_SERIES_SCOPE · 无法固定修复版本，未启动');
-          selectCase(this,{suite,ref:{digest:suiteDigest(suite)}},catalogKey,projects);
-        }
+        if(daily?.allowRepair&&(!suite||!managedSuite(suite)))
+          throw Error('WRITE_SERIES_SCOPE · 无法固定修复版本，未启动');
         if(!suite&&unattended)throw Error('ROUNDTRIP_INPUT · 工程输入已变化，请重新检查 preflight.authoring.executionInputs');
         if(suite)inputs=suiteInputs(suite);
+        // Validate the exact files we are about to freeze. A separate catalog
+        // read can race an editor save and authorize a different revision.
+        if(catalogKey)selectCase(this,suite?{suite,ref:{digest:inputs.digest}}:undefined,catalogKey,projects);
         if(suite&&!repair&&managedSuite(suite)){
           if(realpathSync(cwd)!==inputRoot)throw Error('REUSE_CHANGED · 测试目录已切换');
           mkdirSync(output,{recursive:true,mode:0o700});
@@ -1880,7 +1950,7 @@ export class Runs {
                 });
               }
               const checks=purpose==='regression'&&projects.length===1?[...requiredChecks,...(requiredChecksByProject?.[projects[0]]??[])]:[];
-              slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant,excluded,
+              slot.guard=await createWriteGuard({runId,environment,storageRoot:dirname(this.dir),targets:runnerEnv,dir:slot.inputDir,writeScope:grant,excluded,dailySeries:!!daily,
                 registeredDevices:{android:resolved.androidDevice,ios:resolved.iosDevice},
                 tripOptions:{checks,batch:stability,strict:unattended,prior:priorTrip,progress:slot.progress},sequence});
               slot.guards.add(slot.guard);
@@ -2681,7 +2751,7 @@ export class Runs {
     const incremental=afterSeq!==undefined;
     const watch=waitFor==='completion'&&(incremental||source&&this.active.get(runId)?.assistance===true);
     if(afterSeq===undefined)afterSeq=0;
-    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw Error('Invalid cursor or wait');
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw Error('Invalid cursor or wait · afterSeq 为非负整数，waitMs 为 0 到 30000 的整数。等最终结果时省略 waitMs');
     if (!['events','completion'].includes(waitFor)) throw Error('Invalid wait mode');
     const read = () => this.db.prepare('SELECT seq,at,body FROM events WHERE run=? AND seq>? ORDER BY seq LIMIT 100')
       .all(runId, afterSeq).map(({seq, at, body}) => {

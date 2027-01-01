@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {realpathSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {readSuite,suiteDigest,sharedSuiteDigest} from './team-files.mjs';
-import {watermark,proof,verified} from './project-lessons.mjs';
+import {watermark,proof,verified,projectLessons} from './project-lessons.mjs';
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const requireIndex=createRequire(import.meta.url);
@@ -158,9 +158,50 @@ export function compareRuns(service,current,compareRunId,source,compareHelper){
     missingProjects:a.projects.filter(p=>!b.projects.includes(p)),byProject,sameScopeRegression};
 }
 
-// Read-only triage for an explicitly requested report. The loaded module
-// map can narrow the *next debug attempt*, never the acceptance contract.
-export function localPlan(service,report,source) {
+// Evidence for independent work, never a launch permit. A pending write
+// blocks conflicting actions, not inspection of the failed attempt.
+export function failureActions(report,p,guidance) {
+  const failed=report.cases.filter(c=>c.result==='failed');
+  const checks=guidance.executionReview?.items??[];
+  const hold=!!(report.acceptance?.unresolved?.length||guidance.interruptedWrite||
+    checks.some(i=>i.action==='readback-first')||
+    guidance.failureReview?.items.some(i=>i.kind==='ACTION_UNCERTAIN'||i.cleanup?.length));
+  const causes=(guidance.diagnosisReview?.items??[]).filter(d=>failed.some(c=>c.caseId===d.caseId));
+  const repair=causes.some(d=>d.action==='repair_offline');
+  const verifyEnvironment=causes.some(d=>d.action==='check_conditions')||
+    checks.some(i=>i.diagnostic?.stepSignal?.kind==='adb'||
+      ['driver','device-network','request','data','auth'].includes(i.diagnostic?.focus));
+  const product=causes.some(d=>d.action==='preserve_product')||checks.some(i=>i.business==='preserve-evidence');
+  const independent=[hold&&('核对原号恢复凭据，未决操作只读回查，不重放'+
+    (p.writeBinding?'。查原号 recoveryProof.materials，保存了基线时核对恢复入口的 baseline.decode，不能用恢复环境变量判断记录类型。':'')),
+    repair?'按授权修复已核实的用例问题并离线验证反例':'查首错、现场证据与调用者，已确认的独立问题按授权修复并离线验证',
+    verifyEnvironment&&'核实设备、服务和数据前提，不靠修改断言绕过阻塞',
+    product&&'保留产品异常与断言差异，核实原预期'].filter(Boolean);
+  const formal=report.run.purpose==='regression'&&!partial(p)&&!p.writeOriginal;
+  return {mode:hold?'readback':'inspect',parallel:independent,
+    next:'以上工作可并行，独立端继续。'+(hold?'原号待核实时暂停冲突操作，已有结论不重复清理。':'')+
+      (formal?'修复或环境变化已验证、恢复和资源已就绪且有剩余授权时，直接复验原正式入口，保留全部必验项。':
+        '本次范围不扩大，恢复或调试不能代替正式验收。')+
+      '仅为具体疑点或降低验证风险、成本而局部试跑，先说明要确认什么。没有变化不原样重跑。'};
+}
+
+// Query just the first failed case on a requested report, never on progress
+// events. Use the same revision, scope and stale-solution filters as preflight.
+function failureExperience(service,p,c) {
+  if(!c.caseId||!c.project||!p.projects?.includes(c.project)||!p.environment)return;
+  const filter={caseId:c.caseId,platform:c.project,environment:p.environment};
+  const app=p.appIds?.[c.project]??p.appId??p.source?.app;
+  if(app)filter.app=app;
+  const source=p.source?.platforms?.[c.project]??p.source;
+  const revision=source?.commit??source?.revision;
+  if(revision)filter.revision=revision;
+  const {lessons,findings}=projectLessons(service,filter,{targeted:true});
+  if(!lessons.length&&!findings?.length)return;
+  return {caseId:c.caseId,project:c.project,lessons:lessons.slice(0,2),findings:findings?.slice(0,2),
+    next:'按当前现场复核适用条件，recheck 和排查发现仅作线索，不携带授权。'};
+}
+
+export function localPlan(service,report,source,guidance={}) {
   const {run,cases,acceptance}=report;
   if(!source||report.sourceConversation!==source||run.archived||run.repair||
     !['failed','error'].includes(run.state)||!run.inputDigest||!service.tests)return;
@@ -171,10 +212,12 @@ export function localPlan(service,report,source) {
   const unresolved=!!acceptance.unresolved?.length;
   const reviewWrite=unresolved||!!(p.apiBinding||p.writeBinding);
   const focus=new Set(failed.map(c=>c.project));
-  const result={focus:[...focus],reviewWrite,mode:unresolved?'readback':'inspect',
-    next:unresolved?'先查原操作和恢复证明。结果不明时只读核实，不重放。':
-      '先查失败端与实际命中的方法。核实原因和数据归属后按原授权局部调试，正式验收保留原范围。'};
-  if(unresolved)return result;
+  const result={focus:[...focus],reviewWrite,...failureActions(report,p,guidance)};
+  try {
+    const experience=failureExperience(service,p,failed[0]);
+    if(experience)result.experience=experience;
+  }catch{ /* Unavailable experience must not hide the original failure. */ }
+  if(result.mode==='readback')return result;
   const suite=readSuite(service.tests,{complete:true});
   const digest=suiteDigest(suite);
   const same=digest===run.inputDigest;
@@ -227,7 +270,8 @@ export function localPlan(service,report,source) {
   }
   if(suggestions.length){
     result.candidates=suggestions;
-    if(!reviewWrite)result.next='先查实际命中的公共方法和调用者。step 仅表示共享方法的静态候选，先核对平台、前提、断言和副作用，再用 debug 的 select.step。未改代码先确认现场变化，不重复原跑。局部通过不能代替正式范围。';
+    if(suggestions.some(s=>s.methods.some(m=>m.step)))
+      result.next+='需要单步验证时才考虑 select.step，先核对候选的平台、前提、断言和副作用。';
   }
   return result;
 }

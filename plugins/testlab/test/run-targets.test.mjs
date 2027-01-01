@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {cpSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync,existsSync,symlinkSync} from 'node:fs';
+import {Dir,cpSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync,existsSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -710,6 +710,50 @@ test('iOS snapshot distinguishes runner startup, app opening and empty page with
   await assert.rejects(probe(async()=>({}),async()=>({appBundleId:'other',nodes:[{}]})),/前台应用与目标不一致/);
 });
 
+test('iOS startup reports specific SDK causes ahead of generic build errors and never forwards diagnostics',async()=>{
+  const build='xcodebuild build-for-testing failed PRIVATE';
+  const open='PRIVATE';
+  const early={reason:'IOS_RUNNER_CONNECT_TIMEOUT',runnerConnectFailureReason:'xcodebuild_exited_early',
+    xcodebuild:{exitCode:65,stderr:'PRIVATE Keep the device unlocked.'}};
+  for(const [message,details,expected,kind] of [
+    [open,{usbmuxDeviceAttached:false},/未能打开目标应用.*USB 通道/,'DEVICE_NOT_FOUND'],
+    [open,{kind:'not_ready',tunnelState:'unavailable'},/开发通道不可用/],
+    [open,{kind:'not_ready',tunnelState:'connecting'},/开发通道正在连接/],
+    [open,{reason:'device_developer_mode_disabled'},/设备报告开发者模式已关闭/],
+    [build,{reason:'devtools_security_developer_mode_disabled'},/驱动构建失败.*Mac.*DevToolsSecurity/],
+    [build,{reason:'device_developer_disk_image_unavailable'},/驱动构建失败.*开发磁盘映像/],
+    [open,early,/xcodebuild.*连接前退出.*65.*待核实/],
+    [open,{...early,xcodebuild:{exitCode:65,stderr:'PRIVATE\nError: The device is locked.'}},/连接前退出.*65.*已锁屏/,'locked'],
+    [open,{reason:'runner_process_exited',output:'Device is locked\nPRIVATE'},/启动器.*连接前退出.*已锁屏/,'locked'],
+    [open,{runnerConnectFailureReason:'runner_connect_refused'},/驱动未建立连接/],
+    [open,{reason:'IOS_RUNNER_CONNECT_TIMEOUT',xcodebuild:{exitCode:9999},stderr:'Check if the device is locked.'},/驱动未建立连接/],
+    [build,{reason:'build_failed_unclassified',details:{stderr:'PRIVATE'}},/驱动构建失败.*首个错误/],
+    ['Configured iOS XCTest runner .xctestrun file not found PRIVATE',{},/驱动文件/],
+    [open,{...early,reason:'IOS_RUNNER_DEVICE_NOT_PROVISIONED'},/连接前退出.*65.*未覆盖/,'signing'],
+    [build,{reason:'signing_provisioning_profile_missing'},/描述文件/,'signing'],
+    [build,{reason:'signing_no_development_team'},/开发团队/,'signing'],
+    [open,{reason:'signing_auth_key_incomplete'},/密钥/,'signing'],
+    [open,{reason:'signing_auth_key_invalid_path'},/密钥/,'signing'],
+    [build,{reason:'bundle_identifier_already_registered'},/应用标识/,'signing'],
+    [build,{reason:'signing_unspecified'},/驱动签名/,'signing']
+  ]){
+    let attempts=0;
+    const sdk={createAgentDeviceClient:()=>({apps:{open:async()=>{
+      attempts++;
+      throw Object.assign(Error(message),{code:kind==='DEVICE_NOT_FOUND'?kind:'COMMAND_FAILED',details:{
+        logPath:'/PRIVATE',deviceId:'PRIVATE',hint:'Device is locked. Check signing. PRIVATE',...details}});
+    }}})};
+    await assert.rejects(verifyIOSSnapshot(sdk,{},iosDevice,appIds.ios,undefined,new AbortController().signal),e=>{
+      assert.match(e.message,expected);
+      assert.doesNotMatch(e.message+JSON.stringify(e),/PRIVATE|9999/);
+      if(kind!=='locked')assert.doesNotMatch(e.message,/锁屏/);
+      assert.match(e.message,kind==='signing'?/^IOS_DRIVER_SIGNING/:/^IOS_SNAPSHOT_FAILED/);
+      return true;
+    });
+    assert.equal(attempts,1);
+  }
+});
+
 test('identical iOS probe failures are not retried until a fresh explicit readiness check',async t=>{
   const {service,start,done,device}=fixture(t);
   device('ios',iosDevice);
@@ -1035,6 +1079,102 @@ test('only an explicit desktop launch can authorize a one-time current-account c
   assert.equal(payload(read).socket,false);
   assert.notEqual(waitDir(read),waitDir(first));
   assert.equal(existsSync(waitDir(read)),false);
+});
+
+test('a desktop catalog launch cannot freeze an edit saved after reading the approved suite',async t=>{
+  const {service,project,device,done}=fixture(t);
+  device('android',androidDevice);
+  mkdirSync(join(project,'kit'));
+  writeFileSync(join(project,'kit','index.ts'),'export {};');
+  writeFileSync(join(project,'package.json'),JSON.stringify({dependencies:{'@dolina/testlab':'file:./kit'}}));
+  writeFileSync(join(project,'testlab.flows.json'),JSON.stringify([{
+    id:'items',title:'Items',projects:['android'],grep:'@items$',restoreWrites:true
+  }]));
+  const file=join(project,'items.spec.ts'),source="test('collection @items',async()=>{});";
+  writeFileSync(file,source);
+  const [{catalogKey}]=catalog(service).catalog;
+  service.capacity=0;
+  const run=service.start({requestId:randomUUID(),environment:'fixture',projects:['android'],
+    androidDevice,appId:appIds.android,catalogKey,catalogLaunch:true,allowTestData:true},
+    undefined,undefined,undefined,undefined,undefined,undefined,undefined,true);
+  assert.equal(run.state,'queued');
+  // An editor does not hold our suite lease. Save just after the first complete
+  // directory walk, before a second walk could silently pick up different code.
+  const close=Dir.prototype.closeSync,root=realpathSync(project);
+  let saved=false;
+  const hook=t.mock.method(Dir.prototype,'closeSync',function(){
+    const changed=!saved&&this.path===root;
+    close.call(this);
+    if(changed){saved=true;writeFileSync(file,source+' // edited');}
+  });
+  service.capacity=1;
+  try{service.dispatch();}finally{hook.mock.restore();}
+  const report=await done(run);
+  assert.equal(saved,true);
+  assert.equal(report.run.state,'error');
+  assert.match(report.errors.join(),/REUSE_CHANGED/);
+  assert.equal(report.cases.length,0);
+});
+
+for(const platform of ['android','ios'])test('a fresh catalog run uses the live list after interrupted work on '+platform,{timeout:60000},async t=>{
+  const {device,start,done,service,project}=fixture(t);
+  const {testAccountTag}=await import(new URL('templates/project/kit/device.mjs',plugin));
+  const {readRecoveryProof}=await loadDist('write-guard');
+  const id=platform==='android'?androidDevice:iosDevice;
+  device(platform,id);
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  const list=join(dirname(project),'list.json');
+  writeFileSync(list,JSON.stringify(['one','two']));
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'"+platform+"'}]}");
+  writeFileSync(join(project,'testlab.flows.json'),JSON.stringify([{
+    id:'items',title:'Items',projects:['android','ios'],grep:'@items$',restoreWrites:true
+  }]));
+  writeFileSync(join(project,'items.spec.ts'),`
+    import {test,openDevice} from '@dolina/testlab';
+    import {readFileSync,writeFileSync} from 'node:fs';
+    const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+      apps:{open:async()=>{}},sessions:{close:async()=>{}}
+    })};
+    const read=()=>JSON.parse(readFileSync('../list.json','utf8'));
+    const save=items=>writeFileSync('../list.json',JSON.stringify(items));
+    test('collection @items',async({lab},info)=>{
+      const platform=info.project.name;
+      const device=await openDevice({sdk,platform,app:process.env['TESTLAB_'+platform.toUpperCase()+'_APP_ID'],screenshots:false});
+      let added;
+      try{
+        await lab.withTestData({device,account:async()=>'owner',label:'collection',capture:async()=>read(),
+          baseline:{encode:JSON.stringify,decode:JSON.parse},
+          verify:async before=>added==='three'?undefined:JSON.stringify(read())===JSON.stringify(before),
+          owns:async before=>!before.includes(added)&&read().includes(added),
+          restore:async()=>save(read().filter(item=>item!==added))
+        },async()=>{
+          added=['three','four'].find(item=>!read().includes(item));
+          save([...read(),added]);
+          await lab.check({label:'added once',expected:1,actual:read().filter(item=>item===added).length});
+        });
+        await lab.check({label:'kept existing',expected:['one','two','three'],actual:read()});
+      }finally{await device.close();}
+    });
+  `);
+  const [{catalogKey}]=catalog(service).catalog;
+  const projects=[platform],accountTag=testAccountTag('owner');
+  const args={projects,catalogKey,[platform+'Device']:id};
+  const first=await done(start({...args,appId:appIds[platform],writeScope:{projects,accountTag}}));
+  assert.match(first.errors.join(),/RESTORE_UNVERIFIED/);
+  const initial=readFileSync(list,'utf8');
+  assert.deepEqual(JSON.parse(initial),['one','two','three']);
+  const proof=()=>readRecoveryProof(service,first.run.runId,{platform,accountTag},'original');
+  assert.equal(proof().state,'pending');
+  const click=()=>service.start({...args,requestId:randomUUID(),environment:'fixture',
+    appIds:{[platform]:appIds[platform]},catalogLaunch:true,allowTestData:true},
+    undefined,undefined,undefined,undefined,undefined,undefined,undefined,true);
+  const next=await done(click());
+  assert.equal(next.run.state,'passed',JSON.stringify([next.errors,next.cases[0]?.attempts[0]?.error]));
+  assert.equal(next.cases[0].attempts[0].checks.length,2);
+  assert.equal(readFileSync(list,'utf8'),initial);
+  assert.equal(proof().state,'pending');
+  assert.equal(service.report(first.run.runId).run.state,'failed');
 });
 
 test('an unfinished write overrides a green runner and blocks further writes until separate recovery verification',async t=>{
@@ -2352,4 +2492,42 @@ test('only the original conversation can resolve a pending ordinary run with a f
   assert.equal(start(request).started,false);
   assert.equal(service.report(original).run.state,'failed');
   assert.equal(service.report(original).acceptance.fullRegression,false);
+});
+
+test('a real Playwright viewport preserves a bounded helper failure through the report and review',{timeout:30000},async t=>{
+  const {service,project,start,device,done}=fixture(t);
+  device('android',androidDevice);
+  rmSync(join(project,'node_modules'),{recursive:true});
+  symlinkSync(realpathSync('node_modules'),join(project,'node_modules'),'junction');
+  cpSync(new URL('templates/project/kit/',plugin),join(project,'kit'),{recursive:true});
+  writeFileSync(join(project,'playwright.config.ts'),"export default {projects:[{name:'android'}],workers:1}");
+  writeFileSync(join(project,'viewport.spec.ts'),`
+    import {test,openDevice} from './kit/index';
+    test('viewport with no receipt',async({lab})=>{
+      let scrolls=0;
+      const sdk={ensureDaemon:async()=>({started:false}),createAgentDeviceClient:()=>({
+        apps:{open:async()=>{}},sessions:{close:async()=>{}},
+        interactions:{scroll:async()=>{scrolls++;throw Object.assign(Error('Android automation helper output could not be parsed'),{
+          details:{dispatched:'unknown',stdout:'INSTRUMENTATION_ABORTED: '+'hidden'+'-output',stderr:'hidden'+'-error'}})}},
+        capture:{snapshot:async()=>({appId:'org.example.android',viewport:{width:360,height:640},locked:scrolls>0,
+          visibility:{partial:true,reasons:['scroll-hidden-below']},
+          nodes:[{index:0,identifier:'panel',type:'Group'}]})}
+      })};
+      const d=await openDevice({sdk,platform:'android',app:'org.example.android',screenshots:false});
+      try{
+        await lab.step('one viewport',async()=>d.waitPage(t=>t.nodes[0].identifier==='goal',{intervalMs:30,timeoutMs:3000,
+          viewport:{direction:'down',when:t=>t.nodes[0].identifier==='panel'}}));
+      }finally{await d.close();}
+    });
+  `);
+  const report=await done(start({projects:['android'],appId:appIds.android,androidDevice,assistance:true}));
+  assert.equal(report.run.state,'failed');
+  const {executionReview}=await loadDist('workflow');
+  const result=executionReview(report,{assistance:true});
+  const events=report.cases[0].attempts[0].observations.filter(o=>o.kind==='pageScroll');
+  assert.equal(events.length,1);
+  assert.deepEqual(events[0].helper,{dispatch:'unknown',reply:'aborted'});
+  assert.deepEqual(result.items[0].diagnostic.scroll?.helper,events[0].helper);
+  assert.equal(result.items[0].diagnostic.focus,'readback');
+  assert.doesNotMatch(JSON.stringify([report.errors,events,result]),/hidden-output|hidden-error/);
 });

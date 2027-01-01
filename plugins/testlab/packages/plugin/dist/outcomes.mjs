@@ -12,13 +12,22 @@ export function outcome(db,run,state) {
   results.set(key,result);
   return result;
 }
-function classify(db,run,state) {
+// The write guard records its final decision about an interrupted write as a
+// preflight error once the cases have ended. That describes data disposal.
+// Use this only where the cases' own result matters and disposal is proven
+// separately.
+export function caseOutcome(db,run,state) {
+  if(!['passed','failed','error'].includes(state))return state;
+  return classify(db,run,state,true);
+}
+function classify(db,run,state,skipDisposal=false) {
   const cases=new Map();
   let blocked=false;
   const events=db.prepare(`SELECT body FROM events WHERE run=? AND json_extract(body,'$.kind')
     IN ('case.begin','case.end','runner.error','source.failure','step.end','step.begin') ORDER BY seq`);
   for(const row of events.iterate(run)) {
     const e=JSON.parse(row.body);
+    if(skipDisposal&&e.kind==='runner.error'&&e.pendingWriteRunId===run&&e.interruptedWrite!=null)continue;
     if(e.kind==='source.failure'||e.kind==='runner.error'&&['preflight','building'].includes(e.phase))blocked=true;
     if(e.kind==='case.begin')cases.set(e.caseId,{expect:new Set(),manual:false,attempt:e.attempt??0});
     const c=cases.get(e.caseId);
